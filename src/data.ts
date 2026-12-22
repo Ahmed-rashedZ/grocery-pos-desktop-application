@@ -101,6 +101,57 @@ export type HeldInvoice = {
   method: string;
   note?: string;
 };
+export type ShiftEditLog = {
+  date: string;
+  user: string;
+  reason: string;
+  previousActualCash: number;
+  newActualCash: number;
+  previousVariance: number;
+  newVariance: number;
+};
+export type Customer = {
+  id: number;
+  name: string;
+  phone: string;
+  note?: string;
+  createdAt: string;
+};
+export type DebtPayment = {
+  id: number;
+  date: string;
+  user: string;
+  customerId: number;
+  customerName: string;
+  amount: number;
+  method: "cash" | "card";
+  shiftId?: number;
+  note?: string;
+  allocations: { saleId: number; amount: number }[];
+};
+export type Shift = {
+  id: number;
+  user: string;
+  cashierName?: string;
+  openedAt: string;
+  openingCash: number;
+  closedAt?: string;
+  status: "open" | "closed";
+  expectedCash?: number;
+  actualCash?: number;
+  variance?: number;
+  cashSales?: number;
+  cardSales?: number;
+  splitCashSales?: number;
+  splitCardSales?: number;
+  cashRefunds?: number;
+  cashExpenses?: number;
+  debtCashCollected?: number;
+  debtCardCollected?: number;
+  salesCount?: number;
+  note?: string;
+  editLog?: ShiftEditLog[];
+};
 export type Sale = {
   id: number;
   date: string;
@@ -116,6 +167,11 @@ export type Sale = {
   cashReceived?: number;
   returnedTotal?: number;
   returns?: ReturnRecord[];
+  shiftId?: number;
+  cashierName?: string;
+  customerId?: number;
+  customerName?: string;
+  creditPaid?: number;
 };
 export type Expense = {
   id: number;
@@ -126,6 +182,8 @@ export type Expense = {
   note?: string;
   user?: string;
   createdAt?: string;
+  shiftId?: number;
+  paymentMethod?: "cash" | "card";
 };
 export type Store = {
   products: Product[];
@@ -138,6 +196,9 @@ export type Store = {
     reason: string;
   }[];
   expenses?: Expense[];
+  shifts?: Shift[];
+  customers?: Customer[];
+  debtPayments?: DebtPayment[];
   categories?: Category[];
   scaleConfig?: ScaleBarcodeConfig;
   name: string;

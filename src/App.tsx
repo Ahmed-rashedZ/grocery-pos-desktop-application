@@ -39,6 +39,7 @@ import {
   Eye,
   EyeOff,
   Scale,
+  BookUser,
 } from "lucide-react";
 import {
   STORE_STORAGE_KEY,
@@ -87,6 +88,21 @@ import {
 } from "./utils/weight";
 import Manager from "./Manager";
 import { NivoMark, NivoWordmark } from "./NivoLogo";
+import {
+  addShiftExpenseInStore,
+  calcShiftMetrics,
+  calcVariance,
+  closeShiftInStore,
+  getOpenShift,
+  getShiftCashierLabel,
+  openShiftInStore,
+} from "./utils/shifts";
+import { EXPENSE_CATEGORIES } from "./utils/expenses";
+import {
+  addCustomerInStore,
+  getCustomerDebtSummaries,
+} from "./utils/debts";
+import DebtsPanel from "./DebtsPanel";
 const tabs = [
   "نقطة البيع",
   "المبيعات",
@@ -95,6 +111,7 @@ const tabs = [
   "التقارير",
   "الإعدادات",
   "المصروفات",
+  "الديون",
 ];
 const navItems: { index: number; Icon: typeof Monitor }[] = [
   { index: 0, Icon: Monitor },
@@ -102,6 +119,7 @@ const navItems: { index: number; Icon: typeof Monitor }[] = [
   { index: 2, Icon: Package },
   { index: 3, Icon: Warehouse },
   { index: 6, Icon: Wallet },
+  { index: 7, Icon: BookUser },
   { index: 4, Icon: ChartColumn },
 ];
 const DEMO_PINS_KEY = "nivo-demo-pins";
@@ -199,7 +217,21 @@ export default function App() {
     [padBuffer, setPadBuffer] = useState(""),
     [boxOverrides, setBoxOverrides] = useState<Record<number, number>>({}),
     [pickingBox, setPickingBox] = useState(false),
-    [customBox, setCustomBox] = useState("");
+    [customBox, setCustomBox] = useState(""),
+    [shiftOpeningCash, setShiftOpeningCash] = useState("0"),
+    [shiftCashierName, setShiftCashierName] = useState(""),
+    [shiftActualCash, setShiftActualCash] = useState(""),
+    [shiftCloseNote, setShiftCloseNote] = useState(""),
+    [shiftExpOpen, setShiftExpOpen] = useState(false),
+    [shiftExpTitle, setShiftExpTitle] = useState(""),
+    [shiftExpAmount, setShiftExpAmount] = useState(""),
+    [shiftExpCat, setShiftExpCat] = useState<string>(EXPENSE_CATEGORIES[5]),
+    [shiftExpNote, setShiftExpNote] = useState(""),
+    [creditCustomerId, setCreditCustomerId] = useState<number | null>(null),
+    [newCustOpen, setNewCustOpen] = useState(false),
+    [newCustName, setNewCustName] = useState(""),
+    [newCustPhone, setNewCustPhone] = useState(""),
+    [newCustNote, setNewCustNote] = useState("");
   const timer = useRef(0),
     input = useRef<HTMLInputElement>(null),
     lock = useRef(false);
@@ -207,6 +239,20 @@ export default function App() {
     shopName = db.name || "codex",
     products = db.products.filter((p) => !p.hidden),
     storeAlerts = countStoreAlerts(products, db),
+    activeShift = user ? getOpenShift(db.shifts, user) : null,
+    activeShiftMetrics = activeShift
+      ? calcShiftMetrics(
+          activeShift,
+          db.sales,
+          db.expenses ?? [],
+          db.debtPayments ?? [],
+        )
+      : null,
+    debtSummaries = getCustomerDebtSummaries(
+      db.customers,
+      db.sales,
+      db.debtPayments,
+    ),
     items = products
       .filter((p) => cart[p.id])
       .map((p) => ({ ...p, qty: cart[p.id] })),
@@ -552,10 +598,173 @@ export default function App() {
     if (!items.length) return;
     if (items.some((p) => p.qty > p.stock))
       return notify("راجع الكميات المتاحة");
+    if (!admin && !activeShift) {
+      setShiftCashierName(user);
+      setShiftOpeningCash("0");
+      show("فتح وردية");
+      return notify("افتح وردية عمل أولاً لبدء تسجيل المبيعات");
+    }
     cash("");
     setSplitCard("");
     setSplitCash("");
+    setNewCustOpen(false);
+    if (method === "آجل" && creditCustomerId === null && db.customers?.length) {
+      setCreditCustomerId(db.customers[0].id);
+    }
     show("إتمام البيع");
+  }
+  async function handleQuickAddCustomer() {
+    if (!newCustName.trim()) return notify("أدخل اسم الزبون");
+    wait(true);
+    try {
+      if (desktop) {
+        const res = await api().add_customer({
+          name: newCustName.trim(),
+          phone: newCustPhone.trim(),
+          note: newCustNote.trim(),
+        });
+        if (!res?.ok) return notify(res?.error || "تعذّر إضافة الزبون");
+        setDb(migrateStore(res.state, demo));
+        setCreditCustomerId(res.customer.id);
+      } else {
+        const res = addCustomerInStore(db, {
+          name: newCustName.trim(),
+          phone: newCustPhone.trim(),
+          note: newCustNote.trim(),
+        });
+        if (!res.ok) return notify(res.error);
+        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        setDb(res.store);
+        setCreditCustomerId(res.customer.id);
+      }
+      setNewCustName("");
+      setNewCustPhone("");
+      setNewCustNote("");
+      setNewCustOpen(false);
+      notify("تمت إضافة الزبون واختياره للفاتورة");
+    } catch {
+      notify("حدث خطأ أثناء إضافة الزبون");
+    } finally {
+      wait(false);
+    }
+  }
+  async function handleOpenShift() {
+    const val = shiftOpeningCash.trim() ? Number(shiftOpeningCash) : 0;
+    if (!Number.isFinite(val) || val < 0) {
+      return notify("أدخل رصيداً افتتاحياً صحيحاً (0 أو أكثر)");
+    }
+    wait(true);
+    try {
+      if (desktop) {
+        const res = await api().open_shift({
+          cashierName: shiftCashierName.trim() || user,
+          openingCash: val,
+        });
+        if (!res?.ok) return notify(res?.error || "تعذّر فتح الوردية");
+        setDb(migrateStore(res.state, demo));
+      } else {
+        const res = openShiftInStore(db, {
+          user,
+          cashierName: shiftCashierName.trim() || user,
+          openingCash: val,
+        });
+        if (!res.ok) return notify(res.error);
+        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        setDb(res.store);
+      }
+      show("");
+      notify("تم فتح الوردية وتسجيل الرصيد الافتتاحي");
+    } catch {
+      notify("حدث خطأ أثناء فتح الوردية");
+    } finally {
+      wait(false);
+    }
+  }
+  async function handleAddShiftExpense() {
+    if (!activeShift) return;
+    const amt = Number(shiftExpAmount);
+    if (!shiftExpTitle.trim() || !Number.isFinite(amt) || amt <= 0) {
+      return notify("أدخل بيان المصروف ومبلغاً أكبر من صفر");
+    }
+    wait(true);
+    try {
+      if (desktop) {
+        const res = await api().add_shift_expense({
+          shiftId: activeShift.id,
+          title: shiftExpTitle.trim(),
+          amount: amt,
+          category: shiftExpCat,
+          note: shiftExpNote.trim(),
+        });
+        if (!res?.ok) return notify(res?.error || "تعذّر تسجيل المصروف");
+        setDb(migrateStore(res.state, demo));
+      } else {
+        const res = addShiftExpenseInStore(db, {
+          shiftId: activeShift.id,
+          user,
+          title: shiftExpTitle.trim(),
+          amount: amt,
+          category: shiftExpCat,
+          note: shiftExpNote.trim(),
+        });
+        if (!res.ok) return notify(res.error);
+        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        setDb(res.store);
+      }
+      setShiftExpTitle("");
+      setShiftExpAmount("");
+      setShiftExpNote("");
+      setShiftExpOpen(false);
+      notify("تم تسجيل المصروف النقدي ضمن الوردية");
+    } catch {
+      notify("حدث خطأ أثناء تسجيل المصروف");
+    } finally {
+      wait(false);
+    }
+  }
+  async function handleCloseShift() {
+    if (!activeShift) return;
+    const actual = shiftActualCash.trim() === "" ? NaN : Number(shiftActualCash);
+    if (!Number.isFinite(actual) || actual < 0) {
+      return notify("أدخل النقد الفعلي المعدود في الدرج");
+    }
+    wait(true);
+    try {
+      if (desktop) {
+        const res = await api().close_shift({
+          shiftId: activeShift.id,
+          actualCash: actual,
+          note: shiftCloseNote.trim(),
+        });
+        if (!res?.ok) return notify(res?.error || "تعذّر تصكير الوردية");
+        setDb(migrateStore(res.state, demo));
+        const v = res.shift?.variance ?? 0;
+        notify(
+          `تم تصكير الوردية #${activeShift.id} • ${v === 0 ? "مطابق تماماً" : v < 0 ? `عجز ${money(v)}` : `زيادة +${money(v)}`}`,
+        );
+      } else {
+        const res = closeShiftInStore(db, {
+          shiftId: activeShift.id,
+          actualCash: actual,
+          note: shiftCloseNote.trim(),
+        });
+        if (!res.ok) return notify(res.error);
+        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        setDb(res.store);
+        const v = res.shift.variance ?? 0;
+        notify(
+          `تم تصكير الوردية #${activeShift.id} • ${v === 0 ? "مطابق تماماً" : v < 0 ? `عجز ${money(v)}` : `زيادة +${money(v)}`}`,
+        );
+      }
+      setShiftActualCash("");
+      setShiftCloseNote("");
+      setShiftExpOpen(false);
+      show("");
+    } catch {
+      notify("حدث خطأ أثناء تصكير الوردية");
+    } finally {
+      wait(false);
+    }
   }
   function updateHeld(next: HeldInvoice[]) {
     setHeldList(next);
@@ -719,6 +928,7 @@ export default function App() {
     let cardPaid = 0;
     let cashReceived = 0;
     let paidTotal = total;
+    let selectedCust: { id: number; name: string } | null = null;
 
     if (method === "نقدي") {
       cashReceived = amount ? round(+amount) : total;
@@ -735,6 +945,14 @@ export default function App() {
       cardPaid = check.cardPaid;
       cashReceived = check.cashReceived;
       paidTotal = check.paid;
+    } else if (method === "آجل") {
+      const cust = (db.customers ?? []).find((c) => c.id === creditCustomerId);
+      if (!cust) return notify("اختر زبوناً أو أضف زبوناً جديداً للفاتورة الآجلة");
+      selectedCust = { id: cust.id, name: cust.name };
+      cashPaid = 0;
+      cardPaid = 0;
+      cashReceived = 0;
+      paidTotal = 0;
     }
 
     const s: Sale = {
@@ -749,8 +967,21 @@ export default function App() {
       cashPaid,
       cardPaid,
       cashReceived,
+      ...(activeShift
+        ? {
+            shiftId: activeShift.id,
+            cashierName: getShiftCashierLabel(activeShift),
+          }
+        : {}),
+      ...(selectedCust
+        ? {
+            customerId: selectedCust.id,
+            customerName: selectedCust.name,
+            creditPaid: 0,
+          }
+        : {}),
     };
-    if (s.paid < total) return;
+    if (method !== "آجل" && s.paid < total) return;
     if (
       await save({
         ...db,
@@ -773,6 +1004,7 @@ export default function App() {
       role = String(f.get("role") || "أدمن"),
       pin = String(f.get("pin"));
     try {
+      let nextShifts = db.shifts;
       if (desktop) {
         if (
           modal === "إعداد الحسابات" &&
@@ -781,14 +1013,23 @@ export default function App() {
           return notify("اختر كلمتي مرور مختلفتين (4 خانات على الأقل)");
         const data = await api().login(role, pin);
         if (!data) return notify("كلمة المرور غير صحيحة");
-        setDb(migrateStore(data, demo));
+        const migrated = migrateStore(data, demo);
+        nextShifts = migrated.shifts;
+        setDb(migrated);
       } else {
         const pins = getDemoPins();
         if (pin !== pins[role]) return notify("كلمة المرور غير صحيحة");
       }
       setShowPin(false);
       setUser(role);
-      show("");
+      const openFound = getOpenShift(nextShifts, role);
+      if (role !== "أدمن" && !openFound) {
+        setShiftCashierName(role);
+        setShiftOpeningCash("0");
+        show("فتح وردية");
+      } else {
+        show("");
+      }
     } catch {
       notify("تعذّر فتح قاعدة البيانات");
     }
@@ -805,7 +1046,7 @@ export default function App() {
         <nav>
           {navItems.map(
             ({ index: i, Icon }) =>
-              (admin || i < 2) && (
+              (admin || i < 2 || i === 7) && (
                 <button
                   key={i}
                   className={page === i ? "selected" : ""}
@@ -831,6 +1072,28 @@ export default function App() {
           )}
         </nav>
         <div className="tools">
+          {user && (
+            <button
+              type="button"
+              className={"shift-pill-btn" + (activeShift ? " is-open" : "")}
+              title={activeShift ? "متابعة وتصكير الوردية الحالية" : "فتح وردية عمل جديدة"}
+              onClick={() => {
+                if (activeShift) {
+                  setShiftActualCash("");
+                  setShiftCloseNote("");
+                  setShiftExpOpen(false);
+                  show("تصكير الوردية");
+                } else {
+                  setShiftCashierName(user);
+                  setShiftOpeningCash("0");
+                  show("فتح وردية");
+                }
+              }}
+            >
+              <span className="shift-dot" />
+              <span>{activeShift ? "الوردية نشطة • تصكير" : "فتح وردية"}</span>
+            </button>
+          )}
           <span className="time">
             <Clock3 />
             {clock.toLocaleTimeString("ar-LY-u-nu-latn", {
@@ -1337,6 +1600,7 @@ export default function App() {
                         ["نقدي", Banknote],
                         ["بطاقة", CreditCard],
                         ["مقسم", Split],
+                        ["آجل", BookUser],
                       ] as const
                     ).map(([label, Icon]) => (
                       <button
@@ -1558,6 +1822,15 @@ export default function App() {
               </div>
             </section>
           </main>
+        ) : page === 7 ? (
+          <DebtsPanel
+            db={db}
+            user={user}
+            activeShift={activeShift}
+            onUpdateStore={(next) => setDb(migrateStore(next, demo))}
+            notify={notify}
+            openReceipt={openReceipt}
+          />
         ) : (
           <Manager
             key={page}
@@ -1578,7 +1851,12 @@ export default function App() {
         >
           <section
             className={
-              "dialog" + (modal === "ترجيع بضاعة" || modal === "فواتير الانتظار" ? " dialog-medium" : "")
+              "dialog" +
+              (modal === "ترجيع بضاعة" ||
+              modal === "فواتير الانتظار" ||
+              modal === "تصكير الوردية"
+                ? " dialog-medium"
+                : "")
             }
           >
             <div className="heading">
@@ -1677,6 +1955,230 @@ export default function App() {
                 <small>سيتم تفريغ الفاتورة الحالية عند الخروج • فواتير الانتظار تبقى محفوظة</small>
               </>
             )}
+            {modal === "فتح وردية" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleOpenShift();
+                }}
+              >
+                <p>سجّل اسم الكاشير والرصيد الافتتاحي الموجود في الدرج لبدء متابعة الوردية.</p>
+                <label>
+                  اسم الكاشير
+                  <input
+                    value={shiftCashierName}
+                    onChange={(e) => setShiftCashierName(e.target.value)}
+                    placeholder={user}
+                  />
+                </label>
+                <label>
+                  الرصيد الافتتاحي للكاش (د.ل)
+                  <input
+                    autoFocus
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    value={shiftOpeningCash}
+                    onChange={(e) => setShiftOpeningCash(e.target.value)}
+                  />
+                </label>
+                <button type="submit" className="primary" disabled={busy}>
+                  فتح الوردية الآن
+                </button>
+              </form>
+            )}
+            {modal === "تصكير الوردية" && activeShift && activeShiftMetrics && (() => {
+              const actualNum =
+                shiftActualCash.trim() === "" ? null : Number(shiftActualCash);
+              const liveVariance =
+                actualNum !== null && Number.isFinite(actualNum) && actualNum >= 0
+                  ? calcVariance(actualNum, activeShiftMetrics.expectedCash)
+                  : null;
+              return (
+                <div className="shift-close-stack">
+                  <div className="shift-meta-bar">
+                    <span>
+                      وردية <b>#{activeShift.id}</b> •{" "}
+                      <b>{getShiftCashierLabel(activeShift)}</b>
+                    </span>
+                    <small dir="ltr">فُتحت: {dateText(activeShift.openedAt)}</small>
+                  </div>
+
+                  <div className="shift-metrics-grid">
+                    <div className="detail-card">
+                      <small>الرصيد الافتتاحي</small>
+                      <b>{money(activeShift.openingCash)}</b>
+                    </div>
+                    <div className="detail-card">
+                      <small>مبيعات الكاش (صافي)</small>
+                      <b>{money(activeShiftMetrics.cashSales)}</b>
+                      {activeShiftMetrics.debtCashCollected > 0 && (
+                        <small className="green">
+                          + تحصيل ديون كاش:{" "}
+                          {money(activeShiftMetrics.debtCashCollected)}
+                        </small>
+                      )}
+                      {activeShiftMetrics.cashRefunds > 0 && (
+                        <small className="red">
+                          بعد خصم مرتجع: {money(activeShiftMetrics.cashRefunds)}
+                        </small>
+                      )}
+                    </div>
+                    <div className="detail-card">
+                      <small>مبيعات البطاقة / المقسم</small>
+                      <b>{money(activeShiftMetrics.cardSales)}</b>
+                      {activeShiftMetrics.debtCardCollected > 0 && (
+                        <small className="green">
+                          + تحصيل ديون بطاقة:{" "}
+                          {money(activeShiftMetrics.debtCardCollected)}
+                        </small>
+                      )}
+                      {activeShiftMetrics.splitCount > 0 && (
+                        <small>
+                          مقسم ({activeShiftMetrics.splitCount}):{" "}
+                          {money(activeShiftMetrics.splitCashSales)} كاش +{" "}
+                          {money(activeShiftMetrics.splitCardSales)} بطاقة
+                        </small>
+                      )}
+                    </div>
+                    <div className="detail-card">
+                      <small>مصروفات نقدية بالوردية</small>
+                      <b className={activeShiftMetrics.cashExpenses > 0 ? "red" : ""}>
+                        {money(activeShiftMetrics.cashExpenses)}
+                      </b>
+                    </div>
+                  </div>
+
+                  <div className="shift-expected-box">
+                    <span>النقد المتوقع في الدرج</span>
+                    <b>{money(activeShiftMetrics.expectedCash)}</b>
+                    <small>
+                      ({money(activeShift.openingCash)} + {money(activeShiftMetrics.cashSales)}
+                      {activeShiftMetrics.debtCashCollected > 0
+                        ? ` + تحصيل ${money(activeShiftMetrics.debtCashCollected)}`
+                        : ""}{" "}
+                      − {money(activeShiftMetrics.cashExpenses)})
+                    </small>
+                  </div>
+
+                  <div className="shift-expense-section">
+                    <button
+                      type="button"
+                      className="inline-link-btn"
+                      onClick={() => setShiftExpOpen((v) => !v)}
+                    >
+                      {shiftExpOpen
+                        ? "إخفاء نموذج المصروف"
+                        : "+ تسجيل مصروف نقدي من الدرج خلال الوردية"}
+                    </button>
+                    {shiftExpOpen && (
+                      <div className="shift-expense-form">
+                        <div className="grid-2">
+                          <label>
+                            بيان المصروف
+                            <input
+                              placeholder="مثال: ماء للمحل، توصيل..."
+                              value={shiftExpTitle}
+                              onChange={(e) => setShiftExpTitle(e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            المبلغ (د.ل)
+                            <input
+                              type="number"
+                              min="0.01"
+                              step="0.01"
+                              value={shiftExpAmount}
+                              onChange={(e) => setShiftExpAmount(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                        <div className="grid-2">
+                          <label>
+                            التصنيف
+                            <select
+                              value={shiftExpCat}
+                              onChange={(e) => setShiftExpCat(e.target.value)}
+                            >
+                              {EXPENSE_CATEGORIES.map((c) => (
+                                <option key={c} value={c}>
+                                  {c}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>
+                            ملاحظة (اختياري)
+                            <input
+                              value={shiftExpNote}
+                              onChange={(e) => setShiftExpNote(e.target.value)}
+                            />
+                          </label>
+                        </div>
+                        <button
+                          type="button"
+                          className="secondary"
+                          disabled={busy}
+                          onClick={handleAddShiftExpense}
+                        >
+                          حفظ المصروف وخصمه من الدرج
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleCloseShift();
+                    }}
+                  >
+                    <label>
+                      النقد الفعلي المعدود في الدرج (د.ل)
+                      <input
+                        autoFocus
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        required
+                        placeholder={activeShiftMetrics.expectedCash.toFixed(2)}
+                        value={shiftActualCash}
+                        onChange={(e) => setShiftActualCash(e.target.value)}
+                      />
+                    </label>
+                    {liveVariance !== null && (
+                      <div
+                        className={
+                          "pay-status-box " +
+                          (liveVariance < 0 ? "is-warn" : "is-ok")
+                        }
+                      >
+                        <span>العجز / الزيادة</span>
+                        <b className={liveVariance < 0 ? "red" : "green"}>
+                          {Math.abs(liveVariance) < 0.005
+                            ? "مطابق تماماً (0.00 د.ل)"
+                            : liveVariance < 0
+                              ? `عجز ${money(liveVariance)}`
+                              : `زيادة +${money(liveVariance)}`}
+                        </b>
+                      </div>
+                    )}
+                    <label>
+                      ملاحظات التصكير (اختياري)
+                      <input
+                        placeholder="أي ملاحظات على الصندوق..."
+                        value={shiftCloseNote}
+                        onChange={(e) => setShiftCloseNote(e.target.value)}
+                      />
+                    </label>
+                    <button type="submit" className="primary" disabled={busy}>
+                      تأكيد إغلاق الوردية وتصكير الصندوق
+                    </button>
+                  </form>
+                </div>
+              );
+            })()}
             {modal === "تفريغ الفاتورة" && (
               <>
                 <p>حذف جميع الأصناف من الفاتورة الحالية؟</p>
@@ -1751,6 +2253,68 @@ export default function App() {
                     <p>
                       تأكد من نجاح عملية الدفع على جهاز البطاقة قبل تسجيل البيع.
                     </p>
+                  ) : method === "آجل" ? (
+                    <div className="credit-panel">
+                      <div className="status-banner is-error">
+                        ستُسجّل هذه الفاتورة كـ <b>دين آجل</b> على حساب الزبون،
+                        ولن تُحتسب ضمن الكاش في درج الكاشير حتى يتم تحصيلها.
+                      </div>
+                      <label>
+                        اختر الزبون
+                        <select
+                          value={creditCustomerId ?? ""}
+                          onChange={(e) =>
+                            setCreditCustomerId(
+                              e.target.value ? Number(e.target.value) : null,
+                            )
+                          }
+                        >
+                          <option value="">— اختر زبوناً —</option>
+                          {debtSummaries.map((ds) => (
+                            <option key={ds.customer.id} value={ds.customer.id}>
+                              {ds.customer.name}
+                              {ds.customer.phone ? ` (${ds.customer.phone})` : ""}
+                              {ds.balance > 0 ? ` — دين حالي: ${money(ds.balance)}` : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        className="inline-link-btn"
+                        onClick={() => setNewCustOpen((v) => !v)}
+                      >
+                        {newCustOpen ? "إخفاء نموذج الزبون الجديد" : "+ إضافة زبون جديد"}
+                      </button>
+                      {newCustOpen && (
+                        <div className="credit-new-box">
+                          <input
+                            placeholder="اسم الزبون (مطلوب)"
+                            value={newCustName}
+                            onChange={(e) => setNewCustName(e.target.value)}
+                          />
+                          <input
+                            dir="ltr"
+                            placeholder="رقم الهاتف"
+                            value={newCustPhone}
+                            onChange={(e) => setNewCustPhone(e.target.value)}
+                          />
+                          <input
+                            placeholder="ملاحظات (اختياري)"
+                            value={newCustNote}
+                            onChange={(e) => setNewCustNote(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="secondary"
+                            disabled={busy}
+                            onClick={handleQuickAddCustomer}
+                          >
+                            حفظ واختيار الزبون
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   ) : (
                     <div className="split-panel">
                       <label>
@@ -1818,10 +2382,16 @@ export default function App() {
                     </div>
                   )}
                   <button
-                    disabled={busy || (method === "مقسم" && !splitCheck?.valid)}
+                    disabled={
+                      busy ||
+                      (method === "مقسم" && !splitCheck?.valid) ||
+                      (method === "آجل" && !creditCustomerId)
+                    }
                     className="primary"
                   >
-                    تأكيد الدفع • {method}
+                    {method === "آجل"
+                      ? `تسجيل فاتورة آجلة (دين ${money(total)})`
+                      : `تأكيد الدفع • ${method}`}
                   </button>
                 </form>
               );
@@ -2236,13 +2806,33 @@ export default function App() {
                         </div>
                       </>
                     )}
-                    <div>
-                      المدفوع <span>{money(receipt.paid)}</span>
-                    </div>
-                    <div>
-                      الباقي{" "}
-                      <span>{money(Math.max(0, receipt.paid - receipt.total))}</span>
-                    </div>
+                    {receipt.method === "آجل" && (
+                      <>
+                        {receipt.customerName && (
+                          <div>
+                            الزبون <span>{receipt.customerName}</span>
+                          </div>
+                        )}
+                        <div>
+                          المسدد من الدين <span>{money(receipt.creditPaid ?? 0)}</span>
+                        </div>
+                        <div>
+                          المتبقي (دين){" "}
+                          <b>{money(Math.max(0, round(receipt.total - (receipt.creditPaid ?? 0))))}</b>
+                        </div>
+                      </>
+                    )}
+                    {receipt.method !== "آجل" && (
+                      <>
+                        <div>
+                          المدفوع <span>{money(receipt.paid)}</span>
+                        </div>
+                        <div>
+                          الباقي{" "}
+                          <span>{money(Math.max(0, receipt.paid - receipt.total))}</span>
+                        </div>
+                      </>
+                    )}
                     {receipt.returns && receipt.returns.length > 0 && (
                       <>
                         <hr />

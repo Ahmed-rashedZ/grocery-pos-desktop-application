@@ -1,4 +1,4 @@
-import type { Expense, Sale } from "../data";
+import type { DebtPayment, Expense, Sale } from "../data";
 import { round2 } from "./inventory";
 import { getSalePaymentSplit } from "./sales";
 
@@ -27,6 +27,11 @@ export type ProfitSummary = {
   netProfit: number;
   cashTotal: number;
   cardTotal: number;
+  directCollectedTotal: number;
+  creditSalesTotal: number;
+  creditOutstandingTotal: number;
+  debtCollectedTotal: number;
+  totalCollected: number;
   returnedTotal: number;
 };
 
@@ -100,6 +105,7 @@ export function calcNetProfitSummary(
   sales: Sale[],
   expenses: Expense[],
   range: DateRange = {},
+  debtPayments: DebtPayment[] = [],
 ): ProfitSummary {
   const filteredSales = sales.filter((s) => {
     if (s.voided) return false;
@@ -109,6 +115,12 @@ export function calcNetProfitSummary(
     return true;
   });
   const filteredExpenses = filterExpenses(expenses, range);
+  const filteredDebtPayments = debtPayments.filter((p) => {
+    const d = localDayISO(p.date);
+    if (range.from && d < range.from) return false;
+    if (range.to && d > range.to) return false;
+    return true;
+  });
 
   const revenue = round2(filteredSales.reduce((a, s) => a + s.total, 0));
   const cost = round2(
@@ -125,6 +137,24 @@ export function calcNetProfitSummary(
   const cardTotal = round2(
     filteredSales.reduce((a, s) => a + getSalePaymentSplit(s).card, 0),
   );
+  const directCollectedTotal = round2(cashTotal + cardTotal);
+  const creditSales = filteredSales.filter((s) => s.method === "آجل");
+  const creditSalesTotal = round2(
+    creditSales.reduce((a, s) => a + s.total, 0),
+  );
+  const creditOutstandingTotal = round2(
+    creditSales.reduce(
+      (a, s) => a + Math.max(0, round2(s.total - (s.creditPaid ?? 0))),
+      0,
+    ),
+  );
+  const debtCollectedTotal = round2(
+    filteredDebtPayments.reduce(
+      (a, p) => a + (Number.isFinite(p.amount) && p.amount > 0 ? p.amount : 0),
+      0,
+    ),
+  );
+  const totalCollected = round2(directCollectedTotal + debtCollectedTotal);
   const returnedTotal = round2(
     filteredSales.reduce((a, s) => a + (s.returnedTotal || 0), 0),
   );
@@ -139,6 +169,11 @@ export function calcNetProfitSummary(
     netProfit,
     cashTotal,
     cardTotal,
+    directCollectedTotal,
+    creditSalesTotal,
+    creditOutstandingTotal,
+    debtCollectedTotal,
+    totalCollected,
     returnedTotal,
   };
 }

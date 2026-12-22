@@ -39,7 +39,11 @@ import {
   Check,
   ScanBarcode,
   Scale,
+  Sparkles,
+  Clock3,
 } from "lucide-react";
+import AnalyticsPanel from "./AnalyticsPanel";
+import ShiftsPanel from "./ShiftsPanel";
 import {
   calcMargin,
   cleanNonNegativeInt,
@@ -277,6 +281,7 @@ export default function Manager({
     [scanFlash, setScanFlash] = useState(false),
     [scaleDraft, setScaleDraft] = useState(() => getScaleConfig(db)),
     [sampleScaleCode, setSampleScaleCode] = useState("2010018002509"),
+    [reportTab, setReportTab] = useState<"summary" | "analytics" | "shifts">("summary"),
     [working, setWorking] = useState(false);
   const demoRestoreInput = useRef<HTMLInputElement>(null);
   const barcodeInputRef = useRef<HTMLInputElement>(null);
@@ -602,9 +607,9 @@ export default function Manager({
     filteredExpensesTotal = sumExpenses(filteredExpenses),
     todayRange = getPeriodRange("today"),
     monthRange = getPeriodRange("month"),
-    todaySummary = calcNetProfitSummary(db.sales, allExpenses, todayRange),
-    monthSummary = calcNetProfitSummary(db.sales, allExpenses, monthRange),
-    reportSummary = calcNetProfitSummary(db.sales, allExpenses, { from, to }),
+    todaySummary = calcNetProfitSummary(db.sales, allExpenses, todayRange, db.debtPayments ?? []),
+    monthSummary = calcNetProfitSummary(db.sales, allExpenses, monthRange, db.debtPayments ?? []),
+    reportSummary = calcNetProfitSummary(db.sales, allExpenses, { from, to }, db.debtPayments ?? []),
     returnedSum = round(
       sales.reduce((a, s) => a + (s.returnedTotal || 0), 0),
     );
@@ -1699,6 +1704,46 @@ export default function Manager({
             </div>
           )}
 
+          {report && (
+            <div className="report-subtabs">
+              <button
+                type="button"
+                className={reportTab === "summary" ? "is-active" : ""}
+                onClick={() => setReportTab("summary")}
+              >
+                الملخص المالي والفواتير
+              </button>
+              <button
+                type="button"
+                className={reportTab === "analytics" ? "is-active" : ""}
+                onClick={() => setReportTab("analytics")}
+              >
+                <Sparkles size={16} />
+                ذكاء المبيعات والشراء
+              </button>
+              <button
+                type="button"
+                className={reportTab === "shifts" ? "is-active" : ""}
+                onClick={() => setReportTab("shifts")}
+              >
+                <Clock3 size={16} />
+                الورديات وتصكير الصندوق
+              </button>
+            </div>
+          )}
+
+          {report && reportTab === "analytics" ? (
+            <AnalyticsPanel db={db} />
+          ) : report && reportTab === "shifts" ? (
+            <ShiftsPanel
+              db={db}
+              admin={admin}
+              user={user}
+              onUpdateStore={onRestore}
+              notify={notify}
+            />
+          ) : (
+            <>
           <div className="filters">
             {!report && (
               <label className="search">
@@ -1834,6 +1879,24 @@ export default function Manager({
                 <div>
                   مبيعات البطاقة
                   <h2>{money(reportSummary.cardTotal)}</h2>
+                </div>
+                <div>
+                  المبيعات المحصلة فعلياً
+                  <h2 className="green">{money(reportSummary.directCollectedTotal)}</h2>
+                  {reportSummary.debtCollectedTotal > 0 && (
+                    <small>
+                      + تحصيل ديون سابقة: {money(reportSummary.debtCollectedTotal)}
+                    </small>
+                  )}
+                </div>
+                <div>
+                  مبيعات آجلة (ديون)
+                  <h2 className={reportSummary.creditOutstandingTotal > 0 ? "red" : ""}>
+                    {money(reportSummary.creditSalesTotal)}
+                  </h2>
+                  <small>
+                    متبقي غير محصّل: {money(reportSummary.creditOutstandingTotal)}
+                  </small>
                 </div>
                 {returnedSum > 0 && (
                   <div>
@@ -2306,6 +2369,8 @@ export default function Manager({
               </table>
             )}
           </div>
+            </>
+          )}
         </>
       )}
 

@@ -172,11 +172,27 @@ class StoreAPI:
                     return False
                 p['stock'] -= qty
             subtotal += _line_cents(p['price'], qty)
-        if not (0 <= sale['discount'] <= subtotal/100 and sale['paid'] >= sale['total'] and sale['method'] in ('نقدي', 'بطاقة', 'مقسم')):
+        if not (0 <= sale['discount'] <= subtotal/100 and sale['method'] in ('نقدي', 'بطاقة', 'مقسم', 'آجل')):
             return False
         total_cents = round(sale['total'] * 100)
         if subtotal - round(sale['discount'] * 100) != total_cents:
             return False
+        if sale['method'] == 'آجل':
+            cid = sale.get('customerId')
+            customers = old.get('customers', [])
+            cust = next((c for c in customers if c.get('id') == cid), None)
+            if not cust:
+                return False
+            if (
+                round(float(sale.get('cashPaid', 0) or 0) * 100) != 0
+                or round(float(sale.get('cardPaid', 0) or 0) * 100) != 0
+                or round(float(sale.get('creditPaid', 0) or 0) * 100) != 0
+                or round(float(sale.get('paid', 0) or 0) * 100) != 0
+            ):
+                return False
+        else:
+            if sale['paid'] < sale['total']:
+                return False
         if sale['method'] == 'مقسم':
             cash_paid = sale.get('cashPaid')
             card_paid = sale.get('cardPaid')
@@ -187,8 +203,476 @@ class StoreAPI:
             cash_received = sale.get('cashReceived', cash_paid)
             if not isinstance(cash_received, (int, float)) or round(cash_received * 100) + round(card_paid * 100) != round(sale['paid'] * 100):
                 return False
+        shift_id = sale.get('shiftId')
+        if shift_id is not None:
+            shifts = old.get('shifts', [])
+            sh = next((x for x in shifts if x.get('id') == shift_id), None)
+            if not sh or sh.get('status') != 'open' or sh.get('user') != self._role:
+                return False
         old['sales'].insert(0, sale)
         return True
+
+    def _calc_shift_metrics(self, shift, sales, expenses, debt_payments=None):
+        def _cents(v):
+            return round(float(v) * 100)
+
+        opened_dt = datetime.fromisoformat(str(shift['openedAt']).replace('Z', '+00:00'))
+        if opened_dt.tzinfo is None:
+            opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+        closed_raw = shift.get('closedAt')
+        if closed_raw:
+            closed_dt = datetime.fromisoformat(str(closed_raw).replace('Z', '+00:00'))
+            if closed_dt.tzinfo is None:
+                closed_dt = closed_dt.replace(tzinfo=timezone.utc)
+        else:
+            closed_dt = datetime.now(timezone.utc)
+
+        def _in_window(ts_str):
+            try:
+                dt = datetime.fromisoformat(str(ts_str).replace('Z', '+00:00'))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return opened_dt <= dt <= closed_dt
+            except Exception:
+                return False
+
+        sales_count = 0
+        cash_c = 0
+        card_c = 0
+        split_cash_c = 0
+        split_card_c = 0
+        refund_cash_c = 0
+        for s in sales:
+            if 'shiftId' in s and s['shiftId'] is not None:
+                match = s['shiftId'] == shift['id']
+            else:
+                match = s.get('user') == shift.get('user') and _in_window(s.get('date', ''))
+            if not match:
+                continue
+            for r in s.get('returns', []) or []:
+                rc = float(r.get('refundCash', 0) or 0)
+                if rc > 0:
+                    refund_cash_c += _cents(rc)
+            if s.get('voided'):
+                continue
+            sales_count += 1
+            if 'cashPaid' in s or 'cardPaid' in s:
+                sc = max(0, _cents(s.get('cashPaid', 0) or 0))
+                sk = max(0, _cents(s.get('cardPaid', 0) or 0))
+            elif s.get('method') == 'بطاقة':
+                sc = 0
+                sk = max(0, _cents(s.get('total', 0) or 0))
+            else:
+                sc = max(0, _cents(s.get('total', 0) or 0))
+                sk = 0
+            cash_c += sc
+            card_c += sk
+            if s.get('method') == 'مقسم':
+                split_cash_c += sc
+                split_card_c += sk
+
+        exp_c = 0
+        for e in expenses or []:
+            if 'shiftId' in e and e['shiftId'] is not None:
+                match = e['shiftId'] == shift['id']
+            else:
+                match = bool(e.get('createdAt')) and _in_window(e.get('createdAt'))
+            if not match:
+                continue
+            if (e.get('paymentMethod') or 'cash') != 'cash':
+                continue
+            amt = float(e.get('amount', 0) or 0)
+            if amt > 0:
+                exp_c += _cents(amt)
+
+        debt_cash_c = 0
+        debt_card_c = 0
+        for dp in debt_payments or []:
+            if 'shiftId' in dp and dp['shiftId'] is not None:
+                match = dp['shiftId'] == shift['id']
+            else:
+                match = dp.get('user') == shift.get('user') and _in_window(dp.get('date', ''))
+            if not match:
+                continue
+            amt = float(dp.get('amount', 0) or 0)
+            if amt <= 0:
+                continue
+            if dp.get('method') == 'cash':
+                debt_cash_c += _cents(amt)
+            else:
+                debt_card_c += _cents(amt)
+
+        open_c = _cents(shift.get('openingCash', 0) or 0)
+        expected_c = open_c + cash_c + debt_cash_c - exp_c
+        return {
+            'salesCount': sales_count,
+            'cashSales': cash_c / 100,
+            'cardSales': card_c / 100,
+            'splitCashSales': split_cash_c / 100,
+            'splitCardSales': split_card_c / 100,
+            'cashRefunds': refund_cash_c / 100,
+            'cashExpenses': exp_c / 100,
+            'debtCashCollected': debt_cash_c / 100,
+            'debtCardCollected': debt_card_c / 100,
+            'expectedCash': expected_c / 100,
+        }
+
+    def open_shift(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الوردية غير صالحة'}
+            opening = payload.get('openingCash', 0)
+            cashier_name = str(payload.get('cashierName') or self._role).strip() or self._role
+            if not _is_num(opening) or opening < 0 or opening != opening:
+                return {'ok': False, 'error': 'أدخل رصيداً افتتاحياً صحيحاً (0 أو أكثر)'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                shifts = list(state.get('shifts', []))
+                if any(s.get('status') == 'open' and s.get('user') == self._role for s in shifts):
+                    db.rollback()
+                    return {'ok': False, 'error': 'توجد وردية مفتوحة بالفعل لهذا الحساب'}
+                new_id = max((int(s.get('id', 0)) for s in shifts), default=0) + 1
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                shift = {
+                    'id': new_id,
+                    'user': self._role,
+                    'cashierName': cashier_name,
+                    'openedAt': now_iso,
+                    'openingCash': round(float(opening) * 100) / 100,
+                    'status': 'open',
+                }
+                state['shifts'] = [shift] + shifts
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'shift': shift}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر فتح الوردية: ' + str(exc)}
+
+    def add_shift_expense(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات المصروف غير صالحة'}
+            shift_id = payload.get('shiftId')
+            title = str(payload.get('title') or '').strip()
+            amount = payload.get('amount')
+            category = str(payload.get('category') or 'مشتريات تشغيلية').strip() or 'مشتريات تشغيلية'
+            note = str(payload.get('note') or '').strip()
+            if type(shift_id) is not int or not title or not _is_num(amount) or amount <= 0 or amount != amount:
+                return {'ok': False, 'error': 'تحقق من بيان ومبلغ المصروف'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                shifts = state.get('shifts', [])
+                sh = next((s for s in shifts if s.get('id') == shift_id), None)
+                if not sh or sh.get('status') != 'open' or (self._role != ADMIN and sh.get('user') != self._role):
+                    db.rollback()
+                    return {'ok': False, 'error': 'الوردية غير مفتوحة'}
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                expense = {
+                    'id': int(time.time() * 1000),
+                    'title': title,
+                    'amount': round(float(amount) * 100) / 100,
+                    'category': category,
+                    'date': datetime.now().strftime('%Y-%m-%d'),
+                    'user': self._role,
+                    'createdAt': now_iso,
+                    'shiftId': shift_id,
+                    'paymentMethod': 'cash',
+                }
+                if note:
+                    expense['note'] = note
+                state['expenses'] = [expense] + list(state.get('expenses', []))
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'expense': expense}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر حفظ المصروف: ' + str(exc)}
+
+    def close_shift(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات التصكير غير صالحة'}
+            shift_id = payload.get('shiftId')
+            actual = payload.get('actualCash')
+            note = str(payload.get('note') or '').strip()
+            if type(shift_id) is not int or not _is_num(actual) or actual < 0 or actual != actual:
+                return {'ok': False, 'error': 'أدخل النقد الفعلي المعدود (0 أو أكثر)'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                shifts = list(state.get('shifts', []))
+                idx = next((i for i, s in enumerate(shifts) if s.get('id') == shift_id), None)
+                if idx is None:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الوردية غير موجودة'}
+                target = dict(shifts[idx])
+                if target.get('status') == 'closed':
+                    db.rollback()
+                    return {'ok': False, 'error': 'الوردية مغلقة بالفعل'}
+                if self._role != ADMIN and target.get('user') != self._role:
+                    db.rollback()
+                    return {'ok': False, 'error': 'لا يمكنك إغلاق وردية مستخدم آخر'}
+                closed_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                target['closedAt'] = closed_at
+                m = self._calc_shift_metrics(
+                    target,
+                    state['sales'],
+                    state.get('expenses', []),
+                    state.get('debtPayments', []),
+                )
+                actual_val = round(float(actual) * 100) / 100
+                variance_val = round((actual_val - m['expectedCash']) * 100) / 100
+                target.update(m)
+                target['status'] = 'closed'
+                target['actualCash'] = actual_val
+                target['variance'] = variance_val
+                if note:
+                    target['note'] = note
+                shifts[idx] = target
+                state['shifts'] = shifts
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'shift': target}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر إغلاق الوردية: ' + str(exc)}
+
+    def edit_closed_shift(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'تعديل وردية مغلقة متاح للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات التعديل غير صالحة'}
+            shift_id = payload.get('shiftId')
+            actual = payload.get('actualCash')
+            reason = str(payload.get('reason') or '').strip()
+            note = str(payload.get('note') or '').strip()
+            if len(reason) < 3:
+                return {'ok': False, 'error': 'يجب إدخال سبب واضح للتعديل (3 أحرف على الأقل)'}
+            if type(shift_id) is not int or not _is_num(actual) or actual < 0 or actual != actual:
+                return {'ok': False, 'error': 'أدخل النقد الفعلي المعدود (0 أو أكثر)'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                shifts = list(state.get('shifts', []))
+                idx = next((i for i, s in enumerate(shifts) if s.get('id') == shift_id), None)
+                if idx is None:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الوردية غير موجودة'}
+                target = dict(shifts[idx])
+                if target.get('status') != 'closed':
+                    db.rollback()
+                    return {'ok': False, 'error': 'هذه الوردية لا تزال مفتوحة'}
+                expected = float(target.get('expectedCash', 0) or 0)
+                prev_actual = float(target.get('actualCash', 0) or 0)
+                prev_var = float(target.get('variance', prev_actual - expected) or 0)
+                new_actual = round(float(actual) * 100) / 100
+                new_var = round((new_actual - expected) * 100) / 100
+                log_entry = {
+                    'date': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+                    'user': self._role,
+                    'reason': reason,
+                    'previousActualCash': prev_actual,
+                    'newActualCash': new_actual,
+                    'previousVariance': prev_var,
+                    'newVariance': new_var,
+                }
+                target['actualCash'] = new_actual
+                target['variance'] = new_var
+                if note:
+                    target['note'] = note
+                target['editLog'] = list(target.get('editLog', [])) + [log_entry]
+                shifts[idx] = target
+                state['shifts'] = shifts
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'shift': target}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر تعديل الوردية: ' + str(exc)}
+
+    def add_customer(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الزبون غير صالحة'}
+            name = str(payload.get('name') or '').strip()
+            phone = str(payload.get('phone') or '').strip()
+            note = str(payload.get('note') or '').strip()
+            if not name:
+                return {'ok': False, 'error': 'أدخل اسم الزبون'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                customers = list(state.get('customers', []))
+                new_id = max((int(c.get('id', 0)) for c in customers), default=0) + 1
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                customer = {
+                    'id': new_id,
+                    'name': name,
+                    'phone': phone,
+                    'createdAt': now_iso,
+                }
+                if note:
+                    customer['note'] = note
+                state['customers'] = [customer] + customers
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'customer': customer}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر إضافة الزبون: ' + str(exc)}
+
+    def record_debt_payment(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الدفعة غير صالحة'}
+            customer_id = payload.get('customerId')
+            amount = payload.get('amount')
+            method = str(payload.get('method') or 'cash')
+            sale_id = payload.get('saleId')
+            shift_id = payload.get('shiftId')
+            note = str(payload.get('note') or '').strip()
+            if type(customer_id) is not int or method not in ('cash', 'card'):
+                return {'ok': False, 'error': 'تحقق من الزبون وطريقة الدفع'}
+            if not _is_num(amount) or amount <= 0 or amount != amount:
+                return {'ok': False, 'error': 'أدخل مبلغاً صحيحاً أكبر من صفر'}
+            amount_c = round(float(amount) * 100)
+            if amount_c <= 0:
+                return {'ok': False, 'error': 'أدخل مبلغاً صحيحاً أكبر من صفر'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                customer = next((c for c in state.get('customers', []) if c.get('id') == customer_id), None)
+                if not customer:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الزبون غير موجود'}
+                active_shift_id = None
+                if shift_id is not None:
+                    sh = next((x for x in state.get('shifts', []) if x.get('id') == shift_id), None)
+                    if sh and sh.get('status') == 'open':
+                        active_shift_id = sh['id']
+                else:
+                    sh = next((x for x in state.get('shifts', []) if x.get('status') == 'open' and x.get('user') == self._role), None)
+                    if sh:
+                        active_shift_id = sh['id']
+
+                candidates = []
+                for s in state['sales']:
+                    if s.get('voided') or s.get('method') != 'آجل' or s.get('customerId') != customer_id:
+                        continue
+                    if sale_id is not None and s.get('id') != sale_id:
+                        continue
+                    tot_c = max(0, round(float(s.get('total', 0) or 0) * 100))
+                    paid_c = min(tot_c, max(0, round(float(s.get('creditPaid', 0) or 0) * 100)))
+                    rem_c = tot_c - paid_c
+                    if rem_c > 0:
+                        candidates.append((s, paid_c, rem_c))
+                candidates.sort(key=lambda item: int(item[0]['id']))
+                total_rem_c = sum(x[2] for x in candidates)
+                if total_rem_c <= 0:
+                    db.rollback()
+                    return {'ok': False, 'error': 'لا توجد ذمم متبقية مستحقة للسداد'}
+                if amount_c > total_rem_c:
+                    db.rollback()
+                    return {'ok': False, 'error': f'المبلغ يتجاوز الرصيد المتبقي ({total_rem_c / 100:.2f} د.ل)'}
+
+                left_c = amount_c
+                allocations = []
+                for s, paid_c, rem_c in candidates:
+                    if left_c <= 0:
+                        break
+                    take_c = min(left_c, rem_c)
+                    new_paid = (paid_c + take_c) / 100
+                    s['creditPaid'] = new_paid
+                    s['paid'] = new_paid
+                    db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), s['id']))
+                    allocations.append({'saleId': s['id'], 'amount': take_c / 100})
+                    left_c -= take_c
+
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                payment = {
+                    'id': int(time.time() * 1000),
+                    'date': now_iso,
+                    'user': self._role,
+                    'customerId': customer_id,
+                    'customerName': customer['name'],
+                    'amount': amount_c / 100,
+                    'method': method,
+                    'allocations': allocations,
+                }
+                if active_shift_id is not None:
+                    payment['shiftId'] = active_shift_id
+                if note:
+                    payment['note'] = note
+                state['debtPayments'] = [payment] + list(state.get('debtPayments', []))
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                state['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                return {'ok': True, 'state': state, 'payment': payment}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر تسجيل الدفعة: ' + str(exc)}
 
     def return_item(self, payload):
         with self._lock, closing(sqlite3.connect(self._path)) as db:
@@ -262,20 +746,29 @@ class StoreAPI:
                 new_total = new_sub - new_disc
                 refund_cents = max(0, old_total - new_total)
 
-                if 'cashPaid' in sale or 'cardPaid' in sale:
-                    old_cash = max(0, cents(sale.get('cashPaid', 0)))
-                    old_card = max(0, cents(sale.get('cardPaid', 0)))
-                elif sale.get('method') == 'بطاقة':
+                is_credit = sale.get('method') == 'آجل'
+                if is_credit:
                     old_cash = 0
-                    old_card = max(0, old_total)
-                else:
-                    old_cash = max(0, old_total)
                     old_card = 0
+                    refund_cash_cents = 0
+                    refund_card_cents = 0
+                    new_cash = 0
+                    new_card = 0
+                else:
+                    if 'cashPaid' in sale or 'cardPaid' in sale:
+                        old_cash = max(0, cents(sale.get('cashPaid', 0)))
+                        old_card = max(0, cents(sale.get('cardPaid', 0)))
+                    elif sale.get('method') == 'بطاقة':
+                        old_cash = 0
+                        old_card = max(0, old_total)
+                    else:
+                        old_cash = max(0, old_total)
+                        old_card = 0
 
-                refund_cash_cents = min(old_cash, refund_cents)
-                refund_card_cents = min(old_card, max(0, refund_cents - refund_cash_cents))
-                new_cash = max(0, old_cash - refund_cash_cents)
-                new_card = max(0, old_card - refund_card_cents)
+                    refund_cash_cents = min(old_cash, refund_cents)
+                    refund_card_cents = min(old_card, max(0, refund_cents - refund_cash_cents))
+                    new_cash = max(0, old_cash - refund_cash_cents)
+                    new_card = max(0, old_card - refund_card_cents)
 
                 new_items = []
                 for it in items:
@@ -287,7 +780,7 @@ class StoreAPI:
 
                 is_voided = len(new_items) == 0
                 new_method = sale.get('method', 'نقدي')
-                if not is_voided:
+                if not is_voided and not is_credit:
                     if new_cash > 0 and new_card > 0:
                         new_method = 'مقسم'
                     elif new_card > 0:
@@ -310,11 +803,16 @@ class StoreAPI:
                 sale['items'] = new_items
                 sale['discount'] = new_disc / 100
                 sale['total'] = new_total / 100
-                sale['paid'] = new_total / 100
+                if is_credit:
+                    next_cp = min(float(sale.get('creditPaid', 0) or 0), new_total / 100)
+                    sale['creditPaid'] = round(next_cp * 100) / 100
+                    sale['paid'] = sale['creditPaid']
+                else:
+                    sale['paid'] = new_total / 100
                 sale['method'] = new_method
                 sale['cashPaid'] = new_cash / 100
                 sale['cardPaid'] = new_card / 100
-                sale['cashReceived'] = 0 if is_voided else new_cash / 100
+                sale['cashReceived'] = 0 if (is_voided or is_credit) else new_cash / 100
                 sale['returnedTotal'] = round((float(sale.get('returnedTotal', 0)) + refund_cents / 100) * 100) / 100
                 sale['returns'] = list(sale.get('returns', [])) + [return_entry]
                 if is_voided:
@@ -370,6 +868,12 @@ class StoreAPI:
             rev, old = self._read(db)
             if self._rev != rev:
                 return False
+            # Protect closed shifts from being altered or deleted via generic save()
+            old_closed = {s['id']: s for s in old.get('shifts', []) if s.get('status') == 'closed'}
+            new_shifts_map = {s['id']: s for s in state.get('shifts', []) if isinstance(s, dict) and 'id' in s}
+            for sid, closed_shift in old_closed.items():
+                if new_shifts_map.get(sid) != closed_shift:
+                    return False
             sales = state['sales']
             if len(sales) == len(old['sales']) + 1:
                 if not self._sale(old, sales[0]) or state != old:

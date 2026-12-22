@@ -44,7 +44,7 @@ export type ReturnFailure = {
 export function getSalePaymentSplit(
   sale: Pick<Sale, "method" | "total" | "cashPaid" | "cardPaid" | "voided">,
 ): PaymentSplit {
-  if (sale.voided) return { cash: 0, card: 0 };
+  if (sale.voided || sale.method === "آجل") return { cash: 0, card: 0 };
   if (
     typeof sale.cashPaid === "number" ||
     typeof sale.cardPaid === "number"
@@ -138,10 +138,11 @@ export function computeRefundBreakdown(
   const refundCents = Math.max(0, oldTotal - newTotal);
 
   const split = getSalePaymentSplit(sale);
-  const oldCash = toCents(split.cash);
-  const oldCard = toCents(split.card);
-  const refundCashCents = Math.min(oldCash, refundCents);
-  const refundCardCents = Math.max(0, refundCents - refundCashCents);
+  const isCredit = sale.method === "آجل";
+  const oldCash = isCredit ? 0 : toCents(split.cash);
+  const oldCard = isCredit ? 0 : toCents(split.card);
+  const refundCashCents = isCredit ? 0 : Math.min(oldCash, refundCents);
+  const refundCardCents = isCredit ? 0 : Math.max(0, refundCents - refundCashCents);
   const newCash = Math.max(0, oldCash - refundCashCents);
   const newCard = Math.max(0, oldCard - refundCardCents);
 
@@ -193,7 +194,8 @@ export function applyReturnToStore(
 
   const isNowVoided = newItems.length === 0;
   let newMethod = sale.method;
-  if (!isNowVoided) {
+  const isCredit = sale.method === "آجل";
+  if (!isNowVoided && !isCredit) {
     if (calc.newCashPaid > 0 && calc.newCardPaid > 0) newMethod = "مقسم";
     else if (calc.newCardPaid > 0) newMethod = "بطاقة";
     else newMethod = "نقدي";
@@ -211,18 +213,22 @@ export function applyReturnToStore(
     reason: req.reason?.trim() || "ترجيع زبون",
   };
 
+  const nextCreditPaid = isCredit
+    ? Math.min(round2(sale.creditPaid ?? 0), calc.newTotal)
+    : undefined;
   const updatedSale: Sale = {
     ...sale,
     items: newItems,
     discount: calc.newDiscount,
     total: calc.newTotal,
-    paid: calc.newTotal,
+    paid: isCredit ? (nextCreditPaid ?? 0) : calc.newTotal,
     method: newMethod,
-    cashPaid: calc.newCashPaid,
-    cardPaid: calc.newCardPaid,
-    cashReceived: isNowVoided ? 0 : calc.newCashPaid,
+    cashPaid: isCredit ? 0 : calc.newCashPaid,
+    cardPaid: isCredit ? 0 : calc.newCardPaid,
+    cashReceived: isNowVoided || isCredit ? 0 : calc.newCashPaid,
     returnedTotal: round2((sale.returnedTotal || 0) + calc.refund),
     returns: [...(sale.returns || []), returnEntry],
+    ...(isCredit ? { creditPaid: nextCreditPaid } : {}),
     ...(isNowVoided ? { voided: true } : {}),
   };
 
@@ -318,6 +324,9 @@ export function validateSplitPayment(
 }
 
 export function formatPaymentLabel(sale: Sale): string {
+  if (sale.method === "آجل") {
+    return sale.customerName ? `آجل (${sale.customerName})` : "آجل / دين";
+  }
   if (sale.method !== "مقسم") return sale.method;
   const split = getSalePaymentSplit(sale);
   return `مقسم (كاش ${split.cash.toFixed(2)} • بطاقة ${split.card.toFixed(2)})`;
