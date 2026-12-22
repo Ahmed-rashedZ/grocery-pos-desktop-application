@@ -674,6 +674,341 @@ class StoreAPI:
                     pass
                 return {'ok': False, 'error': 'تعذّر تسجيل الدفعة: ' + str(exc)}
 
+    def _sync_closed_shift_after_debt_change(self, state, shift_id, reason, now_iso):
+        if shift_id is None:
+            return
+        shifts = list(state.get('shifts', []))
+        idx = next((i for i, x in enumerate(shifts) if x.get('id') == shift_id), None)
+        if idx is None or shifts[idx].get('status') != 'closed':
+            return
+        sh = dict(shifts[idx])
+        prev_actual = float(sh.get('actualCash', 0) or 0)
+        prev_var = float(sh.get('variance', prev_actual - float(sh.get('expectedCash', 0) or 0)) or 0)
+        m = self._calc_shift_metrics(
+            sh,
+            state['sales'],
+            state.get('expenses', []),
+            state.get('debtPayments', []),
+        )
+        sh.update(m)
+        new_var = round((prev_actual - m['expectedCash']) * 100) / 100
+        sh['variance'] = new_var
+        sh['editLog'] = list(sh.get('editLog', [])) + [{
+            'date': now_iso,
+            'user': self._role,
+            'reason': f'تعديل/حذف دفعة دين: {reason}',
+            'previousActualCash': prev_actual,
+            'newActualCash': prev_actual,
+            'previousVariance': prev_var,
+            'newVariance': new_var,
+        }]
+        shifts[idx] = sh
+        state['shifts'] = shifts
+
+    def create_credit_sale(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الفاتورة الآجلة غير صالحة'}
+            sale = payload.get('sale')
+            initial_paid = payload.get('initialPaid', 0)
+            initial_method = str(payload.get('initialMethod') or 'cash')
+            if not isinstance(sale, dict) or sale.get('method') != 'آجل':
+                return {'ok': False, 'error': 'نوع الفاتورة يجب أن يكون آجلاً'}
+            if initial_method not in ('cash', 'card'):
+                return {'ok': False, 'error': 'وسيلة الدفع الأولية غير صالحة'}
+            if not _is_num(initial_paid) or initial_paid != initial_paid or initial_paid < 0:
+                return {'ok': False, 'error': 'المبلغ المدفوع الآن لا يمكن أن يكون سالباً'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, old = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                # Validate base sale with zero initial cash/card/creditPaid first using _sale
+                base_sale = dict(sale)
+                base_sale['cashPaid'] = 0
+                base_sale['cardPaid'] = 0
+                base_sale['cashReceived'] = 0
+                base_sale['creditPaid'] = 0
+                base_sale['paid'] = 0
+                if not self._sale(old, base_sale):
+                    db.rollback()
+                    return {'ok': False, 'error': 'تعذّر التحقق من بنود الفاتورة أو الرصيد أو الزبون أو الوردية'}
+
+                saved_sale = old['sales'][0]
+                total_c = round(float(saved_sale['total']) * 100)
+                init_c = round(float(initial_paid) * 100)
+                if init_c > total_c:
+                    db.rollback()
+                    return {'ok': False, 'error': f'المبلغ المدفوع الآن ({init_c / 100:.2f} د.ل) يتجاوز إجمالي الفاتورة ({total_c / 100:.2f} د.ل)'}
+
+                customer = next((c for c in old.get('customers', []) if c.get('id') == saved_sale.get('customerId')), None)
+                if not customer:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الزبون غير موجود'}
+                saved_sale['customerName'] = customer['name']
+                init_val = init_c / 100
+                saved_sale['creditPaid'] = init_val
+                saved_sale['paid'] = init_val
+
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                payment = None
+                if init_c > 0:
+                    shift_id = saved_sale.get('shiftId')
+                    if shift_id is None:
+                        sh = next((x for x in old.get('shifts', []) if x.get('status') == 'open' and x.get('user') == self._role), None)
+                        shift_id = sh['id'] if sh else None
+                    payment = {
+                        'id': int(time.time() * 1000),
+                        'date': now_iso,
+                        'user': self._role,
+                        'customerId': customer['id'],
+                        'customerName': customer['name'],
+                        'amount': init_val,
+                        'method': initial_method,
+                        'note': f"دفعة أولية مع الفاتورة #{str(saved_sale['id']).zfill(5)}",
+                        'allocations': [{'saleId': saved_sale['id'], 'amount': init_val}],
+                    }
+                    if shift_id is not None:
+                        payment['shiftId'] = shift_id
+                    old['debtPayments'] = [payment] + list(old.get('debtPayments', []))
+                    audit_entry = {
+                        'date': now_iso,
+                        'user': self._role,
+                        'action': 'initial',
+                        'customerId': customer['id'],
+                        'customerName': customer['name'],
+                        'paymentId': payment['id'],
+                        'reason': f"دفعة أولية عند تسجيل الفاتورة الآجلة #{str(saved_sale['id']).zfill(5)}",
+                        'newAmount': init_val,
+                        'newMethod': initial_method,
+                        'affectedSales': [saved_sale['id']],
+                    }
+                    if shift_id is not None:
+                        audit_entry['shiftId'] = shift_id
+                    old['debtAuditLog'] = [audit_entry] + list(old.get('debtAuditLog', []))
+
+                db.execute('INSERT INTO sales VALUES (?,?)', (saved_sale['id'], json.dumps(saved_sale, ensure_ascii=False)))
+                data = {k: v for k, v in old.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                old['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                return {'ok': True, 'state': old, 'sale': saved_sale, 'payment': payment}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر حفظ الفاتورة الآجلة: ' + str(exc)}
+
+    def edit_debt_payment(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'تعديل الدفعات السابقة متاح لحساب الأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات التعديل غير صالحة'}
+            payment_id = payload.get('paymentId')
+            new_amount = payload.get('amount')
+            new_method = str(payload.get('method') or 'cash')
+            note = str(payload.get('note') or '').strip()
+            reason = str(payload.get('reason') or '').strip()
+            if len(reason) < 3:
+                return {'ok': False, 'error': 'يجب إدخال سبب التعديل (3 أحرف على الأقل)'}
+            if type(payment_id) is not int or new_method not in ('cash', 'card'):
+                return {'ok': False, 'error': 'تحقق من معرّف الدفعة ووسيلة الدفع'}
+            if not _is_num(new_amount) or new_amount <= 0 or new_amount != new_amount:
+                return {'ok': False, 'error': 'أدخل مبلغاً صحيحاً أكبر من صفر'}
+            new_amount_c = round(float(new_amount) * 100)
+            if new_amount_c <= 0:
+                return {'ok': False, 'error': 'أدخل مبلغاً صحيحاً أكبر من صفر'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                payments = list(state.get('debtPayments', []))
+                idx = next((i for i, p in enumerate(payments) if p.get('id') == payment_id), None)
+                if idx is None:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الدفعة غير موجودة'}
+                target = dict(payments[idx])
+                prev_allocs = list(target.get('allocations', []))
+                prev_sale_ids = [a['saleId'] for a in prev_allocs]
+                sales_by_id = {s['id']: s for s in state['sales']}
+
+                # Roll back old allocations
+                touched_ids = set()
+                for a in prev_allocs:
+                    s = sales_by_id.get(a['saleId'])
+                    if not s:
+                        continue
+                    prev_c = round(float(s.get('creditPaid', 0) or 0) * 100)
+                    back_c = round(float(a.get('amount', 0) or 0) * 100)
+                    nv = max(0, prev_c - back_c) / 100
+                    s['creditPaid'] = nv
+                    s['paid'] = nv
+                    touched_ids.add(s['id'])
+
+                # Re-allocate across previously allocated invoices first, then other unpaid invoices
+                candidates = []
+                for s in state['sales']:
+                    if s.get('voided') or s.get('method') != 'آجل' or s.get('customerId') != target.get('customerId'):
+                        continue
+                    tot_c = max(0, round(float(s.get('total', 0) or 0) * 100))
+                    paid_c = min(tot_c, max(0, round(float(s.get('creditPaid', 0) or 0) * 100)))
+                    rem_c = tot_c - paid_c
+                    if rem_c > 0:
+                        candidates.append((s, paid_c, rem_c))
+                candidates.sort(key=lambda item: (0 if item[0]['id'] in prev_sale_ids else 1, int(item[0]['id'])))
+                max_rem_c = sum(x[2] for x in candidates)
+                if new_amount_c > max_rem_c:
+                    db.rollback()
+                    return {'ok': False, 'error': f'المبلغ الجديد يتجاوز إجمالي المستحق على الفواتير ({max_rem_c / 100:.2f} د.ل)'}
+
+                left_c = new_amount_c
+                new_allocs = []
+                for s, paid_c, rem_c in candidates:
+                    if left_c <= 0:
+                        break
+                    take_c = min(left_c, rem_c)
+                    nv = (paid_c + take_c) / 100
+                    s['creditPaid'] = nv
+                    s['paid'] = nv
+                    touched_ids.add(s['id'])
+                    new_allocs.append({'saleId': s['id'], 'amount': take_c / 100})
+                    left_c -= take_c
+
+                for sid in touched_ids:
+                    s = sales_by_id[sid]
+                    db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), sid))
+
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                prev_amount = float(target.get('amount', 0) or 0)
+                prev_method = str(target.get('method', 'cash'))
+                target['editLog'] = list(target.get('editLog', [])) + [{
+                    'date': now_iso,
+                    'user': self._role,
+                    'reason': reason,
+                    'previousAmount': prev_amount,
+                    'newAmount': new_amount_c / 100,
+                    'previousMethod': prev_method,
+                    'newMethod': new_method,
+                }]
+                target['amount'] = new_amount_c / 100
+                target['method'] = new_method
+                target['allocations'] = new_allocs
+                if note:
+                    target['note'] = note
+                payments[idx] = target
+                state['debtPayments'] = payments
+
+                audit_entry = {
+                    'date': now_iso,
+                    'user': self._role,
+                    'action': 'edit',
+                    'customerId': target['customerId'],
+                    'customerName': target.get('customerName', ''),
+                    'paymentId': payment_id,
+                    'reason': reason,
+                    'previousAmount': prev_amount,
+                    'newAmount': new_amount_c / 100,
+                    'previousMethod': prev_method,
+                    'newMethod': new_method,
+                    'affectedSales': sorted(touched_ids),
+                }
+                if target.get('shiftId') is not None:
+                    audit_entry['shiftId'] = target['shiftId']
+                state['debtAuditLog'] = [audit_entry] + list(state.get('debtAuditLog', []))
+
+                self._sync_closed_shift_after_debt_change(state, target.get('shiftId'), reason, now_iso)
+
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                state['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                return {'ok': True, 'state': state, 'payment': target}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر تعديل الدفعة: ' + str(exc)}
+
+    def delete_debt_payment(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'حذف الدفعات السابقة متاح لحساب الأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الحذف غير صالحة'}
+            payment_id = payload.get('paymentId')
+            reason = str(payload.get('reason') or '').strip()
+            if type(payment_id) is not int:
+                return {'ok': False, 'error': 'معرّف الدفعة غير صالح'}
+            if len(reason) < 3:
+                return {'ok': False, 'error': 'يجب إدخال سبب الحذف (3 أحرف على الأقل)'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                payments = list(state.get('debtPayments', []))
+                target = next((p for p in payments if p.get('id') == payment_id), None)
+                if not target:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الدفعة غير موجودة'}
+                sales_by_id = {s['id']: s for s in state['sales']}
+                touched_ids = set()
+                for a in target.get('allocations', []):
+                    s = sales_by_id.get(a['saleId'])
+                    if not s:
+                        continue
+                    prev_c = round(float(s.get('creditPaid', 0) or 0) * 100)
+                    back_c = round(float(a.get('amount', 0) or 0) * 100)
+                    nv = max(0, prev_c - back_c) / 100
+                    s['creditPaid'] = nv
+                    s['paid'] = nv
+                    touched_ids.add(s['id'])
+                    db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), s['id']))
+
+                state['debtPayments'] = [p for p in payments if p.get('id') != payment_id]
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                audit_entry = {
+                    'date': now_iso,
+                    'user': self._role,
+                    'action': 'delete',
+                    'customerId': target['customerId'],
+                    'customerName': target.get('customerName', ''),
+                    'paymentId': payment_id,
+                    'reason': reason,
+                    'previousAmount': float(target.get('amount', 0) or 0),
+                    'previousMethod': str(target.get('method', 'cash')),
+                    'affectedSales': sorted(touched_ids),
+                }
+                if target.get('shiftId') is not None:
+                    audit_entry['shiftId'] = target['shiftId']
+                state['debtAuditLog'] = [audit_entry] + list(state.get('debtAuditLog', []))
+
+                self._sync_closed_shift_after_debt_change(state, target.get('shiftId'), reason, now_iso)
+
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                state['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                return {'ok': True, 'state': state}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر حذف الدفعة: ' + str(exc)}
+
     def return_item(self, payload):
         with self._lock, closing(sqlite3.connect(self._path)) as db:
             if not self._role:

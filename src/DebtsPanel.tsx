@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   BookUser,
   Plus,
@@ -8,8 +8,15 @@ import {
   X,
   Phone,
   CheckCircle2,
+  Pencil,
+  Trash2,
+  History,
+  FileText,
+  Wallet,
+  ShieldAlert,
 } from "lucide-react";
 import {
+  DebtPayment,
   Sale,
   Shift,
   Store,
@@ -24,6 +31,8 @@ import {
 import { migrateStore } from "./utils/inventory";
 import {
   addCustomerInStore,
+  deleteDebtPaymentInStore,
+  editDebtPaymentInStore,
   getCustomerDebtSummaries,
   getTotalDebtTotals,
   recordDebtPaymentInStore,
@@ -32,15 +41,19 @@ import {
 type Props = {
   db: Store;
   user: string;
+  admin: boolean;
   activeShift: Shift | null;
   onUpdateStore: (next: Store) => void;
   notify: (t: string) => void;
   openReceipt: (s: Sale) => void;
 };
 
+type DetailTab = "summary" | "payments" | "history";
+
 export default function DebtsPanel({
   db,
   user,
+  admin,
   activeShift,
   onUpdateStore,
   notify,
@@ -49,6 +62,7 @@ export default function DebtsPanel({
   const [query, setQuery] = useState("");
   const [filterMode, setFilterMode] = useState<"all" | "owing" | "settled">("all");
   const [selectedCustId, setSelectedCustId] = useState<number | null>(null);
+  const [detailTab, setDetailTab] = useState<DetailTab>("summary");
   const [addOpen, setAddOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [newPhone, setNewPhone] = useState("");
@@ -57,7 +71,20 @@ export default function DebtsPanel({
   const [payAmount, setPayAmount] = useState("");
   const [payMethod, setPayMethod] = useState<"cash" | "card">("cash");
   const [payNote, setPayNote] = useState("");
+  const [payError, setPayError] = useState("");
+  const [paySuccess, setPaySuccess] = useState("");
+  const [editingPayment, setEditingPayment] = useState<DebtPayment | null>(null);
+  const [editPayAmount, setEditPayAmount] = useState("");
+  const [editPayMethod, setEditPayMethod] = useState<"cash" | "card">("cash");
+  const [editPayNote, setEditPayNote] = useState("");
+  const [editPayReason, setEditPayReason] = useState("");
+  const [editPayError, setEditPayError] = useState("");
+  const [deletingPayment, setDeletingPayment] = useState<DebtPayment | null>(null);
+  const [delPayReason, setDelPayReason] = useState("");
+  const [delPayError, setDelPayError] = useState("");
+  const [addError, setAddError] = useState("");
   const [working, setWorking] = useState(false);
+  const payAmountInputRef = useRef<HTMLInputElement>(null);
 
   const summaries = useMemo(
     () => getCustomerDebtSummaries(db.customers, db.sales, db.debtPayments),
@@ -89,8 +116,42 @@ export default function DebtsPanel({
     [summaries, selectedCustId],
   );
 
+  const customerAuditEntries = useMemo(() => {
+    if (!activeSummary) return [];
+    return (db.debtAuditLog ?? []).filter(
+      (e) => e.customerId === activeSummary.customer.id,
+    );
+  }, [db.debtAuditLog, activeSummary]);
+
+  function openCustomer(custId: number, initialTab: DetailTab = "summary", prefillBalance = 0) {
+    setSelectedCustId(custId);
+    setDetailTab(initialTab);
+    setPaySaleId(null);
+    setPayAmount(prefillBalance > 0 ? prefillBalance.toFixed(2) : "");
+    setPayNote("");
+    setPayError("");
+    setPaySuccess("");
+  }
+
+  function jumpToPayInvoice(saleId: number, remaining: number) {
+    setPaySaleId(saleId);
+    setPayAmount(remaining.toFixed(2));
+    setPayError("");
+    setPaySuccess("");
+    setDetailTab("payments");
+    window.setTimeout(() => {
+      payAmountInputRef.current?.focus();
+      payAmountInputRef.current?.select();
+    }, 60);
+  }
+
   async function submitNewCustomer() {
-    if (!newName.trim()) return notify("أدخل اسم الزبون");
+    setAddError("");
+    if (!newName.trim()) {
+      const msg = "أدخل اسم الزبون";
+      setAddError(msg);
+      return notify(msg);
+    }
     setWorking(true);
     try {
       if (desktop) {
@@ -99,75 +160,38 @@ export default function DebtsPanel({
           phone: newPhone.trim(),
           note: newNote.trim(),
         });
-        if (!res?.ok) return notify(res?.error || "تعذّر إضافة الزبون");
+        if (!res?.ok) {
+          const err = res?.error || "تعذّر إضافة الزبون";
+          setAddError(err);
+          return notify(err);
+        }
         onUpdateStore(migrateStore(res.state, demo));
-        setSelectedCustId(res.customer.id);
+        openCustomer(res.customer.id, "summary");
       } else {
         const res = addCustomerInStore(db, {
           name: newName.trim(),
           phone: newPhone.trim(),
           note: newNote.trim(),
         });
-        if (!res.ok) return notify(res.error);
+        if (!res.ok) {
+          setAddError(res.error);
+          return notify(res.error);
+        }
         localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         onUpdateStore(res.store);
-        setSelectedCustId(res.customer.id);
+        openCustomer(res.customer.id, "summary");
       }
       setNewName("");
       setNewPhone("");
       setNewNote("");
       setAddOpen(false);
       notify("تمت إضافة ملف الزبون بنجاح");
-    } catch {
-      notify("حدث خطأ أثناء إضافة الزبون");
-    } finally {
-      setWorking(false);
-    }
-  }
-
-  async function submitPayment() {
-    if (!activeSummary) return;
-    const amt = Number(payAmount);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      return notify("أدخل مبلغ دفعة صحيحاً أكبر من صفر");
-    }
-    setWorking(true);
-    try {
-      if (desktop) {
-        const res = await api().record_debt_payment({
-          customerId: activeSummary.customer.id,
-          amount: amt,
-          method: payMethod,
-          saleId: paySaleId ?? undefined,
-          shiftId: activeShift?.id,
-          note: payNote.trim(),
-        });
-        if (!res?.ok) return notify(res?.error || "تعذّر تسجيل الدفعة");
-        onUpdateStore(migrateStore(res.state, demo));
-      } else {
-        const res = recordDebtPaymentInStore(db, {
-          customerId: activeSummary.customer.id,
-          amount: amt,
-          method: payMethod,
-          user,
-          saleId: paySaleId ?? undefined,
-          shiftId: activeShift?.id,
-          note: payNote.trim(),
-        });
-        if (!res.ok) return notify(res.error);
-        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
-        onUpdateStore(res.store);
-      }
-      setPayAmount("");
-      setPayNote("");
-      setPaySaleId(null);
-      notify(
-        payMethod === "cash" && activeShift
-          ? `تم تسجيل دفعة كاش ${money(amt)} وإضافتها للوردية #${activeShift.id}`
-          : `تم تسجيل دفعة ${payMethod === "cash" ? "كاش" : "بطاقة"} بقيمة ${money(amt)}`,
-      );
-    } catch {
-      notify("حدث خطأ أثناء تسجيل الدفعة");
+    } catch (err) {
+      console.error("add_customer failed:", err);
+      const detail = err instanceof Error ? err.message : "خطأ غير متوقع";
+      const msg = `حدث خطأ أثناء إضافة الزبون: ${detail}`;
+      setAddError(msg);
+      notify(msg);
     } finally {
       setWorking(false);
     }
@@ -179,11 +203,235 @@ export default function DebtsPanel({
       : activeSummary.balance
     : 0;
 
+  async function submitPayment() {
+    setPayError("");
+    setPaySuccess("");
+    if (!activeSummary) {
+      const msg = "لم يتم تحديد حساب الزبون";
+      setPayError(msg);
+      return notify(msg);
+    }
+    const trimmed = payAmount.trim();
+    const amt = trimmed === "" ? NaN : Number(trimmed);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      const msg = "أدخل مبلغ دفعة صحيحاً أكبر من صفر";
+      setPayError(msg);
+      payAmountInputRef.current?.focus();
+      return notify(msg);
+    }
+    if (Math.round(amt * 100) > Math.round(maxPayable * 100)) {
+      const msg = `المبلغ (${money(amt)}) يتجاوز الرصيد المستحق (${money(maxPayable)})`;
+      setPayError(msg);
+      payAmountInputRef.current?.focus();
+      return notify(msg);
+    }
+    setWorking(true);
+    try {
+      if (desktop) {
+        const res = await api().record_debt_payment({
+          customerId: activeSummary.customer.id,
+          amount: amt,
+          method: payMethod,
+          ...(paySaleId !== null ? { saleId: paySaleId } : {}),
+          ...(activeShift?.id ? { shiftId: activeShift.id } : {}),
+          note: payNote.trim(),
+        });
+        if (!res?.ok) {
+          const err = res?.error || "تعذّر تسجيل الدفعة في قاعدة البيانات";
+          setPayError(err);
+          return notify(err);
+        }
+        onUpdateStore(migrateStore(res.state, demo));
+      } else {
+        const res = recordDebtPaymentInStore(db, {
+          customerId: activeSummary.customer.id,
+          amount: amt,
+          method: payMethod,
+          user,
+          saleId: paySaleId,
+          shiftId: activeShift?.id,
+          note: payNote.trim(),
+        });
+        if (!res.ok) {
+          setPayError(res.error);
+          return notify(res.error);
+        }
+        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        onUpdateStore(res.store);
+      }
+      const okMsg =
+        payMethod === "cash" && activeShift
+          ? `تم تسجيل دفعة كاش ${money(amt)} وإضافتها تلقائياً للوردية #${activeShift.id}`
+          : `تم تسجيل دفعة ${payMethod === "cash" ? "كاش" : "بطاقة"} بقيمة ${money(amt)}`;
+      setPayAmount("");
+      setPayNote("");
+      setPaySaleId(null);
+      setPaySuccess(okMsg);
+      notify(okMsg);
+    } catch (err) {
+      console.error("record_debt_payment failed:", err);
+      const detail = err instanceof Error ? err.message : "خطأ غير متوقع";
+      const msg = `تعذّر حفظ الدفعة: ${detail}`;
+      setPayError(msg);
+      notify(msg);
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  function startEditPayment(p: DebtPayment) {
+    setEditingPayment(p);
+    setEditPayAmount(p.amount.toFixed(2));
+    setEditPayMethod(p.method);
+    setEditPayNote(p.note ?? "");
+    setEditPayReason("");
+    setEditPayError("");
+  }
+
+  async function submitEditPayment() {
+    setEditPayError("");
+    if (!editingPayment) return;
+    if (!admin) {
+      setEditPayError("تعديل الدفعات السابقة متاح لحساب الأدمن فقط");
+      return notify("تعديل الدفعات السابقة متاح لحساب الأدمن فقط");
+    }
+    const amt = Number(editPayAmount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      const msg = "أدخل مبلغاً صحيحاً أكبر من صفر";
+      setEditPayError(msg);
+      return notify(msg);
+    }
+    if (editPayReason.trim().length < 3) {
+      const msg = "اكتب سبب التعديل بوضوح (3 أحرف على الأقل)";
+      setEditPayError(msg);
+      return notify(msg);
+    }
+    setWorking(true);
+    try {
+      if (desktop) {
+        const res = await api().edit_debt_payment({
+          paymentId: editingPayment.id,
+          amount: amt,
+          method: editPayMethod,
+          note: editPayNote.trim(),
+          reason: editPayReason.trim(),
+        });
+        if (!res?.ok) {
+          const err = res?.error || "تعذّر تعديل الدفعة";
+          setEditPayError(err);
+          return notify(err);
+        }
+        onUpdateStore(migrateStore(res.state, demo));
+      } else {
+        const res = editDebtPaymentInStore(db, {
+          paymentId: editingPayment.id,
+          amount: amt,
+          method: editPayMethod,
+          note: editPayNote.trim(),
+          reason: editPayReason.trim(),
+          user,
+          isAdmin: admin,
+        });
+        if (!res.ok) {
+          setEditPayError(res.error);
+          return notify(res.error);
+        }
+        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        onUpdateStore(res.store);
+      }
+      setEditingPayment(null);
+      setPaySuccess("تم تعديل الدفعة وإعادة حساب أرصدة الفواتير والوردية");
+      notify("تم تعديل الدفعة بنجاح");
+    } catch (err) {
+      console.error("edit_debt_payment failed:", err);
+      const detail = err instanceof Error ? err.message : "خطأ غير متوقع";
+      const msg = `فشل تعديل الدفعة: ${detail}`;
+      setEditPayError(msg);
+      notify(msg);
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  function startDeletePayment(p: DebtPayment) {
+    setDeletingPayment(p);
+    setDelPayReason("");
+    setDelPayError("");
+  }
+
+  async function submitDeletePayment() {
+    setDelPayError("");
+    if (!deletingPayment) return;
+    if (!admin) {
+      setDelPayError("حذف الدفعات السابقة متاح لحساب الأدمن فقط");
+      return notify("حذف الدفعات السابقة متاح لحساب الأدمن فقط");
+    }
+    if (delPayReason.trim().length < 3) {
+      const msg = "اكتب سبب الحذف بوضوح (3 أحرف على الأقل)";
+      setDelPayError(msg);
+      return notify(msg);
+    }
+    setWorking(true);
+    try {
+      if (desktop) {
+        const res = await api().delete_debt_payment({
+          paymentId: deletingPayment.id,
+          reason: delPayReason.trim(),
+        });
+        if (!res?.ok) {
+          const err = res?.error || "تعذّر حذف الدفعة";
+          setDelPayError(err);
+          return notify(err);
+        }
+        onUpdateStore(migrateStore(res.state, demo));
+      } else {
+        const res = deleteDebtPaymentInStore(db, {
+          paymentId: deletingPayment.id,
+          reason: delPayReason.trim(),
+          user,
+          isAdmin: admin,
+        });
+        if (!res.ok) {
+          setDelPayError(res.error);
+          return notify(res.error);
+        }
+        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        onUpdateStore(res.store);
+      }
+      setDeletingPayment(null);
+      setPaySuccess("تم حذف الدفعة وإرجاع قيمتها إلى رصيد الفواتير والزبون");
+      notify("تم حذف الدفعة بنجاح");
+    } catch (err) {
+      console.error("delete_debt_payment failed:", err);
+      const detail = err instanceof Error ? err.message : "خطأ غير متوقع";
+      const msg = `فشل حذف الدفعة: ${detail}`;
+      setDelPayError(msg);
+      notify(msg);
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  function getShiftTag(shiftId?: number) {
+    if (!shiftId) return null;
+    const sh = (db.shifts ?? []).find((s) => s.id === shiftId);
+    if (!sh) return `وردية #${shiftId}`;
+    return sh.status === "closed"
+      ? `وردية مغلقة #${shiftId} (سيُعاد حسابها وتوثيق التعديل)`
+      : `وردية مفتوحة #${shiftId} (تُحدّث تلقائياً)`;
+  }
+
   return (
     <section className="manager">
       <div className="heading">
         <h1>الديون والذمم</h1>
-        <button className="primary" onClick={() => setAddOpen(true)}>
+        <button
+          className="primary"
+          onClick={() => {
+            setAddError("");
+            setAddOpen(true);
+          }}
+        >
           <Plus />
           إضافة زبون
         </button>
@@ -270,11 +518,7 @@ export default function DebtsPanel({
                     <button
                       type="button"
                       className="product-row-btn"
-                      onClick={() => {
-                        setSelectedCustId(r.customer.id);
-                        setPaySaleId(null);
-                        setPayAmount("");
-                      }}
+                      onClick={() => openCustomer(r.customer.id, "summary", r.balance)}
                     >
                       <BookUser size={18} className="green" />
                       <div>
@@ -297,11 +541,7 @@ export default function DebtsPanel({
                     <button
                       type="button"
                       className="row-action-btn"
-                      onClick={() => {
-                        setSelectedCustId(r.customer.id);
-                        setPaySaleId(null);
-                        setPayAmount(r.balance > 0 ? r.balance.toFixed(2) : "");
-                      }}
+                      onClick={() => openCustomer(r.customer.id, "summary", r.balance)}
                     >
                       التفاصيل / تسجيل دفعة
                     </button>
@@ -322,6 +562,7 @@ export default function DebtsPanel({
         >
           <form
             className="dialog"
+            noValidate
             onSubmit={(e) => {
               e.preventDefault();
               submitNewCustomer();
@@ -337,10 +578,12 @@ export default function DebtsPanel({
               اسم الزبون
               <input
                 autoFocus
-                required
                 placeholder="مثال: سالم محمد"
                 value={newName}
-                onChange={(e) => setNewName(e.target.value)}
+                onChange={(e) => {
+                  setNewName(e.target.value);
+                  setAddError("");
+                }}
               />
             </label>
             <label>
@@ -360,6 +603,7 @@ export default function DebtsPanel({
                 onChange={(e) => setNewNote(e.target.value)}
               />
             </label>
+            {addError && <div className="status-banner is-error">{addError}</div>}
             <button type="submit" className="primary" disabled={working}>
               حفظ ملف الزبون
             </button>
@@ -374,7 +618,7 @@ export default function DebtsPanel({
             if (!working && e.target === e.currentTarget) setSelectedCustId(null);
           }}
         >
-          <div className="dialog dialog-wizard">
+          <div className="dialog dialog-wizard dialog-debts">
             <div className="heading">
               <div>
                 <h2>{activeSummary.customer.name}</h2>
@@ -389,192 +633,583 @@ export default function DebtsPanel({
               </button>
             </div>
 
-            <div className="debt-summary-strip">
-              <div>
-                <small>إجمالي الآجل</small>
-                <b>{money(activeSummary.totalCredit)}</b>
-              </div>
-              <div>
-                <small>إجمالي المدفوع</small>
-                <b className="green">{money(activeSummary.totalPaid)}</b>
-              </div>
-              <div className="is-balance">
-                <small>الرصيد المتبقي</small>
-                <b className={activeSummary.balance > 0 ? "red" : "green"}>
-                  {money(activeSummary.balance)}
-                </b>
-              </div>
-            </div>
-
-            {activeSummary.balance > 0.004 && (
-              <form
-                className="debt-pay-box"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  submitPayment();
+            <div className="debt-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === "summary"}
+                className={detailTab === "summary" ? "is-active" : ""}
+                onClick={() => setDetailTab("summary")}
+              >
+                <FileText size={16} />
+                ملخص الديون والفواتير
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === "payments"}
+                className={detailTab === "payments" ? "is-active" : ""}
+                onClick={() => {
+                  setDetailTab("payments");
+                  setPayError("");
                 }}
               >
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <strong>تسجيل دفعة جديدة</strong>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      onClick={() => setPayAmount(maxPayable.toFixed(2))}
-                    >
-                      كامل المتبقي ({money(maxPayable)})
-                    </button>
-                  </div>
-                </div>
-                <div className="grid-2">
-                  <label>
-                    التخصيص
-                    <select
-                      value={paySaleId ?? ""}
-                      onChange={(e) => {
-                        const v = e.target.value ? Number(e.target.value) : null;
-                        setPaySaleId(v);
-                        const rem = v
-                          ? activeSummary.invoices.find((x) => x.sale.id === v)
-                              ?.remaining ?? 0
-                          : activeSummary.balance;
-                        setPayAmount(rem > 0 ? rem.toFixed(2) : "");
-                      }}
-                    >
-                      <option value="">توزيع تلقائي (الأقدم أولاً)</option>
-                      {activeSummary.invoices
-                        .filter((x) => x.remaining > 0.004)
-                        .map((x) => (
-                          <option key={x.sale.id} value={x.sale.id}>
-                            فاتورة {invoice(x.sale.id)} (متبقي {money(x.remaining)})
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-                  <label>
-                    المبلغ المدفوع (د.ل)
-                    <input
-                      type="number"
-                      min="0.01"
-                      max={maxPayable}
-                      step="0.01"
-                      required
-                      placeholder="0.00"
-                      value={payAmount}
-                      onChange={(e) => setPayAmount(e.target.value)}
-                    />
-                  </label>
-                </div>
-                <div className="grid-2">
-                  <div className="seg-group">
-                    <button
-                      type="button"
-                      className={payMethod === "cash" ? "is-active" : ""}
-                      onClick={() => setPayMethod("cash")}
-                    >
-                      <Banknote size={15} />
-                      كاش
-                    </button>
-                    <button
-                      type="button"
-                      className={payMethod === "card" ? "is-active" : ""}
-                      onClick={() => setPayMethod("card")}
-                    >
-                      <CreditCard size={15} />
-                      بطاقة
-                    </button>
-                  </div>
-                  <input
-                    placeholder="ملاحظة الدفعة (اختياري)"
-                    value={payNote}
-                    onChange={(e) => setPayNote(e.target.value)}
-                  />
-                </div>
-                <button type="submit" className="primary" disabled={working}>
-                  <CheckCircle2 size={18} />
-                  تأكيد تسجيل الدفعة ({payMethod === "cash" ? "كاش" : "بطاقة"})
-                </button>
-                {payMethod === "cash" && activeShift && (
-                  <small>
-                    ستُسجّل هذه الدفعة النقدية تلقائياً في صندوق الوردية الحالية #{activeShift.id}.
-                  </small>
+                <Wallet size={16} />
+                الدفعات وتسجيل دفعة
+                {activeSummary.payments.length > 0 && (
+                  <em className="tab-count">{activeSummary.payments.length}</em>
                 )}
-              </form>
-            )}
-
-            <div className="debt-invoices-list">
-              <strong>الفواتير الآجلة ({activeSummary.invoices.length})</strong>
-              {activeSummary.invoices.length === 0 ? (
-                <small>لا توجد فواتير آجلة مسجلة لهذا الزبون بعد.</small>
-              ) : (
-                activeSummary.invoices.map(({ sale, paid, remaining, status }) => (
-                  <div className="debt-inv-row" key={sale.id}>
-                    <div>
-                      <button
-                        type="button"
-                        className="inline-link-btn"
-                        onClick={() => openReceipt(sale)}
-                      >
-                        <bdi>{invoice(sale.id)}</bdi>
-                      </button>
-                      <small dir="ltr" className="block-note">
-                        {dateText(sale.date)}
-                      </small>
-                    </div>
-                    <div className="debt-inv-nums">
-                      <small>الإجمالي: <b>{money(sale.total)}</b></small>
-                      <small>مدفوع: <b className="green">{money(paid)}</b></small>
-                      <small>متبقي: <b className={remaining > 0 ? "red" : "green"}>{money(remaining)}</b></small>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={
-                          "status-pill " +
-                          (status === "paid"
-                            ? "is-ok"
-                            : status === "partial"
-                              ? "is-soon"
-                              : "is-expired")
-                        }
-                      >
-                        {status === "paid"
-                          ? "مسددة"
-                          : status === "partial"
-                            ? "جزئية"
-                            : "غير مسددة"}
-                      </span>
-                      {remaining > 0.004 && (
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          onClick={() => {
-                            setPaySaleId(sale.id);
-                            setPayAmount(remaining.toFixed(2));
-                          }}
-                        >
-                          تسجيل دفعة
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))
-              )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={detailTab === "history"}
+                className={detailTab === "history" ? "is-active" : ""}
+                onClick={() => setDetailTab("history")}
+              >
+                <History size={16} />
+                سجل الحركات
+              </button>
             </div>
 
-            {activeSummary.payments.length > 0 && (
-              <div className="debt-payments-log">
-                <strong>سجل الدفعات ({activeSummary.payments.length})</strong>
-                {activeSummary.payments.map((p) => (
-                  <small key={p.id} className="block-note">
-                    {dateText(p.date)} • <b className="green">{money(p.amount)}</b> (
-                    {p.method === "cash" ? "كاش" : "بطاقة"}
-                    {p.shiftId ? ` • وردية #${p.shiftId}` : ""})
-                    {p.note ? ` — ${p.note}` : ""}
-                  </small>
-                ))}
+            {detailTab === "summary" && (
+              <div className="debt-tab-pane">
+                <div className="debt-summary-strip">
+                  <div>
+                    <small>إجمالي الدين</small>
+                    <b>{money(activeSummary.totalCredit)}</b>
+                  </div>
+                  <div>
+                    <small>المدفوع</small>
+                    <b className="green">{money(activeSummary.totalPaid)}</b>
+                  </div>
+                  <div className="is-balance">
+                    <small>المتبقي</small>
+                    <b className={activeSummary.balance > 0 ? "red" : "green"}>
+                      {money(activeSummary.balance)}
+                    </b>
+                  </div>
+                </div>
+
+                {activeSummary.balance > 0.004 && (
+                  <div className="debt-quick-cta">
+                    <span>
+                      الرصيد المستحق على الزبون:{" "}
+                      <b className="red">{money(activeSummary.balance)}</b>
+                    </span>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => {
+                        setPaySaleId(null);
+                        setPayAmount(activeSummary.balance.toFixed(2));
+                        setPayError("");
+                        setPaySuccess("");
+                        setDetailTab("payments");
+                        window.setTimeout(() => payAmountInputRef.current?.focus(), 60);
+                      }}
+                    >
+                      <Wallet size={17} />
+                      تسجيل دفعة جديدة
+                    </button>
+                  </div>
+                )}
+
+                <div className="debt-invoices-list">
+                  <strong>فواتير الزبون ({activeSummary.invoices.length})</strong>
+                  {activeSummary.invoices.length === 0 ? (
+                    <div className="empty-inline">
+                      لا توجد فواتير آجلة مسجلة لهذا الزبون بعد.
+                    </div>
+                  ) : (
+                    activeSummary.invoices.map(({ sale, paid, remaining, status }) => (
+                      <div className="debt-inv-row" key={sale.id}>
+                        <div>
+                          <button
+                            type="button"
+                            className="inline-link-btn"
+                            onClick={() => openReceipt(sale)}
+                          >
+                            <bdi>{invoice(sale.id)}</bdi>
+                          </button>
+                          <small dir="ltr" className="block-note">
+                            {dateText(sale.date)}
+                          </small>
+                        </div>
+                        <div className="debt-inv-nums">
+                          <small>
+                            الإجمالي: <b>{money(sale.total)}</b>
+                          </small>
+                          <small>
+                            مدفوع: <b className="green">{money(paid)}</b>
+                          </small>
+                          <small>
+                            متبقي:{" "}
+                            <b className={remaining > 0 ? "red" : "green"}>
+                              {money(remaining)}
+                            </b>
+                          </small>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={
+                              "status-pill " +
+                              (status === "paid"
+                                ? "is-ok"
+                                : status === "partial"
+                                  ? "is-soon"
+                                  : "is-expired")
+                            }
+                          >
+                            {status === "paid"
+                              ? "مسددة"
+                              : status === "partial"
+                                ? "جزئية"
+                                : "غير مسددة"}
+                          </span>
+                          {remaining > 0.004 && (
+                            <button
+                              type="button"
+                              className="mini-btn is-pay-trigger"
+                              onClick={() => jumpToPayInvoice(sale.id, remaining)}
+                            >
+                              تسجيل دفعة
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+
+            {detailTab === "payments" && (
+              <div className="debt-tab-pane">
+                {paySuccess && (
+                  <div className="status-banner is-ok">{paySuccess}</div>
+                )}
+                {payError && (
+                  <div className="status-banner is-error">{payError}</div>
+                )}
+
+                {activeSummary.balance > 0.004 ? (
+                  <form
+                    className="debt-pay-box"
+                    noValidate
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      submitPayment();
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <strong>
+                        {paySaleId
+                          ? `تسجيل دفعة للفاتورة ${invoice(paySaleId)}`
+                          : "تسجيل دفعة جديدة"}
+                      </strong>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => {
+                          setPayAmount(maxPayable.toFixed(2));
+                          setPayError("");
+                        }}
+                      >
+                        كامل المتبقي ({money(maxPayable)})
+                      </button>
+                    </div>
+                    <div className="grid-2">
+                      <label>
+                        تخصيص الدفعة
+                        <select
+                          value={paySaleId ?? ""}
+                          onChange={(e) => {
+                            const v = e.target.value ? Number(e.target.value) : null;
+                            setPaySaleId(v);
+                            const rem = v
+                              ? activeSummary.invoices.find((x) => x.sale.id === v)
+                                  ?.remaining ?? 0
+                              : activeSummary.balance;
+                            setPayAmount(rem > 0 ? rem.toFixed(2) : "");
+                            setPayError("");
+                          }}
+                        >
+                          <option value="">توزيع تلقائي (الأقدم أولاً)</option>
+                          {activeSummary.invoices
+                            .filter((x) => x.remaining > 0.004)
+                            .map((x) => (
+                              <option key={x.sale.id} value={x.sale.id}>
+                                فاتورة {invoice(x.sale.id)} (متبقي{" "}
+                                {money(x.remaining)})
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <label>
+                        المبلغ المدفوع (د.ل)
+                        <input
+                          ref={payAmountInputRef}
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          placeholder={maxPayable.toFixed(2)}
+                          value={payAmount}
+                          onChange={(e) => {
+                            setPayAmount(e.target.value);
+                            setPayError("");
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <div className="grid-2">
+                      <div className="seg-group">
+                        <button
+                          type="button"
+                          className={payMethod === "cash" ? "is-active" : ""}
+                          onClick={() => setPayMethod("cash")}
+                        >
+                          <Banknote size={15} />
+                          كاش
+                        </button>
+                        <button
+                          type="button"
+                          className={payMethod === "card" ? "is-active" : ""}
+                          onClick={() => setPayMethod("card")}
+                        >
+                          <CreditCard size={15} />
+                          بطاقة
+                        </button>
+                      </div>
+                      <input
+                        placeholder="ملاحظة الدفعة (اختياري)"
+                        value={payNote}
+                        onChange={(e) => setPayNote(e.target.value)}
+                      />
+                    </div>
+                    <button type="submit" className="primary" disabled={working}>
+                      <CheckCircle2 size={18} />
+                      {working
+                        ? "جاري الحفظ..."
+                        : `تأكيد تسجيل الدفعة (${payMethod === "cash" ? "كاش" : "بطاقة"})`}
+                    </button>
+                  </form>
+                ) : (
+                  <div className="status-banner is-ok">
+                    تم تسديد كامل رصيد هذا الزبون (0.00 د.ل متبقي).
+                  </div>
+                )}
+
+                <div className="debt-pay-table-wrap">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <strong>الدفعات السابقة ({activeSummary.payments.length})</strong>
+                    {!admin && activeSummary.payments.length > 0 && (
+                      <small>تعديل أو حذف الدفعات السابقة متاح للأدمن فقط</small>
+                    )}
+                  </div>
+                  {activeSummary.payments.length === 0 ? (
+                    <div className="empty-inline">لا توجد دفعات مسجلة لهذا الزبون بعد.</div>
+                  ) : (
+                    <table className="debt-pay-table">
+                      <thead>
+                        <tr>
+                          <th>التاريخ</th>
+                          <th>المبلغ</th>
+                          <th>الوسيلة</th>
+                          <th>ملاحظة</th>
+                          {admin && <th></th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeSummary.payments.map((p) => (
+                          <tr key={p.id}>
+                            <td dir="ltr">{dateText(p.date)}</td>
+                            <td>
+                              <b className="green">{money(p.amount)}</b>
+                              {p.editLog && p.editLog.length > 0 && (
+                                <small className="block-note shift-edited-flag">
+                                  عُدّلت ({p.editLog.length})
+                                </small>
+                              )}
+                            </td>
+                            <td>
+                              <span
+                                className={
+                                  "status-pill " +
+                                  (p.method === "cash" ? "is-ok" : "is-none")
+                                }
+                              >
+                                {p.method === "cash" ? "كاش" : "بطاقة"}
+                              </span>
+                            </td>
+                            <td>
+                              <small>{p.note || "—"}</small>
+                            </td>
+                            {admin && (
+                              <td>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    className="mini-btn"
+                                    onClick={() => startEditPayment(p)}
+                                  >
+                                    <Pencil size={13} />
+                                    تعديل
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="mini-btn is-danger-btn"
+                                    onClick={() => startDeletePayment(p)}
+                                  >
+                                    <Trash2 size={13} />
+                                    حذف
+                                  </button>
+                                </div>
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {detailTab === "history" && (
+              <div className="debt-tab-pane">
+                <div className="debt-audit-card">
+                  <strong>التفاصيل الفنية وتوزيع الدفعات على الفواتير</strong>
+                  {activeSummary.payments.length === 0 ? (
+                    <small>لا توجد حركات مسجلة بعد.</small>
+                  ) : (
+                    activeSummary.payments.map((p) => (
+                      <details className="debt-tech-item" key={p.id}>
+                        <summary>
+                          <span dir="ltr">{dateText(p.date)}</span> •{" "}
+                          <b>{money(p.amount)}</b> (
+                          {p.method === "cash" ? "كاش" : "بطاقة"}) •{" "}
+                          {p.shiftId ? `وردية #${p.shiftId}` : "بدون وردية"} •{" "}
+                          {p.user}
+                        </summary>
+                        <div className="debt-tech-body">
+                          <small>
+                            التوزيع:{" "}
+                            {p.allocations
+                              .map((a) => `${invoice(a.saleId)} ← ${money(a.amount)}`)
+                              .join(" ، ")}
+                          </small>
+                          {p.note && <small>ملاحظة: {p.note}</small>}
+                          {p.editLog && p.editLog.length > 0 && (
+                            <div className="shift-audit-log">
+                              <strong>تعديلات هذه الدفعة:</strong>
+                              {p.editLog.map((lg, idx) => (
+                                <small key={idx}>
+                                  {dateText(lg.date)} ({lg.user}):{" "}
+                                  {money(lg.previousAmount)} (
+                                  {lg.previousMethod === "cash" ? "كاش" : "بطاقة"}) ←{" "}
+                                  {money(lg.newAmount)} (
+                                  {lg.newMethod === "cash" ? "كاش" : "بطاقة"}) •
+                                  السبب: {lg.reason}
+                                </small>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    ))
+                  )}
+                </div>
+
+                {customerAuditEntries.length > 0 && (
+                  <div className="debt-audit-card">
+                    <strong>
+                      <ShieldAlert size={15} /> سجل التدقيق (التعديل / الحذف / الدفعات الأولية)
+                    </strong>
+                    {customerAuditEntries.map((ev, i) => (
+                      <div className="debt-audit-row" key={`${ev.paymentId}-${i}`}>
+                        <small>
+                          <b>
+                            {ev.action === "delete"
+                              ? "حذف دفعة"
+                              : ev.action === "edit"
+                                ? "تعديل دفعة"
+                                : "دفعة أولية"}
+                          </b>{" "}
+                          • {dateText(ev.date)} • {ev.user}
+                          {ev.shiftId ? ` • وردية #${ev.shiftId}` : ""}
+                        </small>
+                        <small>
+                          {ev.previousAmount !== undefined
+                            ? `السابق: ${money(ev.previousAmount)} (${ev.previousMethod === "cash" ? "كاش" : "بطاقة"})`
+                            : ""}
+                          {ev.newAmount !== undefined
+                            ? ` • الجديد: ${money(ev.newAmount)} (${ev.newMethod === "cash" ? "كاش" : "بطاقة"})`
+                            : ""}
+                        </small>
+                        <small>
+                          الفواتير: {ev.affectedSales.map((id) => invoice(id)).join("، ")} •
+                          السبب: {ev.reason}
+                        </small>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {editingPayment && (
+        <div
+          className="overlay"
+          onMouseDown={(e) => {
+            if (!working && e.target === e.currentTarget) setEditingPayment(null);
+          }}
+        >
+          <form
+            className="dialog dialog-medium"
+            noValidate
+            onSubmit={(e) => {
+              e.preventDefault();
+              submitEditPayment();
+            }}
+          >
+            <div className="heading">
+              <h2>تعديل دفعة مسجلة</h2>
+              <button type="button" onClick={() => setEditingPayment(null)}>
+                <X />
+              </button>
+            </div>
+            <div className="status-banner is-error">
+              سيتم إعادة حساب المدفوع والمتبقي على الفواتير تلقائياً وتوثيق السبب في
+              سجل التدقيق.{" "}
+              {getShiftTag(editingPayment.shiftId) || ""}
+            </div>
+            <div className="grid-2">
+              <label>
+                المبلغ الجديد (د.ل)
+                <input
+                  autoFocus
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  value={editPayAmount}
+                  onChange={(e) => {
+                    setEditPayAmount(e.target.value);
+                    setEditPayError("");
+                  }}
+                />
+              </label>
+              <label>
+                وسيلة الدفع
+                <select
+                  value={editPayMethod}
+                  onChange={(e) =>
+                    setEditPayMethod(e.target.value as "cash" | "card")
+                  }
+                >
+                  <option value="cash">كاش</option>
+                  <option value="card">بطاقة</option>
+                </select>
+              </label>
+            </div>
+            <label>
+              سبب التعديل (إلزامي)
+              <input
+                placeholder="مثال: تصحيح خطأ إدخال أو تغيير وسيلة الدفع..."
+                value={editPayReason}
+                onChange={(e) => {
+                  setEditPayReason(e.target.value);
+                  setEditPayError("");
+                }}
+              />
+            </label>
+            <label>
+              ملاحظة الدفعة (اختياري)
+              <input
+                value={editPayNote}
+                onChange={(e) => setEditPayNote(e.target.value)}
+              />
+            </label>
+            {editPayError && (
+              <div className="status-banner is-error">{editPayError}</div>
+            )}
+            <div className="dialog-footer">
+              <button type="submit" className="primary" disabled={working}>
+                حفظ التعديل
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={working}
+                onClick={() => setEditingPayment(null)}
+              >
+                إلغاء
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {deletingPayment && (
+        <div
+          className="overlay"
+          onMouseDown={(e) => {
+            if (!working && e.target === e.currentTarget) setDeletingPayment(null);
+          }}
+        >
+          <form
+            className="dialog dialog-medium"
+            noValidate
+            onSubmit={(e) => {
+              e.preventDefault();
+              submitDeletePayment();
+            }}
+          >
+            <div className="heading">
+              <h2>حذف دفعة مسجلة بالخطأ</h2>
+              <button type="button" onClick={() => setDeletingPayment(null)}>
+                <X />
+              </button>
+            </div>
+            <div className="status-banner is-error">
+              هل أنت متأكد من حذف الدفعة بقيمة{" "}
+              <b>{money(deletingPayment.amount)}</b> (
+              {deletingPayment.method === "cash" ? "كاش" : "بطاقة"})؟ سيتم إرجاع
+              المبلغ إلى رصيد الفواتير والزبون تلقائياً.{" "}
+              {getShiftTag(deletingPayment.shiftId) || ""}
+            </div>
+            <label>
+              سبب الحذف (إلزامي)
+              <input
+                autoFocus
+                placeholder="مثال: سُجلت الدفعة مرتين بالخطأ..."
+                value={delPayReason}
+                onChange={(e) => {
+                  setDelPayReason(e.target.value);
+                  setDelPayError("");
+                }}
+              />
+            </label>
+            {delPayError && (
+              <div className="status-banner is-error">{delPayError}</div>
+            )}
+            <div className="dialog-footer">
+              <button type="submit" className="primary danger" disabled={working}>
+                تأكيد الحذف
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                disabled={working}
+                onClick={() => setDeletingPayment(null)}
+              >
+                إلغاء
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </section>

@@ -100,6 +100,7 @@ import {
 import { EXPENSE_CATEGORIES } from "./utils/expenses";
 import {
   addCustomerInStore,
+  createCreditSaleInStore,
   getCustomerDebtSummaries,
 } from "./utils/debts";
 import DebtsPanel from "./DebtsPanel";
@@ -231,7 +232,12 @@ export default function App() {
     [newCustOpen, setNewCustOpen] = useState(false),
     [newCustName, setNewCustName] = useState(""),
     [newCustPhone, setNewCustPhone] = useState(""),
-    [newCustNote, setNewCustNote] = useState("");
+    [newCustNote, setNewCustNote] = useState(""),
+    [creditStep, setCreditStep] = useState<"select" | "confirm">("select"),
+    [creditMode, setCreditMode] = useState<"full" | "partial">("full"),
+    [creditInitialPaid, setCreditInitialPaid] = useState(""),
+    [creditInitialMethod, setCreditInitialMethod] = useState<"cash" | "card">("cash"),
+    [creditError, setCreditError] = useState("");
   const timer = useRef(0),
     input = useRef<HTMLInputElement>(null),
     lock = useRef(false);
@@ -608,6 +614,11 @@ export default function App() {
     setSplitCard("");
     setSplitCash("");
     setNewCustOpen(false);
+    setCreditStep("select");
+    setCreditMode("full");
+    setCreditInitialPaid("");
+    setCreditInitialMethod("cash");
+    setCreditError("");
     if (method === "آجل" && creditCustomerId === null && db.customers?.length) {
       setCreditCustomerId(db.customers[0].id);
     }
@@ -642,8 +653,11 @@ export default function App() {
       setNewCustNote("");
       setNewCustOpen(false);
       notify("تمت إضافة الزبون واختياره للفاتورة");
-    } catch {
-      notify("حدث خطأ أثناء إضافة الزبون");
+    } catch (err) {
+      console.error("handleQuickAddCustomer failed:", err);
+      const detail = err instanceof Error ? err.message : "خطأ غير متوقع";
+      setCreditError(`حدث خطأ أثناء إضافة الزبون: ${detail}`);
+      notify(`حدث خطأ أثناء إضافة الزبون: ${detail}`);
     } finally {
       wait(false);
     }
@@ -916,6 +930,11 @@ export default function App() {
     pay("نقدي");
     setSplitCard("");
     setSplitCash("");
+    setCreditStep("select");
+    setCreditMode("full");
+    setCreditInitialPaid("");
+    setCreditInitialMethod("cash");
+    setCreditError("");
     show("");
   }
   function openReceipt(s: Sale) {
@@ -928,7 +947,6 @@ export default function App() {
     let cardPaid = 0;
     let cashReceived = 0;
     let paidTotal = total;
-    let selectedCust: { id: number; name: string } | null = null;
 
     if (method === "نقدي") {
       cashReceived = amount ? round(+amount) : total;
@@ -946,13 +964,110 @@ export default function App() {
       cashReceived = check.cashReceived;
       paidTotal = check.paid;
     } else if (method === "آجل") {
+      setCreditError("");
       const cust = (db.customers ?? []).find((c) => c.id === creditCustomerId);
-      if (!cust) return notify("اختر زبوناً أو أضف زبوناً جديداً للفاتورة الآجلة");
-      selectedCust = { id: cust.id, name: cust.name };
-      cashPaid = 0;
-      cardPaid = 0;
-      cashReceived = 0;
-      paidTotal = 0;
+      if (!cust) {
+        setCreditError("اختر زبوناً أو أضف زبوناً جديداً للفاتورة الآجلة");
+        return notify("اختر زبوناً أو أضف زبوناً جديداً للفاتورة الآجلة");
+      }
+      if (creditStep === "select") {
+        setCreditStep("confirm");
+        return;
+      }
+      let initPaid = 0;
+      if (creditMode === "partial") {
+        const raw = creditInitialPaid.trim();
+        const parsed = raw === "" ? NaN : Number(raw);
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          setCreditError("أدخل مبلغاً مدفوعاً صحيحاً (0 أو أكثر)");
+          return notify("أدخل مبلغاً مدفوعاً صحيحاً (0 أو أكثر)");
+        }
+        if (Math.round(parsed * 100) > Math.round(total * 100)) {
+          const msgTxt = `المبلغ المدفوع الآن (${money(parsed)}) لا يمكن أن يتجاوز إجمالي الفاتورة (${money(total)})`;
+          setCreditError(msgTxt);
+          return notify(msgTxt);
+        }
+        initPaid = round(parsed);
+      }
+      const creditSale: Sale = {
+        id: db.sales.length + 1,
+        user,
+        date: new Date().toISOString(),
+        items,
+        total,
+        discount: round(sum - total),
+        paid: 0,
+        method: "آجل",
+        cashPaid: 0,
+        cardPaid: 0,
+        cashReceived: 0,
+        customerId: cust.id,
+        customerName: cust.name,
+        creditPaid: 0,
+        ...(activeShift
+          ? {
+              shiftId: activeShift.id,
+              cashierName: getShiftCashierLabel(activeShift),
+            }
+          : {}),
+      };
+      if (lock.current) return;
+      lock.current = true;
+      wait(true);
+      try {
+        if (desktop) {
+          const res = await api().create_credit_sale({
+            sale: creditSale,
+            initialPaid: initPaid,
+            initialMethod: creditInitialMethod,
+          });
+          if (!res?.ok) {
+            const errTxt = res?.error || "تعذّر تسجيل الفاتورة الآجلة";
+            setCreditError(errTxt);
+            return notify(errTxt);
+          }
+          setDb(migrateStore(res.state, demo));
+          clear();
+          openReceipt(res.sale);
+          notify(
+            initPaid > 0
+              ? `تم تسجيل الفاتورة الآجلة (مدفوع ${money(initPaid)} ${creditInitialMethod === "cash" ? "كاش" : "بطاقة"} • دين ${money(round(total - initPaid))})`
+              : `تم تحويل كامل الفاتورة (${money(total)}) إلى دين`,
+          );
+          if (db.auto) setTimeout(() => window.print(), 350);
+        } else {
+          const res = createCreditSaleInStore(db, {
+            sale: creditSale,
+            initialPaid: initPaid,
+            initialMethod: creditInitialMethod,
+            user,
+            shiftId: activeShift?.id,
+          });
+          if (!res.ok) {
+            setCreditError(res.error);
+            return notify(res.error);
+          }
+          localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+          setDb(res.store);
+          clear();
+          openReceipt(res.sale);
+          notify(
+            initPaid > 0
+              ? `تم تسجيل الفاتورة الآجلة (مدفوع ${money(initPaid)} ${creditInitialMethod === "cash" ? "كاش" : "بطاقة"} • دين ${money(round(total - initPaid))})`
+              : `تم تحويل كامل الفاتورة (${money(total)}) إلى دين`,
+          );
+          if (db.auto) setTimeout(() => window.print(), 350);
+        }
+      } catch (err) {
+        console.error("create_credit_sale failed:", err);
+        const detail = err instanceof Error ? err.message : "خطأ غير متوقع";
+        setCreditError(`فشل حفظ الفاتورة الآجلة: ${detail}`);
+        notify(`فشل حفظ الفاتورة الآجلة: ${detail}`);
+      } finally {
+        lock.current = false;
+        wait(false);
+      }
+      return;
     }
 
     const s: Sale = {
@@ -971,13 +1086,6 @@ export default function App() {
         ? {
             shiftId: activeShift.id,
             cashierName: getShiftCashierLabel(activeShift),
-          }
-        : {}),
-      ...(selectedCust
-        ? {
-            customerId: selectedCust.id,
-            customerName: selectedCust.name,
-            creditPaid: 0,
           }
         : {}),
     };
@@ -1091,7 +1199,7 @@ export default function App() {
               }}
             >
               <span className="shift-dot" />
-              <span>{activeShift ? "الوردية نشطة • تصكير" : "فتح وردية"}</span>
+              <span>{activeShift ? "تصكير الوردية" : "فتح وردية"}</span>
             </button>
           )}
           <span className="time">
@@ -1826,6 +1934,7 @@ export default function App() {
           <DebtsPanel
             db={db}
             user={user}
+            admin={admin}
             activeShift={activeShift}
             onUpdateStore={(next) => setDb(migrateStore(next, demo))}
             notify={notify}
@@ -2253,69 +2362,228 @@ export default function App() {
                     <p>
                       تأكد من نجاح عملية الدفع على جهاز البطاقة قبل تسجيل البيع.
                     </p>
-                  ) : method === "آجل" ? (
-                    <div className="credit-panel">
-                      <div className="status-banner is-error">
-                        ستُسجّل هذه الفاتورة كـ <b>دين آجل</b> على حساب الزبون،
-                        ولن تُحتسب ضمن الكاش في درج الكاشير حتى يتم تحصيلها.
-                      </div>
-                      <label>
-                        اختر الزبون
-                        <select
-                          value={creditCustomerId ?? ""}
-                          onChange={(e) =>
-                            setCreditCustomerId(
-                              e.target.value ? Number(e.target.value) : null,
-                            )
-                          }
+                  ) : method === "آجل" ? (() => {
+                    const selCust = (db.customers ?? []).find(
+                      (c) => c.id === creditCustomerId,
+                    );
+                    const rawPart = creditInitialPaid.trim();
+                    const partNum = rawPart === "" ? 0 : Number(rawPart);
+                    const partInvalid =
+                      creditMode === "partial" &&
+                      (rawPart === "" ||
+                        !Number.isFinite(partNum) ||
+                        partNum < 0 ||
+                        Math.round(partNum * 100) > Math.round(total * 100));
+                    const partApplied =
+                      creditMode === "partial" && Number.isFinite(partNum) && partNum >= 0
+                        ? round(Math.min(partNum, total))
+                        : 0;
+                    const remDebt = round(Math.max(0, total - partApplied));
+                    return creditStep === "select" ? (
+                      <div className="credit-panel">
+                        <div className="status-banner is-error">
+                          ستُسجّل هذه الفاتورة على حساب الزبون. في الخطوة التالية
+                          سيتم سؤالك إن كانت <b>بالكامل دين</b> أو <b>دفع جزء الآن</b>.
+                        </div>
+                        <label>
+                          اختر الزبون
+                          <select
+                            value={creditCustomerId ?? ""}
+                            onChange={(e) => {
+                              setCreditCustomerId(
+                                e.target.value ? Number(e.target.value) : null,
+                              );
+                              setCreditError("");
+                            }}
+                          >
+                            <option value="">— اختر زبوناً —</option>
+                            {debtSummaries.map((ds) => (
+                              <option key={ds.customer.id} value={ds.customer.id}>
+                                {ds.customer.name}
+                                {ds.customer.phone ? ` (${ds.customer.phone})` : ""}
+                                {ds.balance > 0 ? ` — دين حالي: ${money(ds.balance)}` : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          className="inline-link-btn"
+                          onClick={() => setNewCustOpen((v) => !v)}
                         >
-                          <option value="">— اختر زبوناً —</option>
-                          {debtSummaries.map((ds) => (
-                            <option key={ds.customer.id} value={ds.customer.id}>
-                              {ds.customer.name}
-                              {ds.customer.phone ? ` (${ds.customer.phone})` : ""}
-                              {ds.balance > 0 ? ` — دين حالي: ${money(ds.balance)}` : ""}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <button
-                        type="button"
-                        className="inline-link-btn"
-                        onClick={() => setNewCustOpen((v) => !v)}
-                      >
-                        {newCustOpen ? "إخفاء نموذج الزبون الجديد" : "+ إضافة زبون جديد"}
-                      </button>
-                      {newCustOpen && (
-                        <div className="credit-new-box">
-                          <input
-                            placeholder="اسم الزبون (مطلوب)"
-                            value={newCustName}
-                            onChange={(e) => setNewCustName(e.target.value)}
-                          />
-                          <input
-                            dir="ltr"
-                            placeholder="رقم الهاتف"
-                            value={newCustPhone}
-                            onChange={(e) => setNewCustPhone(e.target.value)}
-                          />
-                          <input
-                            placeholder="ملاحظات (اختياري)"
-                            value={newCustNote}
-                            onChange={(e) => setNewCustNote(e.target.value)}
-                          />
+                          {newCustOpen ? "إخفاء نموذج الزبون الجديد" : "+ إضافة زبون جديد"}
+                        </button>
+                        {newCustOpen && (
+                          <div className="credit-new-box">
+                            <input
+                              placeholder="اسم الزبون (مطلوب)"
+                              value={newCustName}
+                              onChange={(e) => setNewCustName(e.target.value)}
+                            />
+                            <input
+                              dir="ltr"
+                              placeholder="رقم الهاتف"
+                              value={newCustPhone}
+                              onChange={(e) => setNewCustPhone(e.target.value)}
+                            />
+                            <input
+                              placeholder="ملاحظات (اختياري)"
+                              value={newCustNote}
+                              onChange={(e) => setNewCustNote(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="secondary"
+                              disabled={busy}
+                              onClick={handleQuickAddCustomer}
+                            >
+                              حفظ واختيار الزبون
+                            </button>
+                          </div>
+                        )}
+                        {creditError && (
+                          <div className="status-banner is-error">{creditError}</div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="credit-panel">
+                        <div className="credit-confirm-head">
+                          <strong>تأكيد تسجيل الفاتورة الآجلة</strong>
+                          <small>
+                            الزبون: <b>{selCust?.name || "—"}</b> • الإجمالي:{" "}
+                            <b>{money(total)}</b>
+                          </small>
+                        </div>
+
+                        <div className="credit-mode-grid">
                           <button
                             type="button"
-                            className="secondary"
-                            disabled={busy}
-                            onClick={handleQuickAddCustomer}
+                            className={
+                              "credit-mode-card" +
+                              (creditMode === "full" ? " is-active" : "")
+                            }
+                            onClick={() => {
+                              setCreditMode("full");
+                              setCreditInitialPaid("");
+                              setCreditError("");
+                            }}
                           >
-                            حفظ واختيار الزبون
+                            <strong>تحويل كامل الفاتورة إلى دين</strong>
+                            <small>
+                              المدفوع الآن: 0.00 د.ل • المتبقي دين: {money(total)}
+                            </small>
+                          </button>
+                          <button
+                            type="button"
+                            className={
+                              "credit-mode-card" +
+                              (creditMode === "partial" ? " is-active" : "")
+                            }
+                            onClick={() => {
+                              setCreditMode("partial");
+                              setCreditError("");
+                            }}
+                          >
+                            <strong>دفع جزء الآن والباقي دين</strong>
+                            <small>تسجيل دفعة أولية مع الفاتورة تلقائياً</small>
                           </button>
                         </div>
-                      )}
-                    </div>
-                  ) : (
+
+                        {creditMode === "partial" && (
+                          <div className="credit-partial-box">
+                            <label>
+                              <div className="split-label-row">
+                                <span>المبلغ المدفوع الآن (د.ل)</span>
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  onClick={() => {
+                                    setCreditInitialPaid((total / 2).toFixed(2));
+                                    setCreditError("");
+                                  }}
+                                >
+                                  نصف ({(total / 2).toFixed(2)})
+                                </button>
+                              </div>
+                              <input
+                                autoFocus
+                                type="number"
+                                min="0"
+                                max={total}
+                                step="0.01"
+                                placeholder="0.00"
+                                value={creditInitialPaid}
+                                onChange={(e) => {
+                                  setCreditInitialPaid(e.target.value);
+                                  setCreditError("");
+                                }}
+                              />
+                            </label>
+                            <div className="seg-group">
+                              <button
+                                type="button"
+                                className={
+                                  creditInitialMethod === "cash" ? "is-active" : ""
+                                }
+                                onClick={() => setCreditInitialMethod("cash")}
+                              >
+                                <Banknote size={15} />
+                                كاش
+                              </button>
+                              <button
+                                type="button"
+                                className={
+                                  creditInitialMethod === "card" ? "is-active" : ""
+                                }
+                                onClick={() => setCreditInitialMethod("card")}
+                              >
+                                <CreditCard size={15} />
+                                بطاقة
+                              </button>
+                            </div>
+                            <div
+                              className={
+                                "pay-status-box " +
+                                (partInvalid ? "is-warn" : "is-ok")
+                              }
+                            >
+                              {partInvalid ? (
+                                <span className="red">
+                                  {rawPart === ""
+                                    ? "أدخل المبلغ المدفوع الآن (0 إلى " + money(total) + ")"
+                                    : partNum < 0
+                                      ? "لا يمكن إدخال مبلغ سالب"
+                                      : `المبلغ يتجاوز إجمالي الفاتورة (${money(total)})`}
+                                </span>
+                              ) : (
+                                <>
+                                  <span>
+                                    المدفوع الآن ({creditInitialMethod === "cash" ? "كاش" : "بطاقة"}):{" "}
+                                    <b>{money(partApplied)}</b>
+                                  </span>
+                                  <b>المتبقي دين: {money(remDebt)}</b>
+                                </>
+                              )}
+                            </div>
+                            {!partInvalid && remDebt === 0 && (
+                              <small>
+                                ملاحظة: المبلغ يغطي كامل الفاتورة، ستُسجّل كفاتورة آجلة مسددة بالكامل.
+                              </small>
+                            )}
+                            {creditInitialMethod === "cash" && activeShift && !partInvalid && partApplied > 0 && (
+                              <small>
+                                ستُضاف الدفعة النقدية الأولية ({money(partApplied)}) تلقائياً إلى صندوق الوردية #{activeShift.id}.
+                              </small>
+                            )}
+                          </div>
+                        )}
+
+                        {creditError && (
+                          <div className="status-banner is-error">{creditError}</div>
+                        )}
+                      </div>
+                    );
+                  })() : (
                     <div className="split-panel">
                       <label>
                         <div className="split-label-row">
@@ -2381,18 +2649,50 @@ export default function App() {
                       </div>
                     </div>
                   )}
-                  <button
-                    disabled={
-                      busy ||
-                      (method === "مقسم" && !splitCheck?.valid) ||
-                      (method === "آجل" && !creditCustomerId)
-                    }
-                    className="primary"
-                  >
-                    {method === "آجل"
-                      ? `تسجيل فاتورة آجلة (دين ${money(total)})`
-                      : `تأكيد الدفع • ${method}`}
-                  </button>
+                  {method === "آجل" && creditStep === "confirm" ? (
+                    <div className="credit-footer-row">
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={busy}
+                        onClick={() => {
+                          setCreditStep("select");
+                          setCreditError("");
+                        }}
+                      >
+                        السابق
+                      </button>
+                      <button
+                        disabled={
+                          busy ||
+                          (creditMode === "partial" &&
+                            (creditInitialPaid.trim() === "" ||
+                              !Number.isFinite(Number(creditInitialPaid)) ||
+                              Number(creditInitialPaid) < 0 ||
+                              Math.round(Number(creditInitialPaid) * 100) >
+                                Math.round(total * 100)))
+                        }
+                        className="primary"
+                      >
+                        {creditMode === "full"
+                          ? `تأكيد: كامل الفاتورة دين (${money(total)})`
+                          : "تأكيد وتسجيل الفاتورة والدفعة"}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      disabled={
+                        busy ||
+                        (method === "مقسم" && !splitCheck?.valid) ||
+                        (method === "آجل" && !creditCustomerId)
+                      }
+                      className="primary"
+                    >
+                      {method === "آجل"
+                        ? "التالي: تأكيد طريقة تسجيل الدين"
+                        : `تأكيد الدفع • ${method}`}
+                    </button>
+                  )}
                 </form>
               );
             })()}

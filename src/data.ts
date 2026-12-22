@@ -117,6 +117,30 @@ export type Customer = {
   note?: string;
   createdAt: string;
 };
+export type DebtPaymentEditLog = {
+  date: string;
+  user: string;
+  reason: string;
+  previousAmount: number;
+  newAmount: number;
+  previousMethod: "cash" | "card";
+  newMethod: "cash" | "card";
+};
+export type DebtAuditEntry = {
+  date: string;
+  user: string;
+  action: "edit" | "delete" | "initial";
+  customerId: number;
+  customerName: string;
+  paymentId: number;
+  reason: string;
+  previousAmount?: number;
+  newAmount?: number;
+  previousMethod?: "cash" | "card";
+  newMethod?: "cash" | "card";
+  shiftId?: number;
+  affectedSales: number[];
+};
 export type DebtPayment = {
   id: number;
   date: string;
@@ -128,6 +152,7 @@ export type DebtPayment = {
   shiftId?: number;
   note?: string;
   allocations: { saleId: number; amount: number }[];
+  editLog?: DebtPaymentEditLog[];
 };
 export type Shift = {
   id: number;
@@ -199,6 +224,7 @@ export type Store = {
   shifts?: Shift[];
   customers?: Customer[];
   debtPayments?: DebtPayment[];
+  debtAuditLog?: DebtAuditEntry[];
   categories?: Category[];
   scaleConfig?: ScaleBarcodeConfig;
   name: string;
