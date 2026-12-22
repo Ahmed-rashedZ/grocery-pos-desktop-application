@@ -27,6 +27,7 @@ import {
   List,
   ShoppingBag,
   UserRound,
+  Star,
 } from "lucide-react";
 import {
   demo,
@@ -36,6 +37,9 @@ import {
   Store,
   Sale,
   Product,
+  Line,
+  QUICK,
+  unitName,
   categories,
   icons,
   money,
@@ -45,6 +49,7 @@ import {
   pics,
 } from "./data";
 import Manager from "./Manager";
+import Numpad from "./Numpad";
 const tabs = [
   "نقطة البيع",
   "المبيعات",
@@ -62,7 +67,8 @@ export function Photo({ p }: { p: Product }) {
   );
 }
 const start = desktop ? demo : initial();
-type Cart = Record<number, number>;
+// qty بالقطع دائمًا، و box تعني أن السطر يُعرض ويُعدّل بالصناديق
+type Cart = Record<number, { qty: number; box?: boolean }>;
 export default function App() {
   const [db, setDb] = useState(start),
     [user, setUser] = useState(desktop ? "" : "أدمن"),
@@ -72,7 +78,9 @@ export default function App() {
     [clock, tick] = useState(new Date()),
     [receipt, view] = useState<Sale | null>(null);
   const [cart, setCart] = useState<Cart>(
-      !desktop && start === demo ? { 1: 1, 2: 2, 3: 1 } : {},
+      !desktop && start === demo
+        ? { 1: { qty: 1 }, 2: { qty: 2 }, 3: { qty: 1 } }
+        : {},
     ),
     [held, hold] = useState<Cart>({}),
     [cat, filter] = useState(0),
@@ -81,20 +89,26 @@ export default function App() {
     [discount, off] = useState(0),
     [method, pay] = useState("نقدي"),
     [amount, cash] = useState(""),
+    [pick, choose] = useState(0),
+    [typed, type] = useState(""),
     [busy, wait] = useState(false);
   const timer = useRef(0),
     input = useRef<HTMLInputElement>(null),
+    lines = useRef<HTMLDivElement>(null),
+    scanned = useRef({ text: "", time: 0 }),
     lock = useRef(false);
   const admin = user === "أدمن",
     products = db.products.filter((p) => !p.hidden),
     items = products
-      .filter((p) => cart[p.id])
-      .map((p) => ({ ...p, qty: cart[p.id] })),
+      .filter((p) => cart[p.id]?.qty)
+      .map((p) => ({ ...p, qty: cart[p.id].qty })),
+    line = items.find((p) => p.id === pick),
     sum = round(items.reduce((s, p) => s + p.price * p.qty, 0)),
     total = round(sum - Math.min(sum, discount)),
+    tab = q ? 0 : cat,
     visible = products.filter(
       (p) =>
-        (!cat || p.cat === cat) &&
+        (tab === QUICK ? p.quick : !tab || p.cat === tab) &&
         (p.name.includes(q.trim()) || p.code.includes(q.trim())),
     );
   function notify(t: string) {
@@ -105,8 +119,11 @@ export default function App() {
   useEffect(() => {
     let id = setInterval(() => tick(new Date()), 1000);
     if (desktop) {
-      const init = async () =>
+      const init = async () => {
         show((await api().configured()) ? "تسجيل الدخول" : "إعداد الحسابات");
+        const name = await api().shop();
+        setDb((d) => ({ ...d, name }));
+      };
       if ((window as any).pywebview?.api) init();
       else window.addEventListener("pywebviewready", init, { once: true });
       return () => {
@@ -116,6 +133,21 @@ export default function App() {
     }
     return () => clearInterval(id);
   }, []);
+  useEffect(() => {
+    document.title = db.name + " | منظومة المبيعات والمخزون";
+  }, [db.name]);
+  useEffect(() => {
+    const box = lines.current,
+      row = box?.querySelector<HTMLElement>(".picked");
+    if (box && row)
+      box.scrollTop = Math.min(
+        row.offsetTop,
+        Math.max(
+          box.scrollTop,
+          row.offsetTop + row.offsetHeight - box.clientHeight,
+        ),
+      );
+  }, [pick, cart]);
   async function save(next: Store) {
     if (lock.current) return false;
     lock.current = true;
@@ -134,21 +166,55 @@ export default function App() {
       wait(false);
     }
   }
-  function add(p: Product, d = 1) {
-    setCart((c) => {
-      const n = (c[p.id] || 0) + d;
-      if (n > p.stock) {
-        queueMicrotask(() => notify("الكمية المتوفرة: " + p.stock));
-        return c;
-      }
-      return { ...c, [p.id]: Math.max(0, n) };
-    });
+  function select(id: number) {
+    choose(id);
+    type("");
   }
+  function put(p: Product, qty: number, box = false) {
+    if (qty > p.stock) {
+      const full = box && p.box ? Math.floor(p.stock / p.box) : 0;
+      notify(
+        `الكمية المتوفرة: ${p.stock} ${unitName(p.stock)}` +
+          (full ? ` (${full} ${unitName(full, true)})` : ""),
+      );
+      return false;
+    }
+    setCart((c) => {
+      const n = { ...c };
+      if (qty > 0) n[p.id] = { qty, box };
+      else delete n[p.id];
+      return n;
+    });
+    return true;
+  }
+  function add(p: Product) {
+    select(p.id);
+    put(p, (cart[p.id]?.qty || 0) + 1, cart[p.id]?.box);
+  }
+  const size = (p: Line) => (cart[p.id].box && p.box ? p.box : 1);
+  const step = (p: Line, d: number) =>
+    put(p, p.qty + d * size(p), cart[p.id].box);
+  function enter(text: string) {
+    if (!line) return;
+    // الإدخال الفارغ يلغي الكتابة فقط ويبقي الكمية كما هي
+    const ok = !text || put(line, (+text || 1) * size(line), cart[line.id].box);
+    type(ok ? text : "");
+  }
+  // الزر يغيّر وحدة الإدخال والعرض فقط، أما الكمية بالقطع فتبقى كما هي
+  function unit(box: boolean) {
+    if (!line) return;
+    if (box && !line.box)
+      return notify("حدد عدد القطع في الصندوق لهذا الصنف من صفحة المنتجات");
+    put(line, line.qty, box);
+    type("");
+  }
+  // البحث والمسح يعودان إلى «الكل»، لكن لا يُخرجان الكاشير من القائمة السريعة
+  const leave = () => filter((c) => (c === QUICK ? c : 0));
   function scan(code: string) {
-    const p = products.find((p) => p.code === code.trim());
+    const p = products.find((p) => p.code && p.code === code.trim());
     if (p) {
       add(p);
-      filter(0);
+      leave();
       search("");
     } else notify("الباركود غير مسجل");
   }
@@ -161,8 +227,8 @@ export default function App() {
   }
   useEffect(() => {
     if (page || modal) return;
-    let buffer = "",
-      time = 0;
+    // خارج الأثر لأن الساعة تعيد الرسم كل ثانية، وكان ذلك يقطع المسح في منتصفه
+    const buffer = scanned.current;
     function key(e: KeyboardEvent) {
       if (e.key === "F2") {
         e.preventDefault();
@@ -171,13 +237,13 @@ export default function App() {
         e.preventDefault();
         checkout();
       } else if (e.target !== input.current) {
-        if (Date.now() - time > 150) buffer = "";
-        time = Date.now();
-        if (e.key.length === 1) buffer += e.key;
-        else if (e.key === "Enter" && buffer) {
+        if (Date.now() - buffer.time > 150) buffer.text = "";
+        buffer.time = Date.now();
+        if (e.key.length === 1) buffer.text += e.key;
+        else if (e.key === "Enter" && buffer.text) {
           e.preventDefault();
-          scan(buffer);
-          buffer = "";
+          scan(buffer.text);
+          buffer.text = "";
         }
       }
     }
@@ -186,6 +252,7 @@ export default function App() {
   });
   function clear() {
     setCart({});
+    select(0);
     off(0);
     pay("نقدي");
     show("");
@@ -212,7 +279,7 @@ export default function App() {
         sales: [s, ...db.sales],
         products: db.products.map((p) => ({
           ...p,
-          stock: p.stock - (cart[p.id] || 0),
+          stock: p.stock - (cart[p.id]?.qty || 0),
         })),
       })
     ) {
@@ -252,12 +319,6 @@ export default function App() {
   return (
     <>
       <header>
-        <div className="brand">
-          <span>
-            <ShoppingBag size={28} strokeWidth={2.3} />
-          </span>
-          زاد
-        </div>
         <nav>
           {symbols.map(
             (Icon, i) =>
@@ -295,6 +356,14 @@ export default function App() {
             <ChevronDown size={16} />
           </button>
         </div>
+        <div className={"brand" + (db.name.length > 10 ? " long" : "")}>
+          <span>
+            <ShoppingBag size={28} strokeWidth={2.3} />
+          </span>
+          <b dir="auto" title={db.name}>
+            {db.name}
+          </b>
+        </div>
       </header>
       {user &&
         (!page ? (
@@ -308,7 +377,7 @@ export default function App() {
                     value={q}
                     onChange={(e) => {
                       search(e.target.value);
-                      filter(0);
+                      leave();
                     }}
                     placeholder="ابحث عن منتج أو امسح الباركود..."
                     onKeyDown={(e) => {
@@ -344,21 +413,24 @@ export default function App() {
                 </div>
               </div>
               <div className="cats">
-                {icons.map((Icon, i) => (
-                  <button
-                    key={i}
-                    className={cat === i ? "active" : ""}
-                    onClick={() => {
-                      filter(i);
-                      search("");
-                    }}
-                  >
-                    <Icon />
-                    {categories[i]}
-                  </button>
-                ))}
+                {[Star, ...icons].map((Icon, n) => {
+                  const i = n - 1; // «سريع» هو QUICK ثم «الكل» 0
+                  return (
+                    <button
+                      key={i}
+                      className={tab === i ? "active" : ""}
+                      onClick={() => {
+                        filter(i);
+                        search("");
+                      }}
+                    >
+                      <Icon />
+                      {i === QUICK ? "سريع" : categories[i]}
+                    </button>
+                  );
+                })}
               </div>
-              <div className={"products " + (list ? "rows" : "")} key={cat + q}>
+              <div className={"products " + (list ? "rows" : "")} key={tab + q}>
                 {visible.map((p) => (
                   <button
                     key={p.id}
@@ -388,9 +460,11 @@ export default function App() {
                 ))}
                 {!visible.length && (
                   <p className="empty">
-                    {products.length
-                      ? "لا توجد نتائج مطابقة"
-                      : "أضف أصناف المحل من صفحة المنتجات"}
+                    {!products.length
+                      ? "أضف أصناف المحل من صفحة المنتجات"
+                      : tab === QUICK
+                        ? "القائمة السريعة فارغة. فعّل النجمة بجانب الصنف في صفحة المنتجات"
+                        : "لا توجد نتائج مطابقة"}
                   </p>
                 )}
               </div>
@@ -412,6 +486,7 @@ export default function App() {
                       return notify("الفاتورة فارغة");
                     setCart(held);
                     hold(items.length ? cart : {});
+                    select(0);
                     off(0);
                     notify(
                       Object.keys(held).length
@@ -421,9 +496,15 @@ export default function App() {
                   }}
                 >
                   {Object.keys(held).length ? (
-                    <Play color="green" />
+                    <>
+                      <Play color="green" />
+                      استرجاع
+                    </>
                   ) : (
-                    <Pause />
+                    <>
+                      <Pause />
+                      تعليق
+                    </>
                   )}
                 </button>
                 <button
@@ -433,28 +514,53 @@ export default function App() {
                   onClick={() => show("تفريغ الفاتورة")}
                 >
                   <Trash2 />
+                  تفريغ
                 </button>
               </div>
-              <div className="lines">
+              <Numpad
+                p={line}
+                size={line ? size(line) : 1}
+                {...{ typed, enter, unit }}
+                remove={() => line && put(line, 0)}
+              />
+              <div className="lines" ref={lines}>
                 {items.map((p) => (
-                  <div className="line" key={p.id}>
+                  // النقر على أي جزء من السطر، بما فيه + و −، يحدده للوحة الأرقام
+                  <div
+                    className={"line" + (p.id === pick ? " picked" : "")}
+                    key={p.id}
+                    onClick={() => select(p.id)}
+                  >
                     <div className="thumb">
                       <Photo p={p} />
                     </div>
-                    <div className="grow">
+                    <button className="name" aria-pressed={p.id === pick}>
                       <strong>{p.name}</strong>
-                      <small>{money(p.price)}</small>
-                    </div>
+                    </button>
+                    <b>{money(p.price * p.qty)}</b>
+                    <small>
+                      {money(p.price)}
+                      {size(p) > 1 && ` × ${p.qty} ${unitName(p.qty)}`}
+                    </small>
                     <div className="quantity">
-                      <button onClick={() => add(p)}>
+                      <button aria-label="زيادة" onClick={() => step(p, 1)}>
                         <Plus />
                       </button>
-                      {p.qty}
-                      <button onClick={() => add(p, -1)}>
-                        {p.qty === 1 ? <Trash2 /> : <Minus />}
+                      <span>
+                        {p.qty % size(p) === 0 ? p.qty / size(p) : p.qty}
+                        {size(p) > 1 && (
+                          <small>
+                            {unitName(
+                              p.qty % size(p) === 0 ? p.qty / size(p) : p.qty,
+                              p.qty % size(p) === 0,
+                            )}
+                          </small>
+                        )}
+                      </span>
+                      <button aria-label="إنقاص" onClick={() => step(p, -1)}>
+                        {p.qty === size(p) ? <Trash2 /> : <Minus />}
                       </button>
                     </div>
-                    <b>{money(p.price * p.qty)}</b>
                   </div>
                 ))}
                 {!items.length && (
