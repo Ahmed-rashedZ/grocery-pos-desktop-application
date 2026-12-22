@@ -89,6 +89,16 @@ export function migrateStore(
     products: Array.isArray(raw.products) ? raw.products : fallback.products,
     sales: Array.isArray(raw.sales) ? raw.sales : [],
     moves: Array.isArray(raw.moves) ? raw.moves : [],
+    expenses: Array.isArray(raw.expenses) ? raw.expenses : [],
+    categories: Array.isArray(raw.categories)
+      ? raw.categories.filter(
+          (c) =>
+            c &&
+            typeof c.id === "number" &&
+            typeof c.name === "string" &&
+            c.name.trim(),
+        )
+      : fallback.categories,
   };
 }
 

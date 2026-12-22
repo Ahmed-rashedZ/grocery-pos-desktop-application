@@ -36,6 +36,9 @@ import {
   AlertTriangle,
   Split,
   RotateCcw,
+  Wallet,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import {
   demo,
@@ -47,8 +50,8 @@ import {
   Product,
   HeldInvoice,
   QUICK_CAT,
-  categories,
-  icons,
+  getCategoryIcon,
+  getStoreCategories,
   money,
   round,
   invoice,
@@ -78,8 +81,34 @@ const tabs = [
   "المخزون",
   "التقارير",
   "الإعدادات",
+  "المصروفات",
 ];
-const symbols = [Monitor, ReceiptText, Package, Warehouse, ChartColumn];
+const navItems: { index: number; Icon: typeof Monitor }[] = [
+  { index: 0, Icon: Monitor },
+  { index: 1, Icon: ReceiptText },
+  { index: 2, Icon: Package },
+  { index: 3, Icon: Warehouse },
+  { index: 6, Icon: Wallet },
+  { index: 4, Icon: ChartColumn },
+];
+const DEMO_PINS_KEY = "zad-demo-pins";
+export function getDemoPins(): Record<string, string> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DEMO_PINS_KEY) || "null");
+    if (raw && typeof raw === "object") {
+      return {
+        أدمن: typeof raw["أدمن"] === "string" ? raw["أدمن"] : "1234",
+        كاشير: typeof raw["كاشير"] === "string" ? raw["كاشير"] : "0000",
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { أدمن: "1234", كاشير: "0000" };
+}
+export function setDemoPins(pins: Record<string, string>) {
+  localStorage.setItem(DEMO_PINS_KEY, JSON.stringify(pins));
+}
 export function Photo({ p }: { p: Product }) {
   return p.pic ? (
     <img alt={p.name} src={pics[`./items/${p.pic}.webp`] || p.pic} />
@@ -140,6 +169,7 @@ export default function App() {
     [returnSaleId, setReturnSaleId] = useState<number | null>(null),
     [returnQty, setReturnQty] = useState(1),
     [returnReason, setReturnReason] = useState("ترجيع زبون"),
+    [showPin, setShowPin] = useState(false),
     [busy, wait] = useState(false),
     [selectedId, setSelectedId] = useState<number | null>(
       Object.keys(initialCart).length ? Number(Object.keys(initialCart)[0]) : null,
@@ -624,12 +654,15 @@ export default function App() {
           modal === "إعداد الحسابات" &&
           !(await api().setup(pin, String(f.get("cashier"))))
         )
-          return notify("اختر رمزين مختلفين");
+          return notify("اختر كلمتي مرور مختلفتين (4 خانات على الأقل)");
         const data = await api().login(role, pin);
-        if (!data) return notify("رمز الدخول غير صحيح");
+        if (!data) return notify("كلمة المرور غير صحيحة");
         setDb(migrateStore(data, demo));
-      } else if (pin !== (role === "أدمن" ? "1234" : "0000"))
-        return notify("رمز الدخول غير صحيح");
+      } else {
+        const pins = getDemoPins();
+        if (pin !== pins[role]) return notify("كلمة المرور غير صحيحة");
+      }
+      setShowPin(false);
       setUser(role);
       show("");
     } catch {
@@ -646,8 +679,8 @@ export default function App() {
     <>
       <header>
         <nav>
-          {symbols.map(
-            (Icon, i) =>
+          {navItems.map(
+            ({ index: i, Icon }) =>
               (admin || i < 2) && (
                 <button
                   key={i}
@@ -1198,19 +1231,37 @@ export default function App() {
                   />
                   سريع
                 </button>
-                {icons.map((Icon, i) => (
-                  <button
-                    key={i}
-                    className={cat === i ? "active" : ""}
-                    onClick={() => {
-                      filter(i);
-                      search("");
-                    }}
-                  >
-                    <Icon />
-                    {categories[i]}
-                  </button>
-                ))}
+                {(() => {
+                  const AllIcon = getCategoryIcon(0);
+                  return (
+                    <button
+                      className={cat === 0 ? "active" : ""}
+                      onClick={() => {
+                        filter(0);
+                        search("");
+                      }}
+                    >
+                      <AllIcon />
+                      الكل
+                    </button>
+                  );
+                })()}
+                {getStoreCategories(db).map((c) => {
+                  const Icon = getCategoryIcon(c.id);
+                  return (
+                    <button
+                      key={c.id}
+                      className={cat === c.id ? "active" : ""}
+                      onClick={() => {
+                        filter(c.id);
+                        search("");
+                      }}
+                    >
+                      <Icon />
+                      {c.name}
+                    </button>
+                  );
+                })}
               </div>
               <div className={"products " + (list ? "rows" : "")} key={cat + q}>
                 {visible.map((p) => {
@@ -1302,7 +1353,11 @@ export default function App() {
         ) : (
           <Manager
             key={page}
-            {...{ db, page, admin, save, notify, openReceipt }}
+            {...{ db, page, admin, user, save, notify, openReceipt }}
+            onRestore={(next) => {
+              setDb(migrateStore(next, demo));
+              clear();
+            }}
             title={tabs[page]}
           />
         ))}
@@ -1334,34 +1389,58 @@ export default function App() {
                 }}
               >
                 {modal === "إعداد الحسابات" ? (
-                  <p>أنشئ رمزًا مختلفًا لكل حساب (4 خانات على الأقل)</p>
+                  <p>
+                    أنشئ كلمة مرور مختلفة لكل حساب (4 خانات على الأقل — يمكنك
+                    استخدام 6 أو 8 أرقام أو أكثر)
+                  </p>
                 ) : (
                   <select name="role">
                     <option>أدمن</option>
                     <option>كاشير</option>
                   </select>
                 )}
-                <input
-                  autoFocus
-                  type="password"
-                  required
-                  minLength={4}
-                  placeholder={
-                    modal === "إعداد الحسابات" ? "رمز الأدمن" : "رمز الدخول"
-                  }
-                  name="pin"
-                />
-                {modal === "إعداد الحسابات" && (
+                <div className="password-field">
                   <input
-                    type="password"
-                    name="cashier"
-                    minLength={4}
+                    autoFocus
+                    type={showPin ? "text" : "password"}
                     required
-                    placeholder="رمز الكاشير"
+                    minLength={4}
+                    maxLength={128}
+                    autoComplete="current-password"
+                    placeholder={
+                      modal === "إعداد الحسابات"
+                        ? "كلمة مرور الأدمن (4 خانات أو أكثر)"
+                        : "كلمة المرور / رمز الدخول"
+                    }
+                    name="pin"
                   />
+                  <button
+                    type="button"
+                    className="eye-btn"
+                    aria-label={showPin ? "إخفاء كلمة المرور" : "إظهار كلمة المرور"}
+                    onClick={() => setShowPin((v) => !v)}
+                  >
+                    {showPin ? <EyeOff size={18} /> : <Eye size={18} />}
+                  </button>
+                </div>
+                {modal === "إعداد الحسابات" && (
+                  <div className="password-field">
+                    <input
+                      type={showPin ? "text" : "password"}
+                      name="cashier"
+                      minLength={4}
+                      maxLength={128}
+                      required
+                      autoComplete="new-password"
+                      placeholder="كلمة مرور الكاشير (4 خانات أو أكثر)"
+                    />
+                  </div>
                 )}
                 {!desktop && (
-                  <small>العرض التجريبي: أدمن 1234 • كاشير 0000</small>
+                  <small>
+                    العرض التجريبي الافتراضي: أدمن 1234 • كاشير 0000 (يمكن
+                    تغييرها لـ 6/8+ أرقام من الإعدادات)
+                  </small>
                 )}
                 <button className="primary">دخول</button>
               </form>

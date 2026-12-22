@@ -1,17 +1,21 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Store,
   Product,
   Sale,
+  Expense,
+  Category,
   money,
-  categories,
+  getStoreCategories,
+  getCategoryName,
+  nextCategoryId,
   dateText,
   invoice,
   desktop,
   api,
   round,
 } from "./data";
-import { Photo } from "./App";
+import { Photo, getDemoPins, setDemoPins } from "./App";
 import {
   Plus,
   X,
@@ -25,6 +29,15 @@ import {
   Box,
   Calculator,
   PackageX,
+  Download,
+  Upload,
+  ShieldCheck,
+  Wallet,
+  Eye,
+  EyeOff,
+  Tag,
+  Check,
+  ScanBarcode,
 } from "lucide-react";
 import {
   calcMargin,
@@ -45,16 +58,45 @@ import {
   splitStock,
   type MarginInfo,
 } from "./utils/inventory";
-import { formatPaymentLabel, getSalePaymentSplit } from "./utils/sales";
+import { formatPaymentLabel } from "./utils/sales";
+import {
+  EXPENSE_CATEGORIES,
+  calcNetProfitSummary,
+  filterExpenses,
+  getPeriodRange,
+  sumExpenses,
+  todayISO,
+} from "./utils/expenses";
 
 type Props = {
   db: Store;
   page: number;
   title: string;
   admin: boolean;
+  user: string;
   save: (s: Store) => Promise<boolean>;
+  onRestore: (s: Store) => void;
   notify: (s: string) => void;
   openReceipt: (s: Sale) => void;
+};
+
+type BackupPreview = {
+  fileName: string;
+  path?: string;
+  name: string;
+  productsCount: number;
+  salesCount: number;
+  expensesCount: number;
+  demoStore?: Store;
+};
+
+type ExpenseDraft = {
+  id: number;
+  title: string;
+  amount: string;
+  category: string;
+  date: string;
+  note: string;
 };
 
 type Draft = {
@@ -178,8 +220,10 @@ export default function Manager({
   page,
   title,
   save,
+  onRestore,
   notify,
   admin,
+  user,
   openReceipt,
 }: Props) {
   const [edit, set] = useState<Product | null>(null),
@@ -188,14 +232,315 @@ export default function Manager({
     [mode, choose] = useState("الكل"),
     [from, start] = useState(""),
     [to, end] = useState(""),
-    [confirm, ask] = useState<Sale | Product | null>(null),
-    [bulkOpen, setBulkOpen] = useState(false);
+    [confirm, ask] = useState<Sale | Product | Expense | null>(null),
+    [bulkOpen, setBulkOpen] = useState(false),
+    [expenseCat, setExpenseCat] = useState("الكل"),
+    [expenseEdit, setExpenseEdit] = useState<ExpenseDraft | null>(null),
+    [backupStatus, setBackupStatus] = useState<{
+      ok: boolean;
+      text: string;
+    } | null>(null),
+    [restorePreview, setRestorePreview] = useState<BackupPreview | null>(null),
+    [showSettingsPins, setShowSettingsPins] = useState(false),
+    [pinStatus, setPinStatus] = useState<{ ok: boolean; text: string } | null>(
+      null,
+    ),
+    [catModalOpen, setCatModalOpen] = useState(false),
+    [inlineCatOpen, setInlineCatOpen] = useState(false),
+    [newCatName, setNewCatName] = useState(""),
+    [editingCatId, setEditingCatId] = useState<number | null>(null),
+    [editingCatName, setEditingCatName] = useState(""),
+    [scanFlash, setScanFlash] = useState(false),
+    [working, setWorking] = useState(false);
+  const demoRestoreInput = useRef<HTMLInputElement>(null);
+  const barcodeInputRef = useRef<HTMLInputElement>(null);
+  const draftRef = useRef<Draft>(draft);
+  draftRef.current = draft;
 
   const inventory = page === 3,
     report = page === 4,
+    expensesPage = page === 6,
+    allExpenses = db.expenses ?? [],
+    storeCategories = getStoreCategories(db),
     thresholds = getStoreThresholds(db),
     allActiveProducts = db.products.filter((p) => !p.hidden),
     alerts = countStoreAlerts(allActiveProducts, db);
+
+  // Global USB HID barcode scanner auto-capture while Add/Edit Product dialog is open
+  useEffect(() => {
+    if (!edit || inventory) return;
+    const editId = edit.id;
+    let buf = "";
+    let firstTime = 0;
+    let lastTime = 0;
+    let maxGap = 0;
+    let snapshot: Draft | null = null;
+    let flashTimer = 0;
+
+    function resetBurst() {
+      buf = "";
+      firstTime = 0;
+      lastTime = 0;
+      maxGap = 0;
+      snapshot = null;
+    }
+
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const now = Date.now();
+      const target = e.target;
+      const isBarcodeInput = target === barcodeInputRef.current;
+
+      if (e.key === "Enter" || (e.key === "Tab" && buf.length >= 4)) {
+        if (isBarcodeInput && e.key === "Enter") {
+          e.preventDefault();
+          const code = (barcodeInputRef.current?.value ?? "").trim();
+          if (code) {
+            const dup = db.products.find(
+              (a) => a.code === code && a.id !== editId && !a.hidden,
+            );
+            setScanFlash(true);
+            clearTimeout(flashTimer);
+            flashTimer = window.setTimeout(() => setScanFlash(false), 2200);
+            notify(
+              dup
+                ? `تنبيه: الباركود مسجل مسبقاً للصنف "${dup.name}"`
+                : `تم مسح الباركود: ${code}`,
+            );
+          }
+          resetBurst();
+          return;
+        }
+
+        const gapFromLast = now - lastTime;
+        const avgGap =
+          buf.length > 1 ? (lastTime - firstTime) / (buf.length - 1) : 999;
+        const isScannerBurst =
+          buf.length >= 4 &&
+          gapFromLast <= 140 &&
+          avgGap <= 65 &&
+          maxGap <= 120 &&
+          /^[!-~]{4,}$/.test(buf);
+
+        if (isScannerBurst) {
+          e.preventDefault();
+          e.stopPropagation();
+          const scanned = buf.trim();
+          const base = snapshot ?? draftRef.current;
+          setDraft({ ...base, code: scanned });
+          const dup = db.products.find(
+            (a) => a.code === scanned && a.id !== editId && !a.hidden,
+          );
+          setScanFlash(true);
+          clearTimeout(flashTimer);
+          flashTimer = window.setTimeout(() => setScanFlash(false), 2400);
+          barcodeInputRef.current?.focus();
+          requestAnimationFrame(() => barcodeInputRef.current?.focus());
+          notify(
+            dup
+              ? `تم التقاط الباركود (${scanned}) — مسجل مسبقاً لـ "${dup.name}"`
+              : `تم لصق الباركود تلقائياً: ${scanned}`,
+          );
+          resetBurst();
+          return;
+        }
+        resetBurst();
+        return;
+      }
+
+      if (e.key.length === 1 && !isBarcodeInput) {
+        if (/^[!-~]$/.test(e.key)) {
+          if (!buf || now - lastTime > 120) {
+            buf = e.key;
+            firstTime = now;
+            lastTime = now;
+            maxGap = 0;
+            snapshot = { ...draftRef.current };
+          } else {
+            const gap = now - lastTime;
+            maxGap = Math.max(maxGap, gap);
+            lastTime = now;
+            buf += e.key;
+          }
+        } else {
+          resetBurst();
+        }
+      } else if (!isBarcodeInput && e.key !== "Shift") {
+        resetBurst();
+      }
+    }
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      clearTimeout(flashTimer);
+    };
+  }, [edit, inventory, db.products]);
+
+  async function addCategory() {
+    const clean = newCatName.trim();
+    if (!clean) return notify("أدخل اسم التصنيف");
+    if (storeCategories.some((c) => c.name === clean)) {
+      return notify("هذا التصنيف موجود بالفعل");
+    }
+    const newCat: Category = { id: nextCategoryId(storeCategories), name: clean };
+    const nextCats = [...storeCategories, newCat];
+    if (await save({ ...db, categories: nextCats })) {
+      setNewCatName("");
+      if (edit) updateDraft({ cat: newCat.id });
+      notify(`تمت إضافة التصنيف: ${clean}`);
+    }
+  }
+
+  async function renameCategory(id: number) {
+    const clean = editingCatName.trim();
+    if (!clean) return notify("أدخل اسم التصنيف");
+    if (storeCategories.some((c) => c.name === clean && c.id !== id)) {
+      return notify("يوجد تصنيف آخر بنفس الاسم");
+    }
+    const nextCats = storeCategories.map((c) =>
+      c.id === id ? { ...c, name: clean } : c,
+    );
+    if (await save({ ...db, categories: nextCats })) {
+      setEditingCatId(null);
+      setEditingCatName("");
+      notify("تم تعديل اسم التصنيف");
+    }
+  }
+
+  async function deleteCategory(catItem: Category) {
+    const nextCats = storeCategories.filter((c) => c.id !== catItem.id);
+    const affectedCount = db.products.filter(
+      (p) => !p.hidden && p.cat === catItem.id,
+    ).length;
+    const nextProducts =
+      affectedCount > 0
+        ? db.products.map((p) =>
+          p.cat === catItem.id ? { ...p, cat: 0 } : p,
+        )
+        : db.products;
+    if (await save({ ...db, categories: nextCats, products: nextProducts })) {
+      if (edit && draft.cat === catItem.id) {
+        updateDraft({ cat: nextCats[0]?.id ?? 0 });
+      }
+      if (editingCatId === catItem.id) {
+        setEditingCatId(null);
+        setEditingCatName("");
+      }
+      notify(
+        affectedCount > 0
+          ? `تم حذف "${catItem.name}" وتحويل ${affectedCount} صنف إلى "بدون تصنيف"`
+          : `تم حذف التصنيف "${catItem.name}"`,
+      );
+    }
+  }
+
+  function renderCategoryManager() {
+    return (
+      <div className="cat-manager-box">
+        <div className="cat-add-row">
+          <input
+            type="text"
+            placeholder="اسم التصنيف الجديد..."
+            value={newCatName}
+            onChange={(e) => setNewCatName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                addCategory();
+              }
+            }}
+          />
+          <button type="button" className="primary" onClick={addCategory}>
+            <Plus size={16} />
+            إضافة
+          </button>
+        </div>
+        <div className="cat-list">
+          {storeCategories.length === 0 ? (
+            <small className="cat-empty">
+              لا توجد تصنيفات مخصصة بعد. أضف تصنيفاً أعلاه.
+            </small>
+          ) : (
+            storeCategories.map((c) => {
+              const count = db.products.filter(
+                (p) => !p.hidden && p.cat === c.id,
+              ).length;
+              const isEditing = editingCatId === c.id;
+              return (
+                <div className="cat-item" key={c.id}>
+                  {isEditing ? (
+                    <>
+                      <input
+                        autoFocus
+                        type="text"
+                        value={editingCatName}
+                        onChange={(e) => setEditingCatName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            renameCategory(c.id);
+                          } else if (e.key === "Escape") {
+                            setEditingCatId(null);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="mini-icon-btn green"
+                        title="حفظ"
+                        onClick={() => renameCategory(c.id)}
+                      >
+                        <Check size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-icon-btn"
+                        title="إلغاء"
+                        onClick={() => setEditingCatId(null)}
+                      >
+                        <X size={16} />
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span className="cat-item-name">
+                        <strong>{c.name}</strong>
+                        <small>{count} صنف</small>
+                      </span>
+                      <button
+                        type="button"
+                        className="mini-icon-btn green"
+                        title="تعديل الاسم"
+                        onClick={() => {
+                          setEditingCatId(c.id);
+                          setEditingCatName(c.name);
+                        }}
+                      >
+                        <Pencil size={15} />
+                      </button>
+                      <button
+                        type="button"
+                        className="mini-icon-btn red"
+                        title={
+                          count > 0
+                            ? `حذف (سيتم نقل ${count} صنف إلى بدون تصنيف)`
+                            : "حذف التصنيف"
+                        }
+                        onClick={() => deleteCategory(c)}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+    );
+  }
 
   const term = q.trim();
   const products = allActiveProducts.filter((p) => {
@@ -216,29 +561,231 @@ export default function Manager({
   });
 
   const sales = db.sales.filter(
-      (s) =>
-        (!from || day(s.date) >= from) &&
-        (!to || day(s.date) <= to) &&
-        (!report || !s.voided) &&
-        invoice(s.id).includes(q),
-    ),
-    income = sales.reduce((a, b) => a + b.total, 0),
-    cost = sales
-      .flatMap((s) => s.items)
-      .reduce((a, b) => a + b.cost * b.qty, 0),
-    cashTotal = round(
-      sales.reduce((a, s) => a + getSalePaymentSplit(s).cash, 0),
-    ),
-    cardTotal = round(
-      sales.reduce((a, s) => a + getSalePaymentSplit(s).card, 0),
-    ),
+    (s) =>
+      (!from || day(s.date) >= from) &&
+      (!to || day(s.date) <= to) &&
+      (!report || !s.voided) &&
+      invoice(s.id).includes(q),
+  ),
+    filteredExpenses = filterExpenses(allExpenses, {
+      from,
+      to,
+      category: expenseCat,
+      query: q,
+    }),
+    filteredExpensesTotal = sumExpenses(filteredExpenses),
+    todayRange = getPeriodRange("today"),
+    monthRange = getPeriodRange("month"),
+    todaySummary = calcNetProfitSummary(db.sales, allExpenses, todayRange),
+    monthSummary = calcNetProfitSummary(db.sales, allExpenses, monthRange),
+    reportSummary = calcNetProfitSummary(db.sales, allExpenses, { from, to }),
     returnedSum = round(
       sales.reduce((a, s) => a + (s.returnedTotal || 0), 0),
     );
 
+  function openNewExpense() {
+    setExpenseEdit({
+      id: 0,
+      title: "",
+      amount: "",
+      category: EXPENSE_CATEGORIES[0],
+      date: todayISO(),
+      note: "",
+    });
+  }
+
+  function openEditExpense(exp: Expense) {
+    setExpenseEdit({
+      id: exp.id,
+      title: exp.title,
+      amount: String(exp.amount),
+      category: exp.category,
+      date: exp.date,
+      note: exp.note ?? "",
+    });
+  }
+
+  async function submitExpense() {
+    if (!expenseEdit) return;
+    const cleanTitle = expenseEdit.title.trim();
+    const amountVal = round2(Number(expenseEdit.amount));
+    if (!cleanTitle) return notify("أدخل عنوان / بيان المصروف");
+    if (!Number.isFinite(amountVal) || amountVal <= 0)
+      return notify("أدخل مبلغ مصروف صحيح أكبر من صفر");
+    if (!expenseEdit.date) return notify("حدد تاريخ المصروف");
+
+    const record: Expense = {
+      id: expenseEdit.id || Date.now(),
+      title: cleanTitle,
+      amount: amountVal,
+      category: expenseEdit.category || "أخرى",
+      date: expenseEdit.date,
+      ...(expenseEdit.note.trim() ? { note: expenseEdit.note.trim() } : {}),
+      user,
+      createdAt: new Date().toISOString(),
+    };
+    const nextExpenses = expenseEdit.id
+      ? allExpenses.map((e) => (e.id === record.id ? record : e))
+      : [record, ...allExpenses];
+
+    if (await save({ ...db, expenses: nextExpenses })) {
+      setExpenseEdit(null);
+      notify(expenseEdit.id ? "تم تعديل المصروف" : "تمت إضافة المصروف");
+    }
+  }
+
+  async function handleCreateBackup() {
+    setWorking(true);
+    try {
+      if (desktop) {
+        const res = await api().backup();
+        if (res?.cancelled) return;
+        if (res?.ok) {
+          const text = `تم إنشاء النسخة الاحتياطية بنجاح: ${res.fileName}`;
+          setBackupStatus({ ok: true, text: `${text} (${res.path})` });
+          notify(text);
+        } else {
+          const text = res?.error || "تعذّر إنشاء النسخة الاحتياطية";
+          setBackupStatus({ ok: false, text });
+          notify(text);
+        }
+      } else {
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, "0");
+        const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+        const fileName = `Zad-${stamp}.json`;
+        const blob = new Blob([JSON.stringify(db, null, 2)], {
+          type: "application/json",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        URL.revokeObjectURL(url);
+        const text = `تم تصدير النسخة الاحتياطية: ${fileName}`;
+        setBackupStatus({ ok: true, text });
+        notify(text);
+      }
+    } catch {
+      const text = "حدث خطأ غير متوقع أثناء النسخ الاحتياطي";
+      setBackupStatus({ ok: false, text });
+      notify(text);
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function handlePickRestore() {
+    if (desktop) {
+      setWorking(true);
+      try {
+        const res = await api().pick_restore_backup();
+        if (res?.cancelled) return;
+        if (!res?.ok) {
+          const text = res?.error || "الملف المختار غير صالح للاستعادة";
+          setBackupStatus({ ok: false, text });
+          notify(text);
+          return;
+        }
+        setRestorePreview({
+          fileName: res.fileName,
+          path: res.path,
+          name: res.name,
+          productsCount: res.productsCount,
+          salesCount: res.salesCount,
+          expensesCount: res.expensesCount,
+        });
+      } catch {
+        const text = "تعذّر فحص ملف النسخة الاحتياطية";
+        setBackupStatus({ ok: false, text });
+        notify(text);
+      } finally {
+        setWorking(false);
+      }
+    } else {
+      demoRestoreInput.current?.click();
+    }
+  }
+
+  function handleDemoRestoreFile(file: File) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.products)) {
+          throw new Error("invalid");
+        }
+        const safeSales = Array.isArray(parsed.sales) ? parsed.sales : [];
+        const safeExp = Array.isArray(parsed.expenses) ? parsed.expenses : [];
+        setRestorePreview({
+          fileName: file.name,
+          name: String(parsed.name || "codex"),
+          productsCount: parsed.products.filter((p: Product) => !p?.hidden).length,
+          salesCount: safeSales.length,
+          expensesCount: safeExp.length,
+          demoStore: parsed as Store,
+        });
+      } catch {
+        const text = "الملف المختار ليس نسخة احتياطية صالحة (JSON)";
+        setBackupStatus({ ok: false, text });
+        notify(text);
+      }
+    };
+    reader.readAsText(file, "utf-8");
+  }
+
+  async function confirmRestoreBackup() {
+    if (!restorePreview) return;
+    setWorking(true);
+    try {
+      if (desktop) {
+        const res = await api().restore_backup(restorePreview.path);
+        if (!res?.ok) {
+          const text = res?.error || "فشلت استعادة النسخة الاحتياطية";
+          setBackupStatus({ ok: false, text });
+          notify(text);
+          setRestorePreview(null);
+          return;
+        }
+        onRestore(res.state);
+        const text = `تمت الاستعادة من ${res.fileName} (أُخذت نسخة أمان تلقائية: ${res.safetyFileName})`;
+        setBackupStatus({ ok: true, text });
+        notify("تمت استعادة قاعدة البيانات وإعادة تحميل البيانات بنجاح");
+        setRestorePreview(null);
+      } else if (restorePreview.demoStore) {
+        localStorage.setItem("zad-pre-restore-backup", JSON.stringify(db));
+        localStorage.setItem(
+          "zad-store",
+          JSON.stringify(restorePreview.demoStore),
+        );
+        onRestore(restorePreview.demoStore);
+        const text = `تمت الاستعادة من ${restorePreview.fileName} وحُفظت نسخة أمان تلقائية محلياً`;
+        setBackupStatus({ ok: true, text });
+        notify("تمت الاستعادة وإعادة تحميل البيانات بنجاح");
+        setRestorePreview(null);
+      }
+    } catch {
+      const text = "حدث خطأ أثناء استعادة النسخة الاحتياطية";
+      setBackupStatus({ ok: false, text });
+      notify(text);
+      setRestorePreview(null);
+    } finally {
+      setWorking(false);
+    }
+  }
+
   function openEdit(p: Product) {
     set(p);
-    setDraft(makeDraft(p));
+    const d = makeDraft(p);
+    if (!p.id && !storeCategories.some((c) => c.id === d.cat)) {
+      d.cat = storeCategories[0]?.id ?? 0;
+    }
+    setDraft(d);
+    setInlineCatOpen(false);
+    setEditingCatId(null);
+    setNewCatName("");
+    setScanFlash(false);
   }
 
   function updateDraft(patch: Partial<Draft>) {
@@ -361,7 +908,7 @@ export default function Manager({
 
       p.name = nameClean;
       p.code = codeClean;
-      p.cat = Number(draft.cat) || 1;
+      p.cat = Number.isFinite(Number(draft.cat)) ? Number(draft.cat) : 0;
       p.cost = costClean;
       p.price = priceClean;
       p.pic = draft.pic;
@@ -391,15 +938,15 @@ export default function Manager({
     const moves =
       p.stock !== edit.stock
         ? [
-            {
-              name: p.name,
-              from: edit.stock,
-              to: p.stock,
-              date: new Date().toISOString(),
-              reason: draft.reason || (edit.id ? "تعديل" : "رصيد افتتاحي"),
-            },
-            ...db.moves,
-          ]
+          {
+            name: p.name,
+            from: edit.stock,
+            to: p.stock,
+            date: new Date().toISOString(),
+            reason: draft.reason || (edit.id ? "تعديل" : "رصيد افتتاحي"),
+          },
+          ...db.moves,
+        ]
         : db.moves;
 
     if (
@@ -423,11 +970,11 @@ export default function Manager({
   ) {
     const nextProducts = applyAll
       ? db.products.map((p) => {
-          const copy = { ...p };
-          delete copy.minStock;
-          delete copy.expiryAlertDays;
-          return copy;
-        })
+        const copy = { ...p };
+        delete copy.minStock;
+        delete copy.expiryAlertDays;
+        return copy;
+      })
       : db.products;
     if (
       await save({
@@ -476,6 +1023,8 @@ export default function Manager({
         ...p,
         stock: p.stock + (confirm.items.find((i) => i.id === p.id)?.qty || 0),
       }));
+    } else if ("amount" in confirm) {
+      next.expenses = allExpenses.filter((e) => e.id !== confirm.id);
     } else
       next.products = db.products.map((p) =>
         p.id === confirm.id ? { ...p, hidden: true } : p,
@@ -537,9 +1086,28 @@ export default function Manager({
             </button>
           )}
           {page === 2 && (
-            <button className="primary" onClick={() => openEdit(empty)}>
+            <>
+              <button
+                className="secondary"
+                onClick={() => {
+                  setEditingCatId(null);
+                  setNewCatName("");
+                  setCatModalOpen(true);
+                }}
+              >
+                <Tag size={17} />
+                إدارة التصنيفات
+              </button>
+              <button className="primary" onClick={() => openEdit(empty)}>
+                <Plus />
+                إضافة منتج
+              </button>
+            </>
+          )}
+          {expensesPage && (
+            <button className="primary" onClick={openNewExpense}>
               <Plus />
-              إضافة منتج
+              إضافة مصروف
             </button>
           )}
         </div>
@@ -560,11 +1128,11 @@ export default function Manager({
             const applyAll = f.has("applyAllThresholds");
             const nextProducts = applyAll
               ? db.products.map((p) => {
-                  const copy = { ...p };
-                  delete copy.minStock;
-                  delete copy.expiryAlertDays;
-                  return copy;
-                })
+                const copy = { ...p };
+                delete copy.minStock;
+                delete copy.expiryAlertDays;
+                return copy;
+              })
               : db.products;
             if (
               await save({
@@ -585,87 +1153,238 @@ export default function Manager({
             }
           }}
         >
-          <label>
-            اسم المحل (يظهر في الشعار والفاتورة)
-            <input required name="name" defaultValue={db.name || "codex"} />
-          </label>
-          <label>
-            عرض ورق الطابعة الحرارية
-            <select name="width" defaultValue={db.width}>
-              <option value={80}>80 مم</option>
-              <option value={58}>58 مم</option>
-            </select>
-          </label>
-          <label className="check-row">
-            <input type="checkbox" name="auto" defaultChecked={db.auto} />
-            فتح نافذة الطباعة بعد البيع
-          </label>
-
-          <div className="settings-section">
-            <h3>إعدادات تنبيهات المخزون والصلاحية العامة</h3>
-            <div className="grid-2">
-              <label>
-                الحد الأدنى الافتراضي للرصيد (قطعة)
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  required
-                  name="lowStockThreshold"
-                  defaultValue={thresholds.lowStockThreshold}
-                />
-              </label>
-              <label>
-                أيام التنبيه قبل انتهاء الصلاحية
-                <input
-                  type="number"
-                  min="0"
-                  step="1"
-                  required
-                  name="expiryAlertDays"
-                  defaultValue={thresholds.expiryAlertDays}
-                />
-              </label>
-            </div>
-            <label className="check-row">
-              <input type="checkbox" name="applyAllThresholds" />
-              تطبيق جماعي على جميع الأصناف (إزالة الحدود الفردية المخصصة)
+          <div className="settings-col">
+            <label>
+              اسم المحل (يظهر في الشعار والفاتورة)
+              <input required name="name" defaultValue={db.name || "codex"} />
             </label>
+            <label>
+              عرض ورق الطابعة الحرارية
+              <select name="width" defaultValue={db.width}>
+                <option value={80}>80 مم</option>
+                <option value={58}>58 مم</option>
+              </select>
+            </label>
+            <label className="check-row">
+              <input type="checkbox" name="auto" defaultChecked={db.auto} />
+              فتح نافذة الطباعة بعد البيع
+            </label>
+
+            <div className="settings-section">
+              <h3>إعدادات تنبيهات المخزون والصلاحية العامة</h3>
+              <div className="grid-2">
+                <label>
+                  الحد الأدنى الافتراضي للرصيد (قطعة)
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    required
+                    name="lowStockThreshold"
+                    defaultValue={thresholds.lowStockThreshold}
+                  />
+                </label>
+                <label>
+                  أيام التنبيه قبل انتهاء الصلاحية
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    required
+                    name="expiryAlertDays"
+                    defaultValue={thresholds.expiryAlertDays}
+                  />
+                </label>
+              </div>
+              <label className="check-row">
+                <input type="checkbox" name="applyAllThresholds" />
+                تطبيق جماعي على جميع الأصناف (إزالة الحدود الفردية المخصصة)
+              </label>
+              <small>
+                تُطبّق هذه القيم افتراضياً على كل صنف لم يُحدد له حد مخصص. ويمكنك
+                تخصيص حد مستقل لكل صنف من نافذة تعديل الصنف أو المخزون.
+              </small>
+            </div>
+
             <small>
-              تُطبّق هذه القيم افتراضياً على كل صنف لم يُحدد له حد مخصص. ويمكنك
-              تخصيص حد مستقل لكل صنف من نافذة تعديل الصنف أو المخزون.
+              اختر الطابعة ومقاس الورق من نافذة الطباعة، وأوقف الرؤوس والتذييلات.
+              اضبط قارئ الباركود على وضع لوحة المفاتيح مع Enter.
             </small>
+            <button className="primary">حفظ الإعدادات</button>
           </div>
 
-          <small>
-            اختر الطابعة ومقاس الورق من نافذة الطباعة، وأوقف الرؤوس والتذييلات.
-            اضبط قارئ الباركود على وضع لوحة المفاتيح مع Enter.
-          </small>
-          <button className="primary">حفظ الإعدادات</button>
-          {!desktop && (
-            <a
-              className="secondary flex items-center justify-center min-h-12"
-              href="./ZadPOS.zip"
-              download
-            >
-              تنزيل مشروع ويندوز (ZIP)
-            </a>
-          )}
-          {desktop && (
-            <button
-              type="button"
-              className="secondary"
-              onClick={async () =>
-                notify(
-                  (await api().backup())
-                    ? "حُفظت نسخة في مجلد مستندات المستخدم"
-                    : "تعذّر النسخ",
-                )
-              }
-            >
-              نسخة احتياطية لقاعدة البيانات
-            </button>
-          )}
+          <div className="settings-col">
+            <div className="settings-section">
+              <h3>
+                <ShieldCheck size={18} />
+                النسخ الاحتياطي والاستعادة
+              </h3>
+              <small>
+                يُصدَّر ملف النسخة الاحتياطية بطابع زمني في الاسم، وعند الاستعادة
+                تُؤخذ نسخة أمان تلقائية من بياناتك الحالية قبل الاستبدال.
+              </small>
+              <button
+                type="button"
+                className="secondary backup-btn"
+                disabled={working}
+                onClick={handleCreateBackup}
+              >
+                <Download size={18} />
+                إنشاء نسخة احتياطية
+              </button>
+              <button
+                type="button"
+                className="secondary restore-btn"
+                disabled={working}
+                onClick={handlePickRestore}
+              >
+                <Upload size={18} />
+                استعادة نسخة احتياطية
+              </button>
+              {!desktop && (
+                <input
+                  ref={demoRestoreInput}
+                  type="file"
+                  accept=".json,application/json"
+                  hidden
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleDemoRestoreFile(f);
+                    e.target.value = "";
+                  }}
+                />
+              )}
+              {backupStatus && (
+                <div
+                  className={
+                    "status-banner " + (backupStatus.ok ? "is-ok" : "is-error")
+                  }
+                >
+                  {backupStatus.text}
+                </div>
+              )}
+            </div>
+
+            <div className="settings-section">
+              <h3>كلمات مرور الحسابات (الأدمن والكاشير)</h3>
+              <small>
+                يمكنك استخدام كلمة مرور من 4 خانات حتى 128 خانة (6 أو 8 أرقام أو
+                أكثر). اترك الحقل فارغاً للإبقاء على كلمة المرور الحالية.
+              </small>
+              <div className="grid-2">
+                <label>
+                  كلمة مرور الأدمن الجديدة
+                  <div className="password-field">
+                    <input
+                      id="new-admin-pin"
+                      type={showSettingsPins ? "text" : "password"}
+                      minLength={4}
+                      maxLength={128}
+                      autoComplete="new-password"
+                      placeholder="4 خانات على الأقل"
+                    />
+                    <button
+                      type="button"
+                      className="eye-btn"
+                      aria-label={
+                        showSettingsPins ? "إخفاء كلمات المرور" : "إظهار كلمات المرور"
+                      }
+                      onClick={() => setShowSettingsPins((v) => !v)}
+                    >
+                      {showSettingsPins ? <EyeOff size={17} /> : <Eye size={17} />}
+                    </button>
+                  </div>
+                </label>
+                <label>
+                  كلمة مرور الكاشير الجديدة
+                  <input
+                    id="new-cashier-pin"
+                    type={showSettingsPins ? "text" : "password"}
+                    minLength={4}
+                    maxLength={128}
+                    autoComplete="new-password"
+                    placeholder="4 خانات على الأقل"
+                  />
+                </label>
+              </div>
+              <button
+                type="button"
+                className="secondary"
+                disabled={working}
+                onClick={async () => {
+                  const aEl = document.getElementById(
+                    "new-admin-pin",
+                  ) as HTMLInputElement | null;
+                  const cEl = document.getElementById(
+                    "new-cashier-pin",
+                  ) as HTMLInputElement | null;
+                  const aVal = aEl?.value ?? "";
+                  const cVal = cEl?.value ?? "";
+                  if (!aVal && !cVal) {
+                    setPinStatus({
+                      ok: false,
+                      text: "أدخل كلمة مرور جديدة واحدة على الأقل",
+                    });
+                    return;
+                  }
+                  if ((aVal && aVal.length < 4) || (cVal && cVal.length < 4)) {
+                    setPinStatus({
+                      ok: false,
+                      text: "كلمة المرور يجب أن تكون 4 خانات على الأقل",
+                    });
+                    return;
+                  }
+                  if (desktop) {
+                    const res = await api().change_pins(aVal, cVal);
+                    if (!res?.ok) {
+                      setPinStatus({
+                        ok: false,
+                        text: res?.error || "تعذّر تحديث كلمات المرور",
+                      });
+                      return;
+                    }
+                  } else {
+                    const cur = getDemoPins();
+                    const nextAdmin = aVal || cur["أدمن"];
+                    const nextCashier = cVal || cur["كاشير"];
+                    if (nextAdmin === nextCashier) {
+                      setPinStatus({
+                        ok: false,
+                        text: "يجب أن تختلف كلمة مرور الأدمن عن الكاشير",
+                      });
+                      return;
+                    }
+                    setDemoPins({ أدمن: nextAdmin, كاشير: nextCashier });
+                  }
+                  if (aEl) aEl.value = "";
+                  if (cEl) cEl.value = "";
+                  setPinStatus({ ok: true, text: "تم تحديث كلمات المرور بنجاح" });
+                  notify("تم تحديث كلمات المرور بنجاح");
+                }}
+              >
+                تحديث كلمات المرور
+              </button>
+              {pinStatus && (
+                <div
+                  className={
+                    "status-banner " + (pinStatus.ok ? "is-ok" : "is-error")
+                  }
+                >
+                  {pinStatus.text}
+                </div>
+              )}
+            </div>
+
+            {!desktop && (
+              <a
+                className="secondary flex items-center justify-center min-h-12"
+                href="./ZadPOS.zip"
+                download
+              >
+                تنزيل مشروع ويندوز (ZIP)
+              </a>
+            )}
+          </div>
         </form>
       ) : (
         <>
@@ -732,20 +1451,73 @@ export default function Manager({
             </div>
           )}
 
+          {expensesPage && (
+            <div className="metrics alert-metrics">
+              <div className="metric-card">
+                <span>
+                  <Wallet size={16} />
+                  إجمالي المصروفات (المعروضة)
+                </span>
+                <h2 className="red">{money(filteredExpensesTotal)}</h2>
+                <small>{filteredExpenses.length} قيد</small>
+              </div>
+              <div className="metric-card">
+                <span>مصروفات اليوم</span>
+                <h2>{money(todaySummary.expensesTotal)}</h2>
+                <small>{todaySummary.expensesCount} قيد اليوم</small>
+              </div>
+              <div className="metric-card">
+                <span>مصروفات هذا الشهر</span>
+                <h2>{money(monthSummary.expensesTotal)}</h2>
+                <small>{monthSummary.expensesCount} قيد هذا الشهر</small>
+              </div>
+              <div
+                className={
+                  "metric-card " +
+                  (monthSummary.netProfit < 0 ? "is-danger" : "")
+                }
+              >
+                <span>صافي ربح الشهر</span>
+                <h2 className={monthSummary.netProfit < 0 ? "red" : "green"}>
+                  {money(monthSummary.netProfit)}
+                </h2>
+                <small>الربح {money(monthSummary.grossProfit)} − المصروفات</small>
+              </div>
+            </div>
+          )}
+
           <div className="filters">
             {!report && (
               <label className="search">
                 <Search />
                 <input
                   placeholder={
-                    page === 1 ? "رقم الفاتورة" : "اسم المنتج أو الباركود"
+                    page === 1
+                      ? "رقم الفاتورة"
+                      : expensesPage
+                        ? "بحث في البيان أو التصنيف أو الملاحظات"
+                        : "اسم المنتج أو الباركود"
                   }
                   value={q}
                   onChange={(e) => search(e.target.value)}
                 />
               </label>
             )}
-            {(report || page === 1) && (
+            {expensesPage && (
+              <select
+                className="filter-select"
+                value={expenseCat}
+                onChange={(e) => setExpenseCat(e.target.value)}
+              >
+                <option value="الكل">كل التصنيفات</option>
+                {EXPENSE_CATEGORIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            )}
+            {(report || page === 1 || expensesPage) && (
               <>
                 من
                 <input
@@ -759,6 +1531,26 @@ export default function Manager({
                   value={to}
                   onChange={(e) => end(e.target.value)}
                 />
+                <button
+                  className="secondary"
+                  onClick={() => {
+                    const r = getPeriodRange("today");
+                    start(r.from);
+                    end(r.to);
+                  }}
+                >
+                  اليوم
+                </button>
+                <button
+                  className="secondary"
+                  onClick={() => {
+                    const r = getPeriodRange("month");
+                    start(r.from);
+                    end(r.to);
+                  }}
+                >
+                  هذا الشهر
+                </button>
                 <button
                   className="secondary"
                   onClick={() => {
@@ -792,36 +1584,161 @@ export default function Manager({
           </div>
 
           {report && (
-            <div className="metrics">
-              {[
-                "عدد الفواتير",
-                "إجمالي المبيعات",
-                "إجمالي الربح",
-                "مبيعات نقدية (الصندوق)",
-                "مبيعات البطاقة",
-                ...(returnedSum > 0 ? ["إجمالي المرتجعات"] : []),
-              ].map((s, i) => (
-                <div key={s}>
-                  {s}
-                  <h2 className={s === "إجمالي المرتجعات" ? "red" : ""}>
-                    {
-                      [
-                        sales.length,
-                        money(income),
-                        money(round(income - cost)),
-                        money(cashTotal),
-                        money(cardTotal),
-                        money(returnedSum),
-                      ][i]
-                    }
+            <>
+              <div className="metrics">
+                <div>
+                  عدد الفواتير
+                  <h2>{reportSummary.salesCount}</h2>
+                </div>
+                <div>
+                  إجمالي المبيعات
+                  <h2>{money(reportSummary.revenue)}</h2>
+                </div>
+                <div>
+                  إجمالي الربح
+                  <h2>{money(reportSummary.grossProfit)}</h2>
+                </div>
+                <div>
+                  المصروفات
+                  <h2 className="red">{money(reportSummary.expensesTotal)}</h2>
+                </div>
+                <div
+                  className={
+                    reportSummary.netProfit < 0
+                      ? "metric-net-loss"
+                      : "metric-net-gain"
+                  }
+                >
+                  صافي الربح
+                  <h2 className={reportSummary.netProfit < 0 ? "red" : "green"}>
+                    {money(reportSummary.netProfit)}
                   </h2>
                 </div>
-              ))}
-            </div>
+                <div>
+                  مبيعات نقدية (الصندوق)
+                  <h2>{money(reportSummary.cashTotal)}</h2>
+                </div>
+                <div>
+                  مبيعات البطاقة
+                  <h2>{money(reportSummary.cardTotal)}</h2>
+                </div>
+                {returnedSum > 0 && (
+                  <div>
+                    إجمالي المرتجعات
+                    <h2 className="red">{money(returnedSum)}</h2>
+                  </div>
+                )}
+              </div>
+
+              <div className="period-compare">
+                <div className="period-card">
+                  <strong>ملخص اليوم ({todayRange.from})</strong>
+                  <div className="period-stats">
+                    <span>
+                      المبيعات <b>{money(todaySummary.revenue)}</b>
+                    </span>
+                    <span>
+                      إجمالي الربح <b>{money(todaySummary.grossProfit)}</b>
+                    </span>
+                    <span>
+                      المصروفات{" "}
+                      <b className="red">{money(todaySummary.expensesTotal)}</b>
+                    </span>
+                    <span>
+                      صافي الربح{" "}
+                      <b
+                        className={
+                          todaySummary.netProfit < 0 ? "red" : "green"
+                        }
+                      >
+                        {money(todaySummary.netProfit)}
+                      </b>
+                    </span>
+                  </div>
+                </div>
+                <div className="period-card">
+                  <strong>
+                    ملخص هذا الشهر ({monthRange.from} → {monthRange.to})
+                  </strong>
+                  <div className="period-stats">
+                    <span>
+                      المبيعات <b>{money(monthSummary.revenue)}</b>
+                    </span>
+                    <span>
+                      إجمالي الربح <b>{money(monthSummary.grossProfit)}</b>
+                    </span>
+                    <span>
+                      المصروفات{" "}
+                      <b className="red">{money(monthSummary.expensesTotal)}</b>
+                    </span>
+                    <span>
+                      صافي الربح{" "}
+                      <b
+                        className={
+                          monthSummary.netProfit < 0 ? "red" : "green"
+                        }
+                      >
+                        {money(monthSummary.netProfit)}
+                      </b>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </>
           )}
 
           <div className="tablebox">
-            {report || page === 1 ? (
+            {expensesPage ? (
+              <table>
+                <thead>
+                  <tr>
+                    <th>التاريخ</th>
+                    <th>البيان / العنوان</th>
+                    <th>التصنيف</th>
+                    <th>الملاحظات</th>
+                    <th>المبلغ</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredExpenses.map((e) => (
+                    <tr key={e.id}>
+                      <td dir="ltr">{e.date}</td>
+                      <td>
+                        <strong>{e.title}</strong>
+                      </td>
+                      <td>
+                        <span className="status-pill is-none">{e.category}</span>
+                      </td>
+                      <td>
+                        <small>{e.note || "—"}</small>
+                      </td>
+                      <td>
+                        <strong className="red">{money(e.amount)}</strong>
+                      </td>
+                      <td>
+                        <div className="flex gap-4">
+                          <button
+                            className="green"
+                            onClick={() => openEditExpense(e)}
+                          >
+                            <Pencil />
+                            تعديل
+                          </button>
+                          <button
+                            className="red"
+                            title="حذف"
+                            onClick={() => ask(e)}
+                          >
+                            <Trash2 />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : report || page === 1 ? (
               <table>
                 <thead>
                   <tr>
@@ -940,7 +1857,7 @@ export default function Manager({
                             </div>
                           </div>
                         </td>
-                        <td>{categories[p.cat]}</td>
+                        <td>{getCategoryName(db, p.cat)}</td>
                         <td>
                           <div className="cell-stack">
                             <div className="flex items-center gap-2">
@@ -1057,7 +1974,7 @@ export default function Manager({
                             </div>
                           </div>
                         </td>
-                        <td>{categories[p.cat]}</td>
+                        <td>{getCategoryName(db, p.cat)}</td>
                         <td>
                           <button
                             type="button"
@@ -1255,32 +2172,75 @@ export default function Manager({
                     />
                   </label>
                   <label>
-                    الباركود (اختياري للأصناف السريعة)
-                    <input
-                      placeholder="اتركه فارغاً للأصناف بدون باركود"
-                      value={draft.code}
-                      onChange={(e) => updateDraft({ code: e.target.value })}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") e.preventDefault();
-                      }}
-                    />
+                    <div className="field-label-row">
+                      <span>الباركود (اختياري للأصناف السريعة)</span>
+                      <span
+                        className={
+                          "scan-indicator" + (scanFlash ? " is-flash" : "")
+                        }
+                      >
+                        <ScanBarcode size={13} />
+                        {scanFlash ? "تم التقاط الكود ✓" : "المسح التلقائي مفعّل"}
+                      </span>
+                    </div>
+                    <div className="barcode-input-wrap">
+                      <input
+                        ref={barcodeInputRef}
+                        placeholder="امسح بالسكانر من أي مكان بالنافذة..."
+                        value={draft.code}
+                        onChange={(e) => updateDraft({ code: e.target.value })}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") e.preventDefault();
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="scan-focus-btn"
+                        title="التركيز على حقل الباركود للمسح"
+                        onClick={() => {
+                          barcodeInputRef.current?.focus();
+                          barcodeInputRef.current?.select();
+                        }}
+                      >
+                        <ScanBarcode size={18} />
+                      </button>
+                    </div>
                   </label>
                 </div>
                 <div className="grid-2">
                   <label>
-                    التصنيف
+                    <div className="field-label-row">
+                      <span>التصنيف</span>
+                      <button
+                        type="button"
+                        className="inline-link-btn"
+                        onClick={() => {
+                          setEditingCatId(null);
+                          setNewCatName("");
+                          setInlineCatOpen((v) => !v);
+                        }}
+                      >
+                        <Tag size={13} />
+                        {inlineCatOpen ? "إخفاء الإدارة" : "إضافة / حذف"}
+                      </button>
+                    </div>
                     <select
-                      value={draft.cat}
+                      value={
+                        storeCategories.some((c) => c.id === draft.cat)
+                          ? draft.cat
+                          : 0
+                      }
                       onChange={(e) =>
                         updateDraft({ cat: Number(e.target.value) })
                       }
                     >
-                      {categories.slice(1).map((c, i) => (
-                        <option key={c} value={i + 1}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
+                          <option value={0}>بدون تصنيف</option>
+                          {storeCategories.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
                   </label>
                   <label>
                     صورة المنتج
@@ -1312,6 +2272,7 @@ export default function Manager({
                     />
                   </label>
                 </div>
+                {inlineCatOpen && renderCategoryManager()}
                 <label className="check-row">
                   <input
                     type="checkbox"
@@ -1683,13 +2644,197 @@ export default function Manager({
         </div>
       )}
 
+      {expenseEdit && (
+        <div
+          className="overlay"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setExpenseEdit(null);
+          }}
+        >
+          <form
+            className="dialog"
+            onSubmit={(e) => {
+              e.preventDefault();
+              submitExpense();
+            }}
+          >
+            <div className="heading">
+              <h2>{expenseEdit.id ? "تعديل مصروف" : "إضافة مصروف جديد"}</h2>
+              <button type="button" onClick={() => setExpenseEdit(null)}>
+                <X />
+              </button>
+            </div>
+            <label>
+              العنوان / البيان
+              <input
+                autoFocus
+                required
+                placeholder="مثال: فاتورة كهرباء، إيجار، نقل..."
+                value={expenseEdit.title}
+                onChange={(e) =>
+                  setExpenseEdit({ ...expenseEdit, title: e.target.value })
+                }
+              />
+            </label>
+            <div className="grid-2">
+              <label>
+                المبلغ (د.ل)
+                <input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  required
+                  value={expenseEdit.amount}
+                  onChange={(e) =>
+                    setExpenseEdit({ ...expenseEdit, amount: e.target.value })
+                  }
+                />
+              </label>
+              <label>
+                التاريخ
+                <input
+                  type="date"
+                  required
+                  value={expenseEdit.date}
+                  onChange={(e) =>
+                    setExpenseEdit({ ...expenseEdit, date: e.target.value })
+                  }
+                />
+              </label>
+            </div>
+            <label>
+              التصنيف
+              <select
+                value={expenseEdit.category}
+                onChange={(e) =>
+                  setExpenseEdit({ ...expenseEdit, category: e.target.value })
+                }
+              >
+                {EXPENSE_CATEGORIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              ملاحظات (اختياري)
+              <input
+                placeholder="تفاصيل إضافية إن وجدت"
+                value={expenseEdit.note}
+                onChange={(e) =>
+                  setExpenseEdit({ ...expenseEdit, note: e.target.value })
+                }
+              />
+            </label>
+            <button type="submit" className="primary">
+              {expenseEdit.id ? "حفظ التعديل" : "إضافة المصروف"}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {restorePreview && (
+        <div
+          className="overlay"
+          onMouseDown={(e) => {
+            if (!working && e.target === e.currentTarget) setRestorePreview(null);
+          }}
+        >
+          <div className="dialog">
+            <div className="heading">
+              <h2>تحذير: تأكيد استعادة نسخة احتياطية</h2>
+              <button
+                type="button"
+                disabled={working}
+                onClick={() => setRestorePreview(null)}
+              >
+                <X />
+              </button>
+            </div>
+            <div className="status-banner is-error">
+              سيتم استبدال جميع البيانات الحالية بالنسخة الاحتياطية المختارة.
+              سيأخذ البرنامج نسخة أمان تلقائية من بياناتك الحالية قبل الاستبدال.
+            </div>
+            <div className="restore-meta">
+              <div>
+                <small>اسم الملف</small>
+                <b dir="ltr">{restorePreview.fileName}</b>
+              </div>
+              <div>
+                <small>اسم المحل</small>
+                <b>{restorePreview.name}</b>
+              </div>
+              <div>
+                <small>عدد المنتجات</small>
+                <b>{restorePreview.productsCount}</b>
+              </div>
+              <div>
+                <small>الفواتير / المصروفات</small>
+                <b>
+                  {restorePreview.salesCount} / {restorePreview.expensesCount}
+                </b>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="primary danger"
+              disabled={working}
+              onClick={confirmRestoreBackup}
+            >
+              تأكيد الاستعادة واستبدال البيانات
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              disabled={working}
+              onClick={() => setRestorePreview(null)}
+            >
+              إلغاء
+            </button>
+          </div>
+        </div>
+      )}
+
+      {catModalOpen && (
+        <div
+          className="overlay"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setCatModalOpen(false);
+          }}
+        >
+          <div className="dialog dialog-medium">
+            <div className="heading">
+              <h2>إدارة التصنيفات</h2>
+              <button type="button" onClick={() => setCatModalOpen(false)}>
+                <X />
+              </button>
+            </div>
+            <small>
+              أضف تصنيفات جديدة أو عدّل أسماءها أو احذفها. الأصناف التابعة
+              لتصنيف محذوف تتحول تلقائياً إلى "بدون تصنيف".
+            </small>
+            {renderCategoryManager()}
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => setCatModalOpen(false)}
+            >
+              إغلاق
+            </button>
+          </div>
+        </div>
+      )}
+
       {confirm && (
         <div className="overlay">
           <div className="dialog">
             <h2>
               {"items" in confirm
                 ? "إلغاء الفاتورة وإرجاع الكميات للمخزون؟"
-                : "إزالة " + confirm.name + " من قائمة المنتجات؟"}
+                : "amount" in confirm
+                  ? `حذف المصروف "${confirm.title}" (${money(confirm.amount)})؟`
+                  : "إزالة " + confirm.name + " من قائمة المنتجات؟"}
             </h2>
             <button className="primary danger" onClick={remove}>
               تأكيد

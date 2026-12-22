@@ -7,6 +7,7 @@ import {
   Wheat,
   Candy,
   Apple,
+  Tag,
 } from "lucide-react";
 import {
   DEFAULT_EXPIRY_ALERT_DAYS,
@@ -16,24 +17,39 @@ import {
   round2,
 } from "./utils/inventory";
 export const QUICK_CAT = -1;
-export const categories = [
-  "الكل",
-  "مشروبات",
-  "ألبان",
-  "مخبوزات",
-  "مواد غذائية",
-  "تسالي",
-  "فواكه",
+export type Category = {
+  id: number;
+  name: string;
+};
+export const DEFAULT_CATEGORIES: Category[] = [
+  { id: 1, name: "مشروبات" },
+  { id: 2, name: "ألبان" },
+  { id: 3, name: "مخبوزات" },
+  { id: 4, name: "مواد غذائية" },
+  { id: 5, name: "تسالي" },
+  { id: 6, name: "فواكه" },
 ];
-export const icons = [
-  LayoutGrid,
-  CupSoda,
-  Milk,
-  Croissant,
-  Wheat,
-  Candy,
-  Apple,
-];
+const CATEGORY_ICON_MAP: Record<number, typeof LayoutGrid> = {
+  0: LayoutGrid,
+  1: CupSoda,
+  2: Milk,
+  3: Croissant,
+  4: Wheat,
+  5: Candy,
+  6: Apple,
+};
+export const getCategoryIcon = (id: number) => CATEGORY_ICON_MAP[id] || Tag;
+export const getStoreCategories = (store: Pick<Store, "categories">): Category[] =>
+  Array.isArray(store.categories) ? store.categories : DEFAULT_CATEGORIES;
+export const getCategoryName = (
+  store: Pick<Store, "categories">,
+  id: number,
+): string => {
+  if (!id) return "بدون تصنيف";
+  return getStoreCategories(store).find((c) => c.id === id)?.name || "بدون تصنيف";
+};
+export const nextCategoryId = (list: Category[]): number =>
+  list.reduce((max, c) => Math.max(max, c.id), 0) + 1;
 export const pics = import.meta.glob("./items/*.webp", {
   eager: true,
   import: "default",
@@ -92,6 +108,16 @@ export type Sale = {
   returnedTotal?: number;
   returns?: ReturnRecord[];
 };
+export type Expense = {
+  id: number;
+  title: string;
+  amount: number;
+  category: string;
+  date: string;
+  note?: string;
+  user?: string;
+  createdAt?: string;
+};
 export type Store = {
   products: Product[];
   sales: Sale[];
@@ -102,6 +128,8 @@ export type Store = {
     to: number;
     reason: string;
   }[];
+  expenses?: Expense[];
+  categories?: Category[];
   name: string;
   width: number;
   auto: boolean;
@@ -143,8 +171,28 @@ export const demo: Store = {
   auto: false,
   lowStockThreshold: DEFAULT_LOW_STOCK_THRESHOLD,
   expiryAlertDays: DEFAULT_EXPIRY_ALERT_DAYS,
+  categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
   sales: [],
   moves: [],
+  expenses: [
+    {
+      id: 1,
+      title: "إيجار المحل",
+      amount: 1200,
+      category: "إيجار",
+      date: offsetDateISO(0),
+      note: "إيجار الشهر الحالي",
+      user: "أدمن",
+    },
+    {
+      id: 2,
+      title: "فاتورة كهرباء وماء",
+      amount: 185,
+      category: "كهرباء وماء",
+      date: offsetDateISO(-2),
+      user: "أدمن",
+    },
+  ],
   products: rows.map(
     ([pic, name, cat, price, stock, quick, boxSize, expiryDays], i) => {
       const cost = round2(price * 0.8);

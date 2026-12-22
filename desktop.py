@@ -24,14 +24,28 @@ class StoreAPI:
         self._lock = threading.RLock()
         self._rev = -1
         self._retry = 0
+        self._window = None
+        self._pending_restore = None
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS users(role TEXT PRIMARY KEY, salt BLOB, token BLOB);
                 CREATE TABLE IF NOT EXISTS store(id INTEGER PRIMARY KEY, revision INTEGER, data TEXT);
                 CREATE TABLE IF NOT EXISTS sales(id INTEGER PRIMARY KEY, data TEXT);
             ''')
-            empty = dict(products=[], moves=[], name='codex', width=80, auto=False, lowStockThreshold=5, expiryAlertDays=30)
+            empty = dict(
+                products=[],
+                moves=[],
+                expenses=[],
+                name='codex',
+                width=80,
+                auto=False,
+                lowStockThreshold=5,
+                expiryAlertDays=30,
+            )
             db.execute('INSERT OR IGNORE INTO store VALUES(1,0,?)', (json.dumps(empty),))
+
+    def set_window(self, window):
+        self._window = window
 
     def configured(self):
         with closing(sqlite3.connect(self._path)) as db:
@@ -39,13 +53,57 @@ class StoreAPI:
 
     def setup(self, admin_pin, cashier_pin):
         with self._lock:
-            if self.configured() or admin_pin == cashier_pin or min(len(admin_pin), len(cashier_pin)) < 4:
+            admin_pin = str(admin_pin or '')
+            cashier_pin = str(cashier_pin or '')
+            if (
+                self.configured()
+                or not admin_pin.strip()
+                or not cashier_pin.strip()
+                or admin_pin == cashier_pin
+                or min(len(admin_pin), len(cashier_pin)) < 4
+                or max(len(admin_pin), len(cashier_pin)) > 128
+            ):
                 return False
             with closing(sqlite3.connect(self._path)) as db, db:
                 for role, pin in [(ADMIN, admin_pin), (CASHIER, cashier_pin)]:
                     salt = os.urandom(16)
                     db.execute('INSERT INTO users VALUES(?,?,?)', (role, salt, digest(pin, salt)))
             return True
+
+    def change_pins(self, admin_pin='', cashier_pin=''):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه العملية للأدمن فقط'}
+            a = str(admin_pin or '')
+            c = str(cashier_pin or '')
+            if not a and not c:
+                return {'ok': False, 'error': 'أدخل كلمة مرور جديدة واحدة على الأقل'}
+            if a and (not a.strip() or len(a) < 4 or len(a) > 128):
+                return {'ok': False, 'error': 'كلمة مرور الأدمن يجب أن تكون 4 خانات على الأقل'}
+            if c and (not c.strip() or len(c) < 4 or len(c) > 128):
+                return {'ok': False, 'error': 'كلمة مرور الكاشير يجب أن تكون 4 خانات على الأقل'}
+            with closing(sqlite3.connect(self._path)) as db, db:
+                rows = {
+                    r[0]: (r[1], r[2])
+                    for r in db.execute('SELECT role, salt, token FROM users').fetchall()
+                }
+                if a and c and a == c:
+                    return {'ok': False, 'error': 'يجب أن تختلف كلمة مرور الأدمن عن الكاشير'}
+                if a and not c and CASHIER in rows:
+                    cs, ct = rows[CASHIER]
+                    if hmac.compare_digest(ct, digest(a, cs)):
+                        return {'ok': False, 'error': 'يجب أن تختلف كلمة مرور الأدمن عن الكاشير'}
+                if c and not a and ADMIN in rows:
+                    as_, at = rows[ADMIN]
+                    if hmac.compare_digest(at, digest(c, as_)):
+                        return {'ok': False, 'error': 'يجب أن تختلف كلمة مرور الكاشير عن الأدمن'}
+                if a:
+                    salt = os.urandom(16)
+                    db.execute('INSERT OR REPLACE INTO users VALUES(?,?,?)', (ADMIN, salt, digest(a, salt)))
+                if c:
+                    salt = os.urandom(16)
+                    db.execute('INSERT OR REPLACE INTO users VALUES(?,?,?)', (CASHIER, salt, digest(c, salt)))
+            return {'ok': True}
 
     def _read(self, db):
         revision, data = db.execute('SELECT revision,data FROM store WHERE id=1').fetchone()
@@ -279,16 +337,173 @@ class StoreAPI:
             self._rev += 1
             return True
 
-    def backup(self):
+    def _validate_backup_file(self, file_path):
+        p = Path(file_path)
+        if not p.exists() or not p.is_file():
+            return {'ok': False, 'error': 'الملف المحدد غير موجود'}
+        try:
+            with closing(sqlite3.connect(str(p))) as src:
+                check = src.execute('PRAGMA integrity_check').fetchone()
+                if not check or check[0] != 'ok':
+                    return {'ok': False, 'error': 'ملف قاعدة البيانات تالف أو غير سليم'}
+                tables = {
+                    row[0]
+                    for row in src.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                required = {'users', 'store', 'sales'}
+                if not required.issubset(tables):
+                    return {'ok': False, 'error': 'الملف لا يحتوي على جداول البرنامج المطلوبة'}
+                has_admin = src.execute(
+                    'SELECT 1 FROM users WHERE role=?', (ADMIN,)
+                ).fetchone()
+                if not has_admin:
+                    return {'ok': False, 'error': 'النسخة لا تحتوي على حساب أدمن صالح'}
+                store_row = src.execute(
+                    'SELECT revision, data FROM store WHERE id=1'
+                ).fetchone()
+                if not store_row:
+                    return {'ok': False, 'error': 'بيانات المتجر مفقودة داخل النسخة'}
+                state = json.loads(store_row[1])
+                if not isinstance(state, dict) or not isinstance(state.get('products'), list):
+                    return {'ok': False, 'error': 'بنية بيانات المنتجات داخل النسخة غير صالحة'}
+                sales_rows = src.execute('SELECT data FROM sales').fetchall()
+                for row in sales_rows:
+                    parsed = json.loads(row[0])
+                    if not isinstance(parsed, dict):
+                        return {'ok': False, 'error': 'بنية بيانات المبيعات داخل النسخة غير صالحة'}
+                expenses = state.get('expenses', [])
+                return {
+                    'ok': True,
+                    'path': str(p.resolve()),
+                    'fileName': p.name,
+                    'name': str(state.get('name') or 'codex'),
+                    'productsCount': len([x for x in state['products'] if not x.get('hidden')]),
+                    'salesCount': len(sales_rows),
+                    'expensesCount': len(expenses) if isinstance(expenses, list) else 0,
+                }
+        except (sqlite3.DatabaseError, json.JSONDecodeError, OSError, ValueError):
+            return {'ok': False, 'error': 'الملف المختار ليس نسخة احتياطية صالحة لقاعدة البيانات'}
+
+    def _create_auto_backup(self, prefix='Zad'):
+        folder = Path.home() / 'Documents'
+        folder.mkdir(exist_ok=True)
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        target = folder / f'{prefix}-{stamp}.sqlite'
+        with closing(sqlite3.connect(self._path)) as db, closing(sqlite3.connect(target)) as dest:
+            db.backup(dest)
+        return target
+
+    def backup(self, target_path=None):
         with self._lock:
             if self._role != ADMIN:
-                return False
-            folder = Path.home() / 'Documents'
-            folder.mkdir(exist_ok=True)
-            name = folder / time.strftime('Zad-%Y%m%d-%H%M%S.sqlite')
-            with closing(sqlite3.connect(self._path)) as db, closing(sqlite3.connect(name)) as dest:
-                db.backup(dest)
-            return True
+                return {'ok': False, 'error': 'النسخ الاحتياطي متاح للأدمن فقط'}
+            try:
+                folder = Path.home() / 'Documents'
+                folder.mkdir(exist_ok=True)
+                default_name = time.strftime('Zad-%Y%m%d-%H%M%S.sqlite')
+                dest_path = None
+                if target_path:
+                    dest_path = Path(target_path)
+                elif self._window is not None:
+                    import webview
+                    chosen = self._window.create_file_dialog(
+                        webview.FileDialog.SAVE,
+                        directory=str(folder),
+                        save_filename=default_name,
+                        file_types=('SQLite Backup (*.sqlite;*.db)', 'All files (*.*)'),
+                    )
+                    if not chosen:
+                        return {'ok': False, 'cancelled': True}
+                    picked = chosen[0] if isinstance(chosen, (list, tuple)) else chosen
+                    dest_path = Path(str(picked))
+                    if dest_path.suffix.lower() not in ('.sqlite', '.db'):
+                        dest_path = dest_path.with_suffix('.sqlite')
+                else:
+                    dest_path = folder / default_name
+
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(self._path)) as db, closing(sqlite3.connect(dest_path)) as dest:
+                    db.backup(dest)
+                return {
+                    'ok': True,
+                    'path': str(dest_path),
+                    'fileName': dest_path.name,
+                }
+            except Exception as exc:
+                return {'ok': False, 'error': 'تعذّر إنشاء النسخة الاحتياطية: ' + str(exc)}
+
+    def pick_restore_backup(self):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'الاستعادة متاحة للأدمن فقط'}
+            if self._window is None:
+                return {'ok': False, 'error': 'نافذة اختيار الملفات غير متاحة'}
+            try:
+                import webview
+                folder = Path.home() / 'Documents'
+                chosen = self._window.create_file_dialog(
+                    webview.FileDialog.OPEN,
+                    directory=str(folder if folder.exists() else Path.home()),
+                    allow_multiple=False,
+                    file_types=('SQLite Backup (*.sqlite;*.db)', 'All files (*.*)'),
+                )
+                if not chosen:
+                    return {'ok': False, 'cancelled': True}
+                picked = chosen[0] if isinstance(chosen, (list, tuple)) else chosen
+                return self.inspect_backup(str(picked))
+            except Exception as exc:
+                return {'ok': False, 'error': 'تعذّر فتح نافذة الملفات: ' + str(exc)}
+
+    def inspect_backup(self, file_path):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'الاستعادة متاحة للأدمن فقط'}
+            info = self._validate_backup_file(file_path)
+            if info.get('ok'):
+                self._pending_restore = info['path']
+            else:
+                self._pending_restore = None
+            return info
+
+    def restore_backup(self, file_path=None):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'الاستعادة متاحة للأدمن فقط'}
+            source_str = str(file_path) if file_path else self._pending_restore
+            if not source_str:
+                return {'ok': False, 'error': 'لم يتم تحديد ملف للاستعادة'}
+            info = self._validate_backup_file(source_str)
+            if not info.get('ok'):
+                return info
+            source_path = Path(info['path'])
+            if source_path.resolve() == Path(self._path).resolve():
+                return {'ok': False, 'error': 'لا يمكن استعادة نفس ملف قاعدة البيانات النشط'}
+            try:
+                safety = self._create_auto_backup(prefix='Zad-pre-restore')
+            except Exception as exc:
+                return {'ok': False, 'error': 'فشل أخذ النسخة الاحتياطية التلقائية قبل الاستبدال: ' + str(exc)}
+            try:
+                with closing(sqlite3.connect(str(source_path))) as src, closing(sqlite3.connect(str(self._path))) as dest:
+                    src.backup(dest)
+                with closing(sqlite3.connect(str(self._path))) as db:
+                    self._rev, state = self._read(db)
+                self._pending_restore = None
+                return {
+                    'ok': True,
+                    'state': state,
+                    'fileName': source_path.name,
+                    'safetyBackup': str(safety),
+                    'safetyFileName': safety.name,
+                }
+            except Exception as exc:
+                try:
+                    with closing(sqlite3.connect(str(safety))) as src, closing(sqlite3.connect(str(self._path))) as dest:
+                        src.backup(dest)
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'فشلت الاستعادة وتم الإبقاء على بياناتك: ' + str(exc)}
 
 
 if __name__ == '__main__':
@@ -298,5 +513,6 @@ if __name__ == '__main__':
     app = StoreAPI(folder / 'store.sqlite')
     markup = (Path(__file__).parent / 'dist' / 'index.html').read_text(encoding='utf8')
     markup = markup.replace('<head>', '<head><script>window.__ZAD_DESKTOP__=true</script>', 1)
-    webview.create_window('codex | المبيعات والمخزون', html=markup, js_api=app, width=1440, height=900, min_size=(1000, 700), maximized=True)
+    win = webview.create_window('codex | المبيعات والمخزون', html=markup, js_api=app, width=1440, height=900, min_size=(1000, 700), maximized=True)
+    app.set_window(win)
     webview.start(gui='edgechromium', private_mode=False, storage_path=str(folder / 'WebView'))
