@@ -1274,24 +1274,32 @@ select,
   margin-top: 4px;
 }
 
-.dialog label.check-row {
-  display: flex;
-  align-items: center;
+label.check-row {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
   gap: 10px;
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid #e2e8ed;
   background: #f9fbfb;
   font-weight: 600;
+  font-size: 13px;
   cursor: pointer;
 }
 
-.dialog label.check-row input[type="checkbox"] {
-  width: 20px;
-  height: 20px;
+label.check-row input[type="checkbox"] {
+  width: 19px;
+  height: 19px;
   margin: 0;
   accent-color: var(--green);
   flex: none;
+}
+
+.heading .secondary {
+  flex: none;
+  padding: 0 18px;
+  height: 46px;
 }
 
 .quick-toggle {
@@ -1657,19 +1665,26 @@ tr.row-danger td {
 }
 
 .dialog.dialog-wide {
-  width: min(860px, 100%);
-  padding: 22px;
-  gap: 14px;
+  width: min(900px, 100%);
+  padding: 18px 20px;
+  gap: 11px;
 }
 
 .dialog-section {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 13px 15px;
+  gap: 8px;
+  padding: 11px 14px;
   border: 1px solid var(--edge);
   border-radius: 13px;
   background: #fafcfc;
+}
+
+.dialog-section input:not([type="checkbox"]),
+.dialog-section select {
+  height: 40px;
+  padding: 6px 10px;
+  margin-top: 2px;
 }
 
 .dialog-section h3 {
