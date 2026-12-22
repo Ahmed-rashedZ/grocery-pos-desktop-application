@@ -45,6 +45,7 @@ import {
   splitStock,
   type MarginInfo,
 } from "./utils/inventory";
+import { formatPaymentLabel, getSalePaymentSplit } from "./utils/sales";
 
 type Props = {
   db: Store;
@@ -224,7 +225,16 @@ export default function Manager({
     income = sales.reduce((a, b) => a + b.total, 0),
     cost = sales
       .flatMap((s) => s.items)
-      .reduce((a, b) => a + b.cost * b.qty, 0);
+      .reduce((a, b) => a + b.cost * b.qty, 0),
+    cashTotal = round(
+      sales.reduce((a, s) => a + getSalePaymentSplit(s).cash, 0),
+    ),
+    cardTotal = round(
+      sales.reduce((a, s) => a + getSalePaymentSplit(s).card, 0),
+    ),
+    returnedSum = round(
+      sales.reduce((a, s) => a + (s.returnedTotal || 0), 0),
+    );
 
   function openEdit(p: Product) {
     set(p);
@@ -787,25 +797,21 @@ export default function Manager({
                 "عدد الفواتير",
                 "إجمالي المبيعات",
                 "إجمالي الربح",
-                "مبيعات نقدية",
+                "مبيعات نقدية (الصندوق)",
                 "مبيعات البطاقة",
+                ...(returnedSum > 0 ? ["إجمالي المرتجعات"] : []),
               ].map((s, i) => (
                 <div key={s}>
                   {s}
-                  <h2>
+                  <h2 className={s === "إجمالي المرتجعات" ? "red" : ""}>
                     {
                       [
                         sales.length,
                         money(income),
                         money(round(income - cost)),
-                        ...["نقدي", "بطاقة"].map((m) =>
-                          money(
-                            sales.reduce(
-                              (a, s) => a + (s.method === m ? s.total : 0),
-                              0,
-                            ),
-                          ),
-                        ),
+                        money(cashTotal),
+                        money(cardTotal),
+                        money(returnedSum),
                       ][i]
                     }
                   </h2>
@@ -839,7 +845,18 @@ export default function Manager({
                       </td>
                       <td dir="ltr">{dateText(s.date)}</td>
                       <td>{s.user}</td>
-                      <td>{s.method}</td>
+                      <td>
+                        <div className="cell-stack">
+                          <span className={s.method === "مقسم" ? "split-badge" : ""}>
+                            {s.method === "مقسم" ? formatPaymentLabel(s) : s.method}
+                          </span>
+                          {(s.returnedTotal ?? 0) > 0 && (
+                            <small className="red">
+                              مرتجع: {money(s.returnedTotal || 0)}
+                            </small>
+                          )}
+                        </div>
+                      </td>
                       <td>{s.voided ? "ملغاة" : money(s.total)}</td>
                       <td>
                         <div className="flex gap-5">

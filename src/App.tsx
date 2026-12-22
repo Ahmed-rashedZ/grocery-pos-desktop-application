@@ -34,6 +34,8 @@ import {
   Check,
   Pencil,
   AlertTriangle,
+  Split,
+  RotateCcw,
 } from "lucide-react";
 import {
   demo,
@@ -43,6 +45,7 @@ import {
   Store,
   Sale,
   Product,
+  HeldInvoice,
   QUICK_CAT,
   categories,
   icons,
@@ -58,6 +61,15 @@ import {
   getStockAlert,
   migrateStore,
 } from "./utils/inventory";
+import {
+  applyReturnToStore,
+  computeRefundBreakdown,
+  findReturnableSales,
+  formatPaymentLabel,
+  getRecentSoldProductIds,
+  getSalePaymentSplit,
+  validateSplitPayment,
+} from "./utils/sales";
 import Manager from "./Manager";
 const tabs = [
   "نقطة البيع",
@@ -89,6 +101,22 @@ function boxSummary(qty: number, price: number, boxSize?: number) {
     ? `${boxes} صندوق + ${rem} ق • الصندوق ${boxSize} ق (${boxPrice})`
     : `${boxes} صندوق • الصندوق ${boxSize} ق (${boxPrice})`;
 }
+const HELD_STORAGE_KEY = "zad-held-invoices";
+function loadHeld(): HeldInvoice[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HELD_STORAGE_KEY) || "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+function persistHeld(list: HeldInvoice[]) {
+  try {
+    localStorage.setItem(HELD_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
 export default function App() {
   const [db, setDb] = useState(start),
     [user, setUser] = useState(desktop ? "" : "أدمن"),
@@ -98,13 +126,20 @@ export default function App() {
     [clock, tick] = useState(new Date()),
     [receipt, view] = useState<Sale | null>(null);
   const [cart, setCart] = useState<Cart>(initialCart),
-    [held, hold] = useState<Cart>({}),
+    [heldList, setHeldList] = useState<HeldInvoice[]>(loadHeld),
     [cat, filter] = useState(0),
     [q, search] = useState(""),
     [list, toggle] = useState(false),
     [discount, off] = useState(0),
     [method, pay] = useState("نقدي"),
     [amount, cash] = useState(""),
+    [splitCard, setSplitCard] = useState(""),
+    [splitCash, setSplitCash] = useState(""),
+    [returnQuery, setReturnQuery] = useState(""),
+    [returnProductId, setReturnProductId] = useState<number | null>(null),
+    [returnSaleId, setReturnSaleId] = useState<number | null>(null),
+    [returnQty, setReturnQty] = useState(1),
+    [returnReason, setReturnReason] = useState("ترجيع زبون"),
     [busy, wait] = useState(false),
     [selectedId, setSelectedId] = useState<number | null>(
       Object.keys(initialCart).length ? Number(Object.keys(initialCart)[0]) : null,
@@ -366,7 +401,120 @@ export default function App() {
     if (items.some((p) => p.qty > p.stock))
       return notify("راجع الكميات المتاحة");
     cash("");
+    setSplitCard("");
+    setSplitCash("");
     show("إتمام البيع");
+  }
+  function updateHeld(next: HeldInvoice[]) {
+    setHeldList(next);
+    persistHeld(next);
+  }
+  function parkCurrentInvoice() {
+    if (!items.length) return notify("الفاتورة فارغة");
+    const entry: HeldInvoice = {
+      id: Date.now(),
+      createdAt: new Date().toISOString(),
+      items: { ...cart },
+      discount,
+      method,
+    };
+    updateHeld([entry, ...heldList]);
+    clear();
+    notify("تم وضع الفاتورة بالانتظار");
+  }
+  function resumeHeldInvoice(entry: HeldInvoice) {
+    let remaining = heldList.filter((h) => h.id !== entry.id);
+    if (items.length) {
+      const parkedCurrent: HeldInvoice = {
+        id: Date.now(),
+        createdAt: new Date().toISOString(),
+        items: { ...cart },
+        discount,
+        method,
+      };
+      remaining = [parkedCurrent, ...remaining];
+    }
+    updateHeld(remaining);
+    setCart({ ...entry.items });
+    off(entry.discount || 0);
+    pay(entry.method || "نقدي");
+    setSelectedId(
+      Object.keys(entry.items).length
+        ? Number(Object.keys(entry.items)[0])
+        : null,
+    );
+    setPadBuffer("");
+    setEntryMode("piece");
+    setPickingBox(false);
+    show("");
+    notify("تم استدعاء الفاتورة");
+  }
+  function deleteHeldInvoice(id: number) {
+    updateHeld(heldList.filter((h) => h.id !== id));
+    notify("تم حذف الفاتورة من الانتظار");
+  }
+  function openReturnModal() {
+    setReturnQuery("");
+    setReturnProductId(null);
+    setReturnSaleId(null);
+    setReturnQty(1);
+    setReturnReason("ترجيع زبون");
+    show("ترجيع بضاعة");
+  }
+  function pickReturnProduct(p: Product) {
+    setReturnProductId(p.id);
+    setReturnQuery(p.name);
+    const matches = findReturnableSales(db.sales, p.id);
+    if (matches.length === 1) {
+      setReturnSaleId(matches[0].sale.id);
+      setReturnQty(1);
+    } else {
+      setReturnSaleId(null);
+      setReturnQty(1);
+    }
+  }
+  async function confirmReturn() {
+    if (!returnProductId || !returnSaleId || lock.current) return;
+    lock.current = true;
+    wait(true);
+    try {
+      if (desktop) {
+        const res = await api().return_item({
+          saleId: returnSaleId,
+          productId: returnProductId,
+          qty: returnQty,
+          reason: returnReason,
+        });
+        if (!res?.ok) {
+          return notify(res?.error || "تعذّر تنفيذ عملية الترجيع");
+        }
+        setDb(migrateStore(res.state, demo));
+        notify(
+          `تم ترجيع ${returnQty} قطعة • استرجاع ${money(res.refund)}`,
+        );
+        show("");
+      } else {
+        const res = applyReturnToStore(db, {
+          saleId: returnSaleId,
+          productId: returnProductId,
+          qty: returnQty,
+          user,
+          reason: returnReason,
+        });
+        if (!res.ok) return notify(res.error);
+        localStorage.setItem("zad-store", JSON.stringify(res.store));
+        setDb(res.store);
+        notify(
+          `تم ترجيع ${returnQty} قطعة • استرجاع ${money(res.refund)}`,
+        );
+        show("");
+      }
+    } catch {
+      notify("حدث خطأ أثناء تنفيذ عملية الترجيع");
+    } finally {
+      lock.current = false;
+      wait(false);
+    }
   }
   useEffect(() => {
     if (page || modal) return;
@@ -405,6 +553,8 @@ export default function App() {
     setPickingBox(false);
     off(0);
     pay("نقدي");
+    setSplitCard("");
+    setSplitCash("");
     show("");
   }
   function openReceipt(s: Sale) {
@@ -412,6 +562,29 @@ export default function App() {
     show("تفاصيل الفاتورة");
   }
   async function finish() {
+    if (!items.length) return;
+    let cashPaid = 0;
+    let cardPaid = 0;
+    let cashReceived = 0;
+    let paidTotal = total;
+
+    if (method === "نقدي") {
+      cashReceived = amount ? round(+amount) : total;
+      if (cashReceived < total) return notify("المبلغ المستلم أقل من الإجمالي");
+      cashPaid = total;
+      paidTotal = cashReceived;
+    } else if (method === "بطاقة") {
+      cardPaid = total;
+      paidTotal = total;
+    } else if (method === "مقسم") {
+      const check = validateSplitPayment(total, splitCard, splitCash);
+      if (!check.valid) return notify(check.error);
+      cashPaid = check.cashPaid;
+      cardPaid = check.cardPaid;
+      cashReceived = check.cashReceived;
+      paidTotal = check.paid;
+    }
+
     const s: Sale = {
       id: db.sales.length + 1,
       user,
@@ -419,10 +592,13 @@ export default function App() {
       items,
       total,
       discount: round(sum - total),
-      paid: method === "نقدي" && amount ? round(+amount) : total,
+      paid: paidTotal,
       method,
+      cashPaid,
+      cardPaid,
+      cashReceived,
     };
-    if (s.paid < total || !items.length) return;
+    if (s.paid < total) return;
     if (
       await save({
         ...db,
@@ -536,34 +712,27 @@ export default function App() {
                 <em>{items.length}</em>
                 <div className="grow" />
                 <button
-                  title={
-                    Object.keys(held).length
-                      ? "استرجاع الفاتورة"
-                      : "تعليق الفاتورة"
-                  }
-                  onClick={() => {
-                    if (!items.length && !Object.keys(held).length)
-                      return notify("الفاتورة فارغة");
-                    const hadHeld = Boolean(Object.keys(held).length);
-                    setCart(held);
-                    hold(items.length ? cart : {});
-                    setSelectedId(null);
-                    setPadBuffer("");
-                    setEntryMode("piece");
-                    setPickingBox(false);
-                    off(0);
-                    notify(
-                      hadHeld
-                        ? "تم استرجاع الفاتورة"
-                        : "تم تعليق الفاتورة",
-                    );
-                  }}
+                  type="button"
+                  className="cart-action-btn"
+                  title="وضع الفاتورة الحالية بالانتظار"
+                  disabled={!items.length}
+                  onClick={parkCurrentInvoice}
                 >
-                  {Object.keys(held).length ? (
-                    <Play color="green" />
-                  ) : (
-                    <Pause />
-                  )}
+                  <Pause size={16} />
+                  <span>انتظار</span>
+                </button>
+                <button
+                  type="button"
+                  className={
+                    "cart-action-btn held-list-btn" +
+                    (heldList.length ? " has-items" : "")
+                  }
+                  title="عرض فواتير الانتظار"
+                  onClick={() => show("فواتير الانتظار")}
+                >
+                  <Clock3 size={16} />
+                  <span>المعلّقة</span>
+                  {heldList.length > 0 && <b>{heldList.length}</b>}
                 </button>
                 <button
                   title="تفريغ الفاتورة"
@@ -930,14 +1099,20 @@ export default function App() {
                 </div>
                 <div className="checkout-row">
                   <div className="payments">
-                    {["نقدي", "بطاقة"].map((s, i) => (
+                    {(
+                      [
+                        ["نقدي", Banknote],
+                        ["بطاقة", CreditCard],
+                        ["مقسم", Split],
+                      ] as const
+                    ).map(([label, Icon]) => (
                       <button
-                        key={s}
-                        className={method === s ? "chosen" : ""}
-                        onClick={() => pay(s)}
+                        key={label}
+                        className={method === label ? "chosen" : ""}
+                        onClick={() => pay(label)}
                       >
-                        {i ? <CreditCard /> : <Banknote />}
-                        {s}
+                        <Icon size={18} />
+                        {label}
                       </button>
                     ))}
                   </div>
@@ -985,6 +1160,15 @@ export default function App() {
                   )}
                   <ScanBarcode size={25} />
                 </label>
+                <button
+                  type="button"
+                  className="return-trigger"
+                  title="ترجيع بضاعة من فواتير آخر 24 ساعة"
+                  onClick={openReturnModal}
+                >
+                  <RotateCcw size={18} />
+                  <span>ترجيع</span>
+                </button>
                 <div className="switch">
                   {[LayoutGrid, List].map((I, i) => (
                     <button
@@ -1129,7 +1313,11 @@ export default function App() {
             if (user && e.target === e.currentTarget) show("");
           }}
         >
-          <section className="dialog">
+          <section
+            className={
+              "dialog" + (modal === "ترجيع بضاعة" || modal === "فواتير الانتظار" ? " dialog-medium" : "")
+            }
+          >
             <div className="heading">
               <h2>{modal}</h2>
               {user && (
@@ -1188,7 +1376,6 @@ export default function App() {
                   onClick={async () => {
                     if (desktop) await api().logout();
                     clear();
-                    hold({});
                     setUser("");
                     go(0);
                     show("تسجيل الدخول");
@@ -1197,7 +1384,7 @@ export default function App() {
                   <LogOut />
                   تسجيل الخروج
                 </button>
-                <small>سيتم تفريغ الفاتورة الحالية والمعلّقة عند الخروج</small>
+                <small>سيتم تفريغ الفاتورة الحالية عند الخروج • فواتير الانتظار تبقى محفوظة</small>
               </>
             )}
             {modal === "تفريغ الفاتورة" && (
@@ -1232,82 +1419,500 @@ export default function App() {
                 <button className="primary">تطبيق الخصم</button>
               </form>
             )}
-            {modal === "إتمام البيع" && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  finish();
-                }}
-              >
-                <h2>الإجمالي: {money(total)}</h2>
-                {method === "نقدي" ? (
-                  <>
-                    <label>
-                      المبلغ المستلم
-                      <input
-                        autoFocus
-                        type="number"
-                        step="0.01"
-                        min={total}
-                        placeholder={total.toFixed(2)}
-                        value={amount}
-                        onChange={(e) => cash(e.target.value)}
-                      />
-                    </label>
-                    الباقي: {money(Math.max(0, +amount - total))}
-                  </>
-                ) : (
-                  <p>
-                    تأكد من نجاح عملية الدفع على جهاز البطاقة قبل تسجيل البيع.
-                  </p>
-                )}
-                <button disabled={busy} className="primary">
-                  تأكيد الدفع • {method}
-                </button>
-              </form>
-            )}
-            {modal === "تفاصيل الفاتورة" && receipt && (
-              <>
-                <div id="ticket" style={{ maxWidth: db.width - 10 + "mm" }}>
-                  <h2>{shopName}</h2>
-                  <p>
-                    {receipt.voided ? "فاتورة ملغاة" : "فاتورة بيع"}{" "}
-                    <bdi>{invoice(receipt.id)}</bdi>
-                  </p>
-                  <bdi>{dateText(receipt.date)}</bdi> • {receipt.user}
-                  <hr />
-                  {receipt.items.map((p) => (
-                    <div key={p.id}>
-                      <span>
-                        {p.name} × {p.qty}
-                      </span>
-                      {money(p.price * p.qty)}
+            {modal === "إتمام البيع" && (() => {
+              const splitCheck =
+                method === "مقسم"
+                  ? validateSplitPayment(total, splitCard, splitCash)
+                  : null;
+              const cardNum = splitCard.trim() ? Number(splitCard) : 0;
+              const cashNum = splitCash.trim() ? Number(splitCash) : 0;
+              const remForCard = Math.max(0, round(total - (Number.isFinite(cashNum) ? cashNum : 0)));
+              const remForCash = Math.max(0, round(total - (Number.isFinite(cardNum) ? cardNum : 0)));
+              return (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    finish();
+                  }}
+                >
+                  <h2 className="checkout-total-banner">
+                    الإجمالي: <span>{money(total)}</span>
+                  </h2>
+                  {method === "نقدي" ? (
+                    <>
+                      <label>
+                        المبلغ المستلم (كاش)
+                        <input
+                          autoFocus
+                          type="number"
+                          step="0.01"
+                          min={total}
+                          placeholder={total.toFixed(2)}
+                          value={amount}
+                          onChange={(e) => cash(e.target.value)}
+                        />
+                      </label>
+                      <div className="pay-status-box">
+                        <span>الباقي للزبون</span>
+                        <b>{money(Math.max(0, +(amount || total) - total))}</b>
+                      </div>
+                    </>
+                  ) : method === "بطاقة" ? (
+                    <p>
+                      تأكد من نجاح عملية الدفع على جهاز البطاقة قبل تسجيل البيع.
+                    </p>
+                  ) : (
+                    <div className="split-panel">
+                      <label>
+                        <div className="split-label-row">
+                          <span>المبلغ بالبطاقة</span>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            onClick={() => setSplitCard(remForCard.toFixed(2))}
+                          >
+                            الباقي ({remForCard.toFixed(2)})
+                          </button>
+                        </div>
+                        <input
+                          autoFocus
+                          type="number"
+                          min="0"
+                          max={total}
+                          step="0.01"
+                          placeholder="0.00"
+                          value={splitCard}
+                          onChange={(e) => setSplitCard(e.target.value)}
+                        />
+                      </label>
+                      <label>
+                        <div className="split-label-row">
+                          <span>المبلغ نقداً (كاش مستلم)</span>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            onClick={() => setSplitCash(remForCash.toFixed(2))}
+                          >
+                            الباقي ({remForCash.toFixed(2)})
+                          </button>
+                        </div>
+                        <input
+                          type="number"
+                          min="0"
+                          step="0.01"
+                          placeholder="0.00"
+                          value={splitCash}
+                          onChange={(e) => setSplitCash(e.target.value)}
+                        />
+                      </label>
+                      <div
+                        className={
+                          "pay-status-box " +
+                          (splitCheck?.valid ? "is-ok" : "is-warn")
+                        }
+                      >
+                        {splitCheck?.valid ? (
+                          <>
+                            <span>
+                              كاش {money(splitCheck.cashPaid)} • بطاقة{" "}
+                              {money(splitCheck.cardPaid)}
+                            </span>
+                            <b>
+                              الباقي: {money(splitCheck.change)}
+                            </b>
+                          </>
+                        ) : (
+                          <span className="red">{splitCheck?.error}</span>
+                        )}
+                      </div>
                     </div>
-                  ))}
-                  <hr />
-                  <div>
-                    الخصم <span>{money(receipt.discount)}</span>
-                  </div>
-                  <div>
-                    الإجمالي ({receipt.method})<b>{money(receipt.total)}</b>
-                  </div>
-                  <div>
-                    المدفوع <span>{money(receipt.paid)}</span>
-                  </div>
-                  <div>
-                    الباقي <span>{money(receipt.paid - receipt.total)}</span>
-                  </div>
-                  <p>شكرًا لزيارتكم</p>
-                </div>
-                <button className="primary" onClick={() => window.print()}>
-                  <Printer />
-                  طباعة الفاتورة
-                </button>
-                <button className="secondary" onClick={() => show("")}>
-                  إغلاق
-                </button>
-              </>
+                  )}
+                  <button
+                    disabled={busy || (method === "مقسم" && !splitCheck?.valid)}
+                    className="primary"
+                  >
+                    تأكيد الدفع • {method}
+                  </button>
+                </form>
+              );
+            })()}
+            {modal === "فواتير الانتظار" && (
+              <div className="held-modal-list">
+                {heldList.length === 0 ? (
+                  <p className="empty-inline">لا توجد فواتير في الانتظار حالياً</p>
+                ) : (
+                  heldList.map((entry, idx) => {
+                    const entryLines = db.products
+                      .filter((p) => entry.items[p.id])
+                      .map((p) => ({ ...p, qty: entry.items[p.id] }));
+                    const entrySum = round(
+                      entryLines.reduce((s, p) => s + p.price * p.qty, 0),
+                    );
+                    const entryTotal = round(
+                      entrySum - Math.min(entrySum, entry.discount || 0),
+                    );
+                    return (
+                      <div className="held-card" key={entry.id}>
+                        <div className="held-card-info">
+                          <div className="held-card-top">
+                            <strong>فاتورة انتظار #{heldList.length - idx}</strong>
+                            <small dir="ltr">{dateText(entry.createdAt)}</small>
+                          </div>
+                          <small className="held-card-preview">
+                            {entryLines.length} صنف:{" "}
+                            {entryLines
+                              .slice(0, 3)
+                              .map((l) => `${l.name} ×${l.qty}`)
+                              .join(" • ")}
+                            {entryLines.length > 3 ? " ..." : ""}
+                          </small>
+                          <b className="green">{money(entryTotal)}</b>
+                        </div>
+                        <div className="held-card-actions">
+                          <button
+                            type="button"
+                            className="primary"
+                            onClick={() => resumeHeldInvoice(entry)}
+                          >
+                            <Play size={16} />
+                            استدعاء
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary red"
+                            onClick={() => deleteHeldInvoice(entry.id)}
+                          >
+                            <Trash2 size={16} />
+                            حذف
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+                {items.length > 0 && heldList.length > 0 && (
+                  <small>
+                    ملاحظة: عند استدعاء فاتورة، تُحفظ فاتورتك الحالية تلقائياً
+                    في الانتظار حتى لا تفقدها.
+                  </small>
+                )}
+              </div>
             )}
+            {modal === "ترجيع بضاعة" && (() => {
+              const recentIds = getRecentSoldProductIds(db.sales);
+              const recentProducts = recentIds
+                .map((id) => db.products.find((p) => p.id === id))
+                .filter((p): p is Product => Boolean(p));
+              const rTerm = returnQuery.trim();
+              const searchMatches = rTerm
+                ? db.products.filter(
+                    (p) =>
+                      p.name.includes(rTerm) ||
+                      (p.code && p.code.includes(rTerm)),
+                  )
+                : [];
+              const selectedProd = returnProductId
+                ? db.products.find((p) => p.id === returnProductId) || null
+                : null;
+              const returnMatches = returnProductId
+                ? findReturnableSales(db.sales, returnProductId)
+                : [];
+              const selectedMatch =
+                returnMatches.find((m) => m.sale.id === returnSaleId) || null;
+              const refundPreview =
+                selectedMatch && returnProductId
+                  ? computeRefundBreakdown(
+                      selectedMatch.sale,
+                      returnProductId,
+                      Math.min(returnQty, selectedMatch.qtyInSale),
+                    )
+                  : null;
+              return (
+                <div className="return-modal">
+                  <label className="search return-search">
+                    <ScanBarcode size={20} />
+                    <input
+                      autoFocus
+                      placeholder="امسح الباركود أو اكتب اسم الصنف المراد ترجيعه..."
+                      value={returnQuery}
+                      onChange={(e) => {
+                        setReturnQuery(e.target.value);
+                        setReturnProductId(null);
+                        setReturnSaleId(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          const trimmed = returnQuery.trim();
+                          if (!trimmed) return;
+                          const byCode = db.products.find(
+                            (p) => p.code && p.code === trimmed,
+                          );
+                          if (byCode) pickReturnProduct(byCode);
+                          else if (searchMatches.length === 1)
+                            pickReturnProduct(searchMatches[0]);
+                          else notify("لم يتم العثور على الصنف");
+                        }
+                      }}
+                    />
+                    {returnQuery && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReturnQuery("");
+                          setReturnProductId(null);
+                          setReturnSaleId(null);
+                        }}
+                      >
+                        <X size={16} />
+                      </button>
+                    )}
+                  </label>
+
+                  {!selectedProd && rTerm && searchMatches.length > 0 && (
+                    <div className="return-chips">
+                      {searchMatches.slice(0, 8).map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className="chip-btn"
+                          onClick={() => pickReturnProduct(p)}
+                        >
+                          {p.name}
+                          {p.code ? <small>({p.code})</small> : null}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {!selectedProd && !rTerm && (
+                    <div className="return-recent">
+                      <small>أصناف مباعة خلال آخر 24 ساعة:</small>
+                      {recentProducts.length ? (
+                        <div className="return-chips">
+                          {recentProducts.map((p) => (
+                            <button
+                              key={p.id}
+                              type="button"
+                              className="chip-btn"
+                              onClick={() => pickReturnProduct(p)}
+                            >
+                              {p.name}
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="empty-inline">
+                          لا توجد مبيعات مسجلة خلال آخر 24 ساعة
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {selectedProd && (
+                    <div className="return-results">
+                      <div className="return-selected-bar">
+                        <strong>{selectedProd.name}</strong>
+                        <small>الرصيد الحالي: {selectedProd.stock} قطعة</small>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => {
+                            setReturnProductId(null);
+                            setReturnSaleId(null);
+                            setReturnQuery("");
+                          }}
+                        >
+                          تغيير الصنف
+                        </button>
+                      </div>
+
+                      {returnMatches.length === 0 ? (
+                        <p className="empty-inline">
+                          لا توجد فواتير خلال آخر 24 ساعة تحتوي على هذا الصنف
+                        </p>
+                      ) : (
+                        <div className="return-invoices">
+                          {returnMatches.map((m) => (
+                            <button
+                              key={m.sale.id}
+                              type="button"
+                              className={
+                                "return-inv-card" +
+                                (returnSaleId === m.sale.id ? " active" : "")
+                              }
+                              onClick={() => {
+                                setReturnSaleId(m.sale.id);
+                                setReturnQty(1);
+                              }}
+                            >
+                              <div>
+                                <strong>
+                                  <bdi>{invoice(m.sale.id)}</bdi>
+                                </strong>
+                                <small dir="ltr">{dateText(m.sale.date)}</small>
+                              </div>
+                              <div>
+                                <small>الكمية بالفاتورة: {m.qtyInSale}</small>
+                                <small>
+                                  {formatPaymentLabel(m.sale)}
+                                </small>
+                              </div>
+                              <b>{money(m.sale.total)}</b>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {selectedMatch && refundPreview && (
+                        <div className="return-confirm-box">
+                          <div className="return-qty-row">
+                            <span>الكمية المرجعة:</span>
+                            <div className="quantity">
+                              <button
+                                type="button"
+                                disabled={returnQty >= selectedMatch.qtyInSale}
+                                onClick={() =>
+                                  setReturnQty((v) =>
+                                    Math.min(selectedMatch.qtyInSale, v + 1),
+                                  )
+                                }
+                              >
+                                <Plus />
+                              </button>
+                              <span className="qty-val-static">
+                                {returnQty}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={returnQty <= 1}
+                                onClick={() =>
+                                  setReturnQty((v) => Math.max(1, v - 1))
+                                }
+                              >
+                                <Minus />
+                              </button>
+                            </div>
+                            <select
+                              value={returnReason}
+                              onChange={(e) => setReturnReason(e.target.value)}
+                            >
+                              <option>ترجيع زبون</option>
+                              <option>خطأ بالبيع</option>
+                              <option>تالف</option>
+                            </select>
+                          </div>
+                          <div className="return-summary-grid">
+                            <div>
+                              <small>مبلغ الاسترجاع</small>
+                              <b className="red">{money(refundPreview.refund)}</b>
+                            </div>
+                            <div>
+                              <small>استرجاع كاش / بطاقة</small>
+                              <b>
+                                {money(refundPreview.refundCash)} /{" "}
+                                {money(refundPreview.refundCard)}
+                              </b>
+                            </div>
+                            <div>
+                              <small>الإجمالي الجديد للفاتورة</small>
+                              <b className="green">
+                                {money(refundPreview.newTotal)}
+                              </b>
+                            </div>
+                            <div>
+                              <small>الرصيد بعد الإرجاع</small>
+                              <b>{selectedProd.stock + returnQty} قطعة</b>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="primary danger"
+                            disabled={busy}
+                            onClick={confirmReturn}
+                          >
+                            <RotateCcw size={18} />
+                            تأكيد الترجيع وإرجاع {returnQty} قطعة للمخزون
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+            {modal === "تفاصيل الفاتورة" && receipt && (() => {
+              const split = getSalePaymentSplit(receipt);
+              return (
+                <>
+                  <div id="ticket" style={{ maxWidth: db.width - 10 + "mm" }}>
+                    <h2>{shopName}</h2>
+                    <p>
+                      {receipt.voided ? "فاتورة ملغاة" : "فاتورة بيع"}{" "}
+                      <bdi>{invoice(receipt.id)}</bdi>
+                    </p>
+                    <bdi>{dateText(receipt.date)}</bdi> • {receipt.user}
+                    <hr />
+                    {receipt.items.map((p) => (
+                      <div key={p.id}>
+                        <span>
+                          {p.name} × {p.qty}
+                        </span>
+                        {money(p.price * p.qty)}
+                      </div>
+                    ))}
+                    <hr />
+                    <div>
+                      الخصم <span>{money(receipt.discount)}</span>
+                    </div>
+                    <div>
+                      الإجمالي ({receipt.method})<b>{money(receipt.total)}</b>
+                    </div>
+                    {receipt.method === "مقسم" && (
+                      <>
+                        <div>
+                          مدفوع كاش <span>{money(split.cash)}</span>
+                        </div>
+                        <div>
+                          مدفوع بطاقة <span>{money(split.card)}</span>
+                        </div>
+                      </>
+                    )}
+                    <div>
+                      المدفوع <span>{money(receipt.paid)}</span>
+                    </div>
+                    <div>
+                      الباقي{" "}
+                      <span>{money(Math.max(0, receipt.paid - receipt.total))}</span>
+                    </div>
+                    {receipt.returns && receipt.returns.length > 0 && (
+                      <>
+                        <hr />
+                        <p>
+                          <strong>المرتجعات</strong>
+                        </p>
+                        {receipt.returns.map((r, i) => (
+                          <div key={i}>
+                            <span>
+                              {r.name} × {r.qty}
+                            </span>
+                            <span>−{money(r.refund)}</span>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                    <p>شكرًا لزيارتكم</p>
+                  </div>
+                  <button className="primary" onClick={() => window.print()}>
+                    <Printer />
+                    طباعة الفاتورة
+                  </button>
+                  <button className="secondary" onClick={() => show("")}>
+                    إغلاق
+                  </button>
+                </>
+              );
+            })()}
           </section>
         </div>
       )}

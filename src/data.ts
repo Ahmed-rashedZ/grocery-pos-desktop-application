@@ -57,6 +57,25 @@ export type Product = {
   expiryAlertDays?: number;
 };
 export type Line = Product & { qty: number };
+export type ReturnRecord = {
+  date: string;
+  user: string;
+  productId: number;
+  name: string;
+  qty: number;
+  refund: number;
+  refundCash: number;
+  refundCard: number;
+  reason: string;
+};
+export type HeldInvoice = {
+  id: number;
+  createdAt: string;
+  items: Record<number, number>;
+  discount: number;
+  method: string;
+  note?: string;
+};
 export type Sale = {
   id: number;
   date: string;
@@ -67,6 +86,11 @@ export type Sale = {
   paid: number;
   method: string;
   voided?: boolean;
+  cashPaid?: number;
+  cardPaid?: number;
+  cashReceived?: number;
+  returnedTotal?: number;
+  returns?: ReturnRecord[];
 };
 export type Store = {
   products: Product[];

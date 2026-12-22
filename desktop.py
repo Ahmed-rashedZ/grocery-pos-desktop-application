@@ -5,6 +5,7 @@ import os
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import closing
 
@@ -81,12 +82,175 @@ class StoreAPI:
                 return False
             p['stock'] -= qty
             subtotal += round(p['price'] * 100) * qty
-        if not (0 <= sale['discount'] <= subtotal/100 and sale['paid'] >= sale['total'] and sale['method'] in ('نقدي', 'بطاقة')):
+        if not (0 <= sale['discount'] <= subtotal/100 and sale['paid'] >= sale['total'] and sale['method'] in ('نقدي', 'بطاقة', 'مقسم')):
             return False
-        if subtotal - round(sale['discount'] * 100) != round(sale['total'] * 100):
+        total_cents = round(sale['total'] * 100)
+        if subtotal - round(sale['discount'] * 100) != total_cents:
             return False
+        if sale['method'] == 'مقسم':
+            cash_paid = sale.get('cashPaid')
+            card_paid = sale.get('cardPaid')
+            if not isinstance(cash_paid, (int, float)) or not isinstance(card_paid, (int, float)):
+                return False
+            if cash_paid < 0 or card_paid < 0 or round(cash_paid * 100) + round(card_paid * 100) != total_cents:
+                return False
+            cash_received = sale.get('cashReceived', cash_paid)
+            if not isinstance(cash_received, (int, float)) or round(cash_received * 100) + round(card_paid * 100) != round(sale['paid'] * 100):
+                return False
         old['sales'].insert(0, sale)
         return True
+
+    def return_item(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الترجيع غير صالحة'}
+            sale_id = payload.get('saleId')
+            product_id = payload.get('productId')
+            qty = payload.get('qty')
+            reason = str(payload.get('reason') or 'ترجيع زبون').strip() or 'ترجيع زبون'
+            if type(sale_id) is not int or type(product_id) is not int or type(qty) is not int or qty <= 0:
+                return {'ok': False, 'error': 'كمية أو معرّف الصنف غير صالح'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                row = db.execute('SELECT data FROM sales WHERE id=?', (sale_id,)).fetchone()
+                if not row:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الفاتورة غير موجودة'}
+                sale = json.loads(row[0])
+                if sale.get('voided'):
+                    db.rollback()
+                    return {'ok': False, 'error': 'الفاتورة ملغاة بالفعل'}
+                now_utc = datetime.now(timezone.utc)
+                sale_dt = datetime.fromisoformat(str(sale['date']).replace('Z', '+00:00'))
+                if sale_dt.tzinfo is None:
+                    sale_dt = sale_dt.replace(tzinfo=timezone.utc)
+                age_sec = (now_utc - sale_dt).total_seconds()
+                if age_sec < -300 or age_sec > 86400:
+                    db.rollback()
+                    return {'ok': False, 'error': 'انتهت مدة الترجيع (24 ساعة)'}
+                items = sale.get('items', [])
+                line = next((it for it in items if it.get('id') == product_id), None)
+                if not line or qty > line.get('qty', 0):
+                    db.rollback()
+                    return {'ok': False, 'error': 'الكمية المطلوبة غير متوفرة في الفاتورة'}
+
+                def cents(v):
+                    return round(float(v) * 100)
+
+                old_sub = sum(cents(it['price']) * it['qty'] for it in items)
+                new_sub = old_sub - cents(line['price']) * qty
+                old_disc = cents(sale.get('discount', 0))
+                new_disc = min(old_disc, new_sub)
+                old_total = cents(sale['total'])
+                new_total = new_sub - new_disc
+                refund_cents = max(0, old_total - new_total)
+
+                if 'cashPaid' in sale or 'cardPaid' in sale:
+                    old_cash = max(0, cents(sale.get('cashPaid', 0)))
+                    old_card = max(0, cents(sale.get('cardPaid', 0)))
+                elif sale.get('method') == 'بطاقة':
+                    old_cash = 0
+                    old_card = max(0, old_total)
+                else:
+                    old_cash = max(0, old_total)
+                    old_card = 0
+
+                refund_cash_cents = min(old_cash, refund_cents)
+                refund_card_cents = min(old_card, max(0, refund_cents - refund_cash_cents))
+                new_cash = max(0, old_cash - refund_cash_cents)
+                new_card = max(0, old_card - refund_card_cents)
+
+                new_items = []
+                for it in items:
+                    if it.get('id') == product_id:
+                        rem = it['qty'] - qty
+                        if rem > 0:
+                            new_items.append(dict(it, qty=rem))
+                    else:
+                        new_items.append(it)
+
+                is_voided = len(new_items) == 0
+                new_method = sale.get('method', 'نقدي')
+                if not is_voided:
+                    if new_cash > 0 and new_card > 0:
+                        new_method = 'مقسم'
+                    elif new_card > 0:
+                        new_method = 'بطاقة'
+                    else:
+                        new_method = 'نقدي'
+
+                now_iso = now_utc.isoformat().replace('+00:00', 'Z')
+                return_entry = {
+                    'date': now_iso,
+                    'user': self._role,
+                    'productId': product_id,
+                    'name': line.get('name', ''),
+                    'qty': qty,
+                    'refund': refund_cents / 100,
+                    'refundCash': refund_cash_cents / 100,
+                    'refundCard': refund_card_cents / 100,
+                    'reason': reason,
+                }
+                sale['items'] = new_items
+                sale['discount'] = new_disc / 100
+                sale['total'] = new_total / 100
+                sale['paid'] = new_total / 100
+                sale['method'] = new_method
+                sale['cashPaid'] = new_cash / 100
+                sale['cardPaid'] = new_card / 100
+                sale['cashReceived'] = 0 if is_voided else new_cash / 100
+                sale['returnedTotal'] = round((float(sale.get('returnedTotal', 0)) + refund_cents / 100) * 100) / 100
+                sale['returns'] = list(sale.get('returns', [])) + [return_entry]
+                if is_voided:
+                    sale['voided'] = True
+
+                prod = next((p for p in state['products'] if p.get('id') == product_id), None)
+                if prod is not None:
+                    old_stock = prod['stock']
+                    new_stock = old_stock + qty
+                    prod['stock'] = new_stock
+                    prod_name = prod.get('name', line.get('name', ''))
+                else:
+                    old_stock = 0
+                    new_stock = qty
+                    prod_name = line.get('name', '')
+
+                inv_tag = '#' + str(sale_id).zfill(5)
+                state['moves'].insert(0, {
+                    'date': now_iso,
+                    'name': prod_name,
+                    'from': old_stock,
+                    'to': new_stock,
+                    'reason': f'ترجيع فاتورة {inv_tag} ({reason})',
+                })
+
+                db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(sale, ensure_ascii=False), sale_id))
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                state['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                return {
+                    'ok': True,
+                    'state': state,
+                    'updatedSale': sale,
+                    'refund': refund_cents / 100,
+                    'refundCash': refund_cash_cents / 100,
+                    'refundCard': refund_card_cents / 100,
+                    'newStock': new_stock,
+                }
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر تنفيذ عملية الترجيع: ' + str(exc)}
 
     def save(self, state):
         with self._lock, closing(sqlite3.connect(self._path)) as db, db:
