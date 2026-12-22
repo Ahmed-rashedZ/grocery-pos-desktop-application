@@ -8,6 +8,14 @@ import {
   Candy,
   Apple,
 } from "lucide-react";
+import {
+  DEFAULT_EXPIRY_ALERT_DAYS,
+  DEFAULT_LOW_STOCK_THRESHOLD,
+  migrateStore,
+  offsetDateISO,
+  round2,
+} from "./utils/inventory";
+export const QUICK_CAT = -1;
 export const categories = [
   "الكل",
   "مشروبات",
@@ -40,6 +48,13 @@ export type Product = {
   stock: number;
   pic: string;
   hidden?: boolean;
+  quick?: boolean;
+  boxSize?: number;
+  boxCost?: number;
+  boxPrice?: number;
+  expiryDate?: string;
+  minStock?: number;
+  expiryAlertDays?: number;
 };
 export type Line = Product & { qty: number };
 export type Sale = {
@@ -66,43 +81,72 @@ export type Store = {
   name: string;
   width: number;
   auto: boolean;
+  lowStockThreshold?: number;
+  expiryAlertDays?: number;
 };
-const rows: [number, string, number, number, number][] = [
-  [1, "حليب كامل الدسم 1 لتر", 2, 6.5, 32],
-  [0, "كوكاكولا 330 مل", 1, 3, 48],
-  [2, "خبز توست أبيض", 3, 4.5, 18],
-  [3, "عصير برتقال 1 لتر", 1, 7, 24],
-  [5, "مياه معدنية 500 مل", 1, 1, 96],
-  [4, "شيبس ملح 150 جم", 5, 3.5, 36],
-  [7, "زيت دوار الشمس 1 لتر", 4, 10, 21],
-  [6, "أرز أبيض 1 كجم", 4, 8, 35],
-  [8, "شوكولاتة بالبندق", 5, 14, 12],
-  [9, "زبادي بالفواكه", 2, 2.5, 19],
-  [11, "بيض طازج 6 حبات", 4, 5, 5],
-  [14, "مكرونة سباغيتي", 4, 4, 25],
-  [10, "لوح شوكولاتة", 5, 3, 42],
-  [12, "مشروب ليمون", 1, 3, 32],
-  [13, "معجون طماطم", 4, 4, 8],
-  [15, "كرواسون", 3, 2, 15],
-  [16, "سكر 1 كجم", 4, 5, 42],
-  [17, "تفاح أخضر", 6, 2, 26],
+const rows: [
+  number,
+  string,
+  number,
+  number,
+  number,
+  boolean?,
+  number?,
+  number?,
+][] = [
+  [1, "حليب كامل الدسم 1 لتر", 2, 6.5, 32, false, 12, 10],
+  [0, "كوكاكولا 330 مل", 1, 3, 48, false, 24, 120],
+  [2, "خبز توست أبيض", 3, 4.5, 18, true, undefined, 2],
+  [3, "عصير برتقال 1 لتر", 1, 7, 24, false, 12, 45],
+  [5, "مياه معدنية 500 مل", 1, 1, 96, true, 12, 240],
+  [4, "شيبس ملح 150 جم", 5, 3.5, 36, false, 12, 90],
+  [7, "زيت دوار الشمس 1 لتر", 4, 10, 21, false, 12, 360],
+  [6, "أرز أبيض 1 كجم", 4, 8, 35, false, 10, 300],
+  [8, "شوكولاتة بالبندق", 5, 14, 12, false, 12, 18],
+  [9, "زبادي بالفواكه", 2, 2.5, 19, false, 12, 7],
+  [11, "بيض طازج 6 حبات", 4, 5, 5, true, undefined, 5],
+  [14, "مكرونة سباغيتي", 4, 4, 25, false, 20, 420],
+  [10, "لوح شوكولاتة", 5, 3, 42, false, 24, 150],
+  [12, "مشروب ليمون", 1, 3, 32, false, 24, 110],
+  [13, "معجون طماطم", 4, 4, 8, false, 12, 210],
+  [15, "كرواسون", 3, 2, 15, true, undefined, 1],
+  [16, "سكر 1 كجم", 4, 5, 42, false, 10, 500],
+  [17, "تفاح أخضر", 6, 2, 26, true, undefined, 6],
 ];
 export const demo: Store = {
-  name: "متجر زاد",
+  name: "codex",
   width: 80,
   auto: false,
+  lowStockThreshold: DEFAULT_LOW_STOCK_THRESHOLD,
+  expiryAlertDays: DEFAULT_EXPIRY_ALERT_DAYS,
   sales: [],
   moves: [],
-  products: rows.map(([pic, name, cat, price, stock], i) => ({
-    id: i + 1,
-    name,
-    code: String(10001 + i),
-    cat,
-    price,
-    stock,
-    cost: Math.round(price * 80) / 100,
-    pic: String(pic),
-  })),
+  products: rows.map(
+    ([pic, name, cat, price, stock, quick, boxSize, expiryDays], i) => {
+      const cost = round2(price * 0.8);
+      return {
+        id: i + 1,
+        name,
+        code: String(10001 + i),
+        cat,
+        price,
+        stock,
+        cost,
+        pic: String(pic),
+        ...(quick ? { quick: true } : {}),
+        ...(boxSize
+          ? {
+              boxSize,
+              boxCost: round2(cost * boxSize),
+              boxPrice: round2(price * boxSize),
+            }
+          : {}),
+        ...(expiryDays !== undefined
+          ? { expiryDate: offsetDateISO(expiryDays) }
+          : {}),
+      };
+    },
+  ),
 };
 export const round = (v: number) => Math.round(v * 100) / 100;
 export const money = (v: number) => v.toFixed(2) + " د.ل";
@@ -114,5 +158,11 @@ export const dateText = (s: string) =>
 export const invoice = (n: number) => "#" + String(n).padStart(5, "0");
 export const desktop = Boolean((window as any).__ZAD_DESKTOP__);
 export const api = () => (window as any).pywebview.api;
-export const initial = (): Store =>
-  JSON.parse(localStorage.getItem("zad-store") || "null") || demo;
+export const initial = (): Store => {
+  try {
+    const parsed = JSON.parse(localStorage.getItem("zad-store") || "null");
+    return parsed ? migrateStore(parsed, demo) : demo;
+  } catch {
+    return demo;
+  }
+};

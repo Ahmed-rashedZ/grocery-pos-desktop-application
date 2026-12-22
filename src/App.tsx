@@ -27,6 +27,13 @@ import {
   List,
   ShoppingBag,
   UserRound,
+  Star,
+  Box,
+  Layers,
+  Delete,
+  Check,
+  Pencil,
+  AlertTriangle,
 } from "lucide-react";
 import {
   demo,
@@ -36,6 +43,7 @@ import {
   Store,
   Sale,
   Product,
+  QUICK_CAT,
   categories,
   icons,
   money,
@@ -44,6 +52,12 @@ import {
   dateText,
   pics,
 } from "./data";
+import {
+  countStoreAlerts,
+  getExpiryAlert,
+  getStockAlert,
+  migrateStore,
+} from "./utils/inventory";
 import Manager from "./Manager";
 const tabs = [
   "نقطة البيع",
@@ -63,6 +77,18 @@ export function Photo({ p }: { p: Product }) {
 }
 const start = desktop ? demo : initial();
 type Cart = Record<number, number>;
+const initialCart: Cart =
+  !desktop && start === demo ? { 1: 1, 2: 2, 3: 1 } : {};
+function boxSummary(qty: number, price: number, boxSize?: number) {
+  if (!boxSize || boxSize < 1) return "";
+  const boxPrice = money(round(price * boxSize));
+  if (qty < boxSize) return `الصندوق: ${boxSize} ق (${boxPrice})`;
+  const boxes = Math.floor(qty / boxSize);
+  const rem = qty % boxSize;
+  return rem
+    ? `${boxes} صندوق + ${rem} ق • الصندوق ${boxSize} ق (${boxPrice})`
+    : `${boxes} صندوق • الصندوق ${boxSize} ق (${boxPrice})`;
+}
 export default function App() {
   const [db, setDb] = useState(start),
     [user, setUser] = useState(desktop ? "" : "أدمن"),
@@ -71,9 +97,7 @@ export default function App() {
     [msg, say] = useState(""),
     [clock, tick] = useState(new Date()),
     [receipt, view] = useState<Sale | null>(null);
-  const [cart, setCart] = useState<Cart>(
-      !desktop && start === demo ? { 1: 1, 2: 2, 3: 1 } : {},
-    ),
+  const [cart, setCart] = useState<Cart>(initialCart),
     [held, hold] = useState<Cart>({}),
     [cat, filter] = useState(0),
     [q, search] = useState(""),
@@ -81,22 +105,63 @@ export default function App() {
     [discount, off] = useState(0),
     [method, pay] = useState("نقدي"),
     [amount, cash] = useState(""),
-    [busy, wait] = useState(false);
+    [busy, wait] = useState(false),
+    [selectedId, setSelectedId] = useState<number | null>(
+      Object.keys(initialCart).length ? Number(Object.keys(initialCart)[0]) : null,
+    ),
+    [entryMode, setEntryMode] = useState<"piece" | "box">("piece"),
+    [padBuffer, setPadBuffer] = useState(""),
+    [boxOverrides, setBoxOverrides] = useState<Record<number, number>>({}),
+    [pickingBox, setPickingBox] = useState(false),
+    [customBox, setCustomBox] = useState("");
   const timer = useRef(0),
     input = useRef<HTMLInputElement>(null),
     lock = useRef(false);
   const admin = user === "أدمن",
+    shopName = db.name || "codex",
     products = db.products.filter((p) => !p.hidden),
+    storeAlerts = countStoreAlerts(products, db),
     items = products
       .filter((p) => cart[p.id])
       .map((p) => ({ ...p, qty: cart[p.id] })),
     sum = round(items.reduce((s, p) => s + p.price * p.qty, 0)),
     total = round(sum - Math.min(sum, discount)),
+    term = q.trim(),
     visible = products.filter(
       (p) =>
-        (!cat || p.cat === cat) &&
-        (p.name.includes(q.trim()) || p.code.includes(q.trim())),
-    );
+        (cat === QUICK_CAT ? Boolean(p.quick) : !cat || p.cat === cat) &&
+        (!term || p.name.includes(term) || (p.code && p.code.includes(term))),
+    ),
+    activeItem = items.find((p) => p.id === selectedId) ?? items[0] ?? null,
+    effectiveBox = activeItem
+      ? boxOverrides[activeItem.id] ?? activeItem.boxSize ?? 0
+      : 0,
+    enteredNum = padBuffer ? parseInt(padBuffer, 10) : 0,
+    modeReady = entryMode === "piece" || effectiveBox >= 1,
+    computedTarget = activeItem
+      ? padBuffer
+        ? entryMode === "box"
+          ? enteredNum * effectiveBox
+          : enteredNum
+        : 0
+      : 0,
+    computedDelta = activeItem
+      ? entryMode === "box"
+        ? (padBuffer ? enteredNum : 1) * effectiveBox
+        : padBuffer
+          ? enteredNum
+          : 1
+      : 0,
+    overStock = Boolean(
+      activeItem && padBuffer && modeReady && computedTarget > activeItem.stock,
+    ),
+    canRemoveDelta = Boolean(
+      activeItem && modeReady && computedDelta > 0 && activeItem.qty >= computedDelta,
+    ),
+    deltaUnits = padBuffer ? enteredNum : 1;
+  useEffect(() => {
+    document.title = `${shopName} | منظومة المبيعات والمخزون`;
+  }, [shopName]);
   function notify(t: string) {
     say(t);
     clearTimeout(timer.current);
@@ -135,17 +200,161 @@ export default function App() {
     }
   }
   function add(p: Product, d = 1) {
+    if (d > 0) {
+      if (activeItem?.id !== p.id) {
+        setEntryMode("piece");
+        setPickingBox(false);
+      }
+      setSelectedId(p.id);
+      setPadBuffer("");
+    } else if (d < 0 && (cart[p.id] || 0) + d <= 0 && activeItem?.id === p.id) {
+      setSelectedId(null);
+      setPadBuffer("");
+      setEntryMode("piece");
+      setPickingBox(false);
+    }
     setCart((c) => {
       const n = (c[p.id] || 0) + d;
       if (n > p.stock) {
         queueMicrotask(() => notify("الكمية المتوفرة: " + p.stock));
         return c;
       }
-      return { ...c, [p.id]: Math.max(0, n) };
+      if (n <= 0) {
+        const next = { ...c };
+        delete next[p.id];
+        return next;
+      }
+      return { ...c, [p.id]: n };
     });
   }
+  function selectLine(id: number) {
+    setSelectedId(id);
+    setPadBuffer("");
+    if (activeItem?.id !== id) {
+      setEntryMode("piece");
+      setPickingBox(false);
+    }
+  }
+  function setLineQty(p: Product, targetQty: number) {
+    if (targetQty <= 0) {
+      notify("أدخل كمية 1 أو أكثر");
+      return false;
+    }
+    if (targetQty > p.stock) {
+      notify("الكمية المتوفرة: " + p.stock);
+      return false;
+    }
+    setCart((c) => ({ ...c, [p.id]: targetQty }));
+    return true;
+  }
+  function switchMode(mode: "piece" | "box") {
+    setEntryMode(mode);
+    setPadBuffer("");
+    if (mode === "box" && activeItem && !(boxOverrides[activeItem.id] ?? activeItem.boxSize)) {
+      setPickingBox(true);
+    } else {
+      setPickingBox(false);
+    }
+  }
+  function chooseBoxSize(size: number) {
+    if (!activeItem || !Number.isFinite(size) || size < 1) return;
+    const clean = Math.floor(size);
+    setBoxOverrides((o) => ({ ...o, [activeItem.id]: clean }));
+    setPickingBox(false);
+    setCustomBox("");
+    setEntryMode("box");
+    setPadBuffer("");
+  }
+  function pressDigit(digit: string) {
+    if (!activeItem) return;
+    if (entryMode === "box" && effectiveBox < 1) {
+      setPickingBox(true);
+      notify("حدد عدد القطع في الصندوق أولاً");
+      return;
+    }
+    setPadBuffer((b) => {
+      if (b === "0") return digit;
+      if (b.length >= 4) return b;
+      return b + digit;
+    });
+  }
+  function applyPad() {
+    if (!activeItem) return;
+    if (entryMode === "box" && effectiveBox < 1) {
+      setPickingBox(true);
+      return notify("حدد عدد القطع في الصندوق أولاً");
+    }
+    if (!padBuffer) return;
+    if (setLineQty(activeItem, computedTarget)) {
+      if (entryMode === "box") {
+        notify(`${enteredNum} صندوق = ${computedTarget} قطعة`);
+      }
+      setPadBuffer("");
+    }
+  }
+  function removeLine(p: Product) {
+    if (activeItem?.id === p.id) {
+      setSelectedId(null);
+      setPadBuffer("");
+      setEntryMode("piece");
+      setPickingBox(false);
+    }
+    setCart((c) => {
+      const next = { ...c };
+      delete next[p.id];
+      return next;
+    });
+    notify(`تم حذف ${p.name}`);
+  }
+  function incrementPad() {
+    if (!activeItem) return;
+    if (entryMode === "box" && effectiveBox < 1) {
+      setPickingBox(true);
+      return notify("حدد عدد القطع في الصندوق أولاً");
+    }
+    if (computedDelta <= 0) return notify("أدخل كمية 1 أو أكثر");
+    const nextQty = activeItem.qty + computedDelta;
+    if (setLineQty(activeItem, nextQty)) {
+      if (entryMode === "box") {
+        notify(
+          `تمت إضافة ${deltaUnits} صندوق (+${computedDelta} قطعة)`,
+        );
+      }
+      setPadBuffer("");
+    }
+  }
+  function decrementPad() {
+    if (!activeItem) return;
+    if (entryMode === "box" && effectiveBox < 1) {
+      setPickingBox(true);
+      return notify("حدد عدد القطع في الصندوق أولاً");
+    }
+    if (computedDelta <= 0) return notify("أدخل كمية 1 أو أكثر");
+    if (activeItem.qty < computedDelta) {
+      return notify(
+        entryMode === "box"
+          ? `الموجود (${activeItem.qty}) أقل من ${deltaUnits} صندوق (${computedDelta} قطعة)`
+          : `الكمية الموجودة: ${activeItem.qty}`,
+      );
+    }
+    const nextQty = activeItem.qty - computedDelta;
+    if (nextQty === 0) {
+      removeLine(activeItem);
+      return;
+    }
+    if (setLineQty(activeItem, nextQty)) {
+      if (entryMode === "box") {
+        notify(
+          `تم حذف ${deltaUnits} صندوق (-${computedDelta} قطعة)`,
+        );
+      }
+      setPadBuffer("");
+    }
+  }
   function scan(code: string) {
-    const p = products.find((p) => p.code === code.trim());
+    const trimmed = code.trim();
+    if (!trimmed) return;
+    const p = products.find((p) => p.code && p.code === trimmed);
     if (p) {
       add(p);
       filter(0);
@@ -170,7 +379,11 @@ export default function App() {
       } else if (e.key === "F9") {
         e.preventDefault();
         checkout();
-      } else if (e.target !== input.current) {
+      } else if (
+        !(e.target instanceof HTMLInputElement) &&
+        !(e.target instanceof HTMLSelectElement) &&
+        !(e.target instanceof HTMLTextAreaElement)
+      ) {
         if (Date.now() - time > 150) buffer = "";
         time = Date.now();
         if (e.key.length === 1) buffer += e.key;
@@ -186,6 +399,10 @@ export default function App() {
   });
   function clear() {
     setCart({});
+    setSelectedId(null);
+    setPadBuffer("");
+    setEntryMode("piece");
+    setPickingBox(false);
     off(0);
     pay("نقدي");
     show("");
@@ -234,7 +451,7 @@ export default function App() {
           return notify("اختر رمزين مختلفين");
         const data = await api().login(role, pin);
         if (!data) return notify("رمز الدخول غير صحيح");
-        setDb(data);
+        setDb(migrateStore(data, demo));
       } else if (pin !== (role === "أدمن" ? "1234" : "0000"))
         return notify("رمز الدخول غير صحيح");
       setUser(role);
@@ -252,12 +469,6 @@ export default function App() {
   return (
     <>
       <header>
-        <div className="brand">
-          <span>
-            <ShoppingBag size={28} strokeWidth={2.3} />
-          </span>
-          زاد
-        </div>
         <nav>
           {symbols.map(
             (Icon, i) =>
@@ -269,6 +480,19 @@ export default function App() {
                 >
                   <Icon />
                   {tabs[i]}
+                  {i === 3 && admin && storeAlerts.totalFlagged > 0 && (
+                    <em
+                      className={
+                        "nav-badge" +
+                        (storeAlerts.expired + storeAlerts.outOfStock > 0
+                          ? " is-danger"
+                          : "")
+                      }
+                      title="تنبيهات المخزون والصلاحية"
+                    >
+                      {storeAlerts.totalFlagged}
+                    </em>
+                  )}
                 </button>
               ),
           )}
@@ -295,10 +519,439 @@ export default function App() {
             <ChevronDown size={16} />
           </button>
         </div>
+        <div className="brand" title={shopName}>
+          <span>
+            <ShoppingBag size={24} strokeWidth={2.3} />
+          </span>
+          <strong dir="auto">{shopName}</strong>
+        </div>
       </header>
       {user &&
         (!page ? (
-          <main>
+          <main className="pos-main">
+            <aside className="invoice-card">
+              <div className="carthead">
+                <ShoppingCart />
+                <h2>الفاتورة الحالية</h2>
+                <em>{items.length}</em>
+                <div className="grow" />
+                <button
+                  title={
+                    Object.keys(held).length
+                      ? "استرجاع الفاتورة"
+                      : "تعليق الفاتورة"
+                  }
+                  onClick={() => {
+                    if (!items.length && !Object.keys(held).length)
+                      return notify("الفاتورة فارغة");
+                    const hadHeld = Boolean(Object.keys(held).length);
+                    setCart(held);
+                    hold(items.length ? cart : {});
+                    setSelectedId(null);
+                    setPadBuffer("");
+                    setEntryMode("piece");
+                    setPickingBox(false);
+                    off(0);
+                    notify(
+                      hadHeld
+                        ? "تم استرجاع الفاتورة"
+                        : "تم تعليق الفاتورة",
+                    );
+                  }}
+                >
+                  {Object.keys(held).length ? (
+                    <Play color="green" />
+                  ) : (
+                    <Pause />
+                  )}
+                </button>
+                <button
+                  title="تفريغ الفاتورة"
+                  className="red"
+                  disabled={!items.length}
+                  onClick={() => show("تفريغ الفاتورة")}
+                >
+                  <Trash2 />
+                </button>
+              </div>
+              <div className="cartbody">
+                <div
+                  className={
+                    "numpad-pane" + (!activeItem ? " is-idle" : "")
+                  }
+                >
+                  <div className="pad-status">
+                    {activeItem ? (
+                      <>
+                        <div className="pad-item-row">
+                          <div className="pad-item-title">
+                            <strong>{activeItem.name}</strong>
+                            <small>المتاح: {activeItem.stock}</small>
+                          </div>
+                          <button
+                            type="button"
+                            className="pad-item-delete"
+                            title="حذف الصنف من الفاتورة"
+                            aria-label="حذف الصنف من الفاتورة"
+                            onClick={() => removeLine(activeItem)}
+                          >
+                            <Trash2 size={15} />
+                            <span>حذف</span>
+                          </button>
+                        </div>
+                        <div className="pad-readout">
+                          <b className={overStock ? "red" : ""}>
+                            {padBuffer
+                              ? enteredNum
+                              : entryMode === "piece"
+                                ? activeItem.qty
+                                : effectiveBox >= 1
+                                  ? Math.floor(activeItem.qty / effectiveBox)
+                                  : 0}
+                          </b>
+                          <span>
+                            {entryMode === "box" ? "صندوق" : "قطعة"}
+                          </span>
+                        </div>
+                        <div
+                          className={
+                            "pad-formula" + (overStock ? " red" : "")
+                          }
+                        >
+                          {entryMode === "box" ? (
+                            effectiveBox >= 1 ? (
+                              <>
+                                <span>
+                                  {padBuffer
+                                    ? `${enteredNum} × ${effectiveBox} = ${computedTarget} ق (${money(round(computedTarget * activeItem.price))})`
+                                    : activeItem.qty % effectiveBox
+                                      ? `الحالي: ${activeItem.qty} ق • الصندوق = ${effectiveBox} ق (${money(round(effectiveBox * activeItem.price))})`
+                                      : `الصندوق = ${effectiveBox} ق (${money(round(effectiveBox * activeItem.price))})`}
+                                  {overStock ? " (تجاوز الرصيد)" : ""}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="pad-box-edit"
+                                  title="تغيير عدد القطع في الصندوق"
+                                  onClick={() => {
+                                    setPickingBox((v) => !v);
+                                    setCustomBox(String(effectiveBox));
+                                  }}
+                                >
+                                  <Pencil size={13} />
+                                </button>
+                              </>
+                            ) : (
+                              <span>اختر عدد القطع في الصندوق</span>
+                            )
+                          ) : (
+                            <span>
+                              {padBuffer
+                                ? overStock
+                                  ? `${computedTarget} قطعة (تجاوز الرصيد)`
+                                  : `تعيين الكمية: ${computedTarget} قطعة`
+                                : `الحالي: ${activeItem.qty} قطعة`}
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="pad-empty">
+                        <Box size={22} />
+                        <span>أضف صنفاً أو اختره لتعديل الكمية</span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="pad-modes">
+                    <button
+                      type="button"
+                      disabled={!activeItem}
+                      className={entryMode === "piece" ? "active" : ""}
+                      onClick={() => switchMode("piece")}
+                    >
+                      <Layers size={16} />
+                      <span>قطاعي (قطع)</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!activeItem}
+                      className={entryMode === "box" ? "active" : ""}
+                      onClick={() => switchMode("box")}
+                    >
+                      <Box size={16} />
+                      <span>
+                        صندوق{effectiveBox >= 1 ? ` ×${effectiveBox}` : ""}
+                      </span>
+                    </button>
+                  </div>
+                  {pickingBox && activeItem ? (
+                    <div className="box-picker">
+                      <small>عدد القطع في الصندوق الواحد:</small>
+                      <div className="box-presets">
+                        {[6, 12, 20, 24].map((n) => (
+                          <button
+                            key={n}
+                            type="button"
+                            className={effectiveBox === n ? "active" : ""}
+                            onClick={() => chooseBoxSize(n)}
+                          >
+                            {n}
+                          </button>
+                        ))}
+                      </div>
+                      <form
+                        className="box-custom"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          chooseBoxSize(Number(customBox));
+                        }}
+                      >
+                        <input
+                          type="number"
+                          min="1"
+                          step="1"
+                          inputMode="numeric"
+                          placeholder="عدد آخر"
+                          value={customBox}
+                          onChange={(e) => setCustomBox(e.target.value)}
+                        />
+                        <button type="submit" className="primary">
+                          حفظ
+                        </button>
+                      </form>
+                      {effectiveBox >= 1 && (
+                        <button
+                          type="button"
+                          className="secondary box-cancel"
+                          onClick={() => setPickingBox(false)}
+                        >
+                          رجوع للوحة الأرقام
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="pad-grid" dir="ltr">
+                      {["7", "8", "9", "4", "5", "6", "1", "2", "3"].map(
+                        (digit) => (
+                          <button
+                            key={digit}
+                            type="button"
+                            disabled={!activeItem}
+                            onClick={() => pressDigit(digit)}
+                          >
+                            {digit}
+                          </button>
+                        ),
+                      )}
+                      <button
+                        type="button"
+                        className="pad-clear"
+                        disabled={!activeItem}
+                        onClick={() => setPadBuffer("")}
+                      >
+                        مسح
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!activeItem}
+                        onClick={() => pressDigit("0")}
+                      >
+                        0
+                      </button>
+                      <button
+                        type="button"
+                        className="pad-back"
+                        aria-label="حذف رقم"
+                        disabled={!activeItem}
+                        onClick={() => setPadBuffer((b) => b.slice(0, -1))}
+                      >
+                        <Delete size={20} />
+                      </button>
+                    </div>
+                  )}
+                  <div className="pad-actions">
+                    <button
+                      type="button"
+                      className="primary pad-apply"
+                      disabled={!activeItem || !padBuffer || !modeReady || overStock}
+                      onClick={applyPad}
+                    >
+                      <Check size={17} />
+                      <span>
+                        {padBuffer && modeReady
+                          ? entryMode === "box"
+                            ? `تعيين ${enteredNum} صندوق (${computedTarget} ق)`
+                            : `تعيين (${computedTarget} قطعة)`
+                          : "تطبيق الكمية"}
+                      </span>
+                    </button>
+                    <div className="pad-step-row">
+                      <button
+                        type="button"
+                        className="secondary pad-plus"
+                        disabled={!activeItem || !modeReady}
+                        title={
+                          entryMode === "box"
+                            ? "إضافة صندوق كامل فوق الكمية الحالية"
+                            : "إضافة فوق الكمية الحالية"
+                        }
+                        onClick={incrementPad}
+                      >
+                        <Plus size={16} />
+                        <span>
+                          {!modeReady
+                            ? "إضافة"
+                            : entryMode === "box"
+                              ? deltaUnits === 1
+                                ? `صندوق (${computedDelta})`
+                                : `${deltaUnits} صندوق (${computedDelta})`
+                              : `${computedDelta} قطعة`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary pad-minus"
+                        disabled={!canRemoveDelta}
+                        title={
+                          entryMode === "box"
+                            ? "حذف صندوق كامل من الكمية الحالية"
+                            : "طرح من الكمية الحالية"
+                        }
+                        onClick={decrementPad}
+                      >
+                        <Minus size={16} />
+                        <span>
+                          {!modeReady
+                            ? "حذف"
+                            : entryMode === "box"
+                              ? deltaUnits === 1
+                                ? `صندوق (${computedDelta})`
+                                : `${deltaUnits} صندوق (${computedDelta})`
+                              : `${computedDelta} قطعة`}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div className="lines">
+                  {items.map((p) => {
+                    const isSelected = activeItem?.id === p.id;
+                    const pBox = boxOverrides[p.id] ?? p.boxSize;
+                    const bText = boxSummary(p.qty, p.price, pBox);
+                    return (
+                      <div
+                        className={"line" + (isSelected ? " selected-line" : "")}
+                        key={p.id}
+                      >
+                        <button
+                          type="button"
+                          className="line-select"
+                          onClick={() => selectLine(p.id)}
+                        >
+                          <div className="thumb">
+                            <Photo p={p} />
+                          </div>
+                          <div className="line-info">
+                            <strong>{p.name}</strong>
+                            <small>
+                              <span>{money(p.price)}</span>
+                              {bText && <em className="box-chip">{bText}</em>}
+                            </small>
+                          </div>
+                        </button>
+                        <div className="line-controls">
+                          <div className="quantity">
+                            <button
+                              type="button"
+                              aria-label="زيادة قطعة"
+                              onClick={() => add(p)}
+                            >
+                              <Plus />
+                            </button>
+                            <button
+                              type="button"
+                              className="qty-val"
+                              onClick={() => selectLine(p.id)}
+                            >
+                              {p.qty}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="إنقاص قطعة"
+                              onClick={() => add(p, -1)}
+                            >
+                              <Minus />
+                            </button>
+                          </div>
+                          <b>{money(p.price * p.qty)}</b>
+                          <button
+                            type="button"
+                            className="line-delete"
+                            title="حذف الصنف"
+                            aria-label={`حذف ${p.name}`}
+                            onClick={() => removeLine(p)}
+                          >
+                            <Trash2 size={17} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {!items.length && (
+                    <div className="empty">
+                      <ShoppingCart size={38} />
+                      أضف منتجات للفاتورة
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="summary">
+                <div className="summary-row">
+                  <span>
+                    المجموع الفرعي <b>{money(sum)}</b>
+                  </span>
+                  <span className="discount-pair">
+                    <button
+                      className="green"
+                      onClick={() => show("خصم على الفاتورة")}
+                      disabled={!items.length}
+                    >
+                      <Tag size={16} />
+                      {discount ? "تعديل الخصم" : "خصم"}
+                    </button>
+                    <b>{money(sum - total)}</b>
+                  </span>
+                </div>
+                <div className="total">
+                  <span>الإجمالي</span>
+                  <b>
+                    {total.toFixed(2)} <small>د.ل</small>
+                  </b>
+                </div>
+                <div className="checkout-row">
+                  <div className="payments">
+                    {["نقدي", "بطاقة"].map((s, i) => (
+                      <button
+                        key={s}
+                        className={method === s ? "chosen" : ""}
+                        onClick={() => pay(s)}
+                      >
+                        {i ? <CreditCard /> : <Banknote />}
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    className="primary checkout"
+                    onClick={checkout}
+                    disabled={!items.length}
+                  >
+                    <CheckCircle2 />
+                    إتمام البيع<kbd>F9</kbd>
+                  </button>
+                </div>
+              </div>
+            </aside>
             <section className="catalog">
               <div className="searchrow">
                 <label className="search">
@@ -314,10 +967,12 @@ export default function App() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
                         e.preventDefault();
-                        if (visible.length === 1 && !/^\d+$/.test(q)) {
+                        const trimmed = q.trim();
+                        if (!trimmed) return;
+                        if (visible.length === 1 && !/^\d+$/.test(trimmed)) {
                           add(visible[0]);
                           search("");
-                        } else scan(q);
+                        } else scan(trimmed);
                       }
                     }}
                   />
@@ -344,6 +999,21 @@ export default function App() {
                 </div>
               </div>
               <div className="cats">
+                <button
+                  className={
+                    "quick-tab" + (cat === QUICK_CAT ? " active" : "")
+                  }
+                  onClick={() => {
+                    filter(QUICK_CAT);
+                    search("");
+                  }}
+                >
+                  <Star
+                    size={18}
+                    fill={cat === QUICK_CAT ? "currentColor" : "none"}
+                  />
+                  سريع
+                </button>
                 {icons.map((Icon, i) => (
                   <button
                     key={i}
@@ -359,154 +1029,91 @@ export default function App() {
                 ))}
               </div>
               <div className={"products " + (list ? "rows" : "")} key={cat + q}>
-                {visible.map((p) => (
-                  <button
-                    key={p.id}
-                    className="card"
-                    disabled={!p.stock}
-                    onClick={() => add(p)}
-                  >
-                    <div className="photo">
-                      <Photo p={p} />
-                    </div>
-                    <strong>{p.name}</strong>
-                    <div className="price">
-                      <b>
-                        {p.stock ? (
-                          <>
-                            {p.price.toFixed(2)} <small>د.ل</small>
-                          </>
-                        ) : (
-                          "نفد المخزون"
-                        )}
-                      </b>
-                      <i>
-                        <Plus size={20} />
-                      </i>
-                    </div>
-                  </button>
-                ))}
+                {visible.map((p) => {
+                  const sAlert = getStockAlert(p, db);
+                  const eAlert = getExpiryAlert(p, db);
+                  const showAlert =
+                    eAlert.level === "expired" ||
+                    eAlert.level === "soon" ||
+                    sAlert.level === "low";
+                  return (
+                    <button
+                      key={p.id}
+                      className={
+                        "card" +
+                        (eAlert.level === "expired"
+                          ? " card-expired"
+                          : eAlert.level === "soon" || sAlert.level === "low"
+                            ? " card-warn"
+                            : "")
+                      }
+                      disabled={!p.stock}
+                      onClick={() => add(p)}
+                    >
+                      {(p.quick || (p.boxSize && p.boxSize > 1)) && (
+                        <div className="card-badges">
+                          {p.quick && (
+                            <span className="badge-star" title="صنف سريع">
+                              <Star size={12} fill="currentColor" />
+                            </span>
+                          )}
+                          {p.boxSize && p.boxSize > 1 && (
+                            <span className="badge-box">×{p.boxSize}</span>
+                          )}
+                        </div>
+                      )}
+                      <div className="photo">
+                        <Photo p={p} />
+                      </div>
+                      <strong>{p.name}</strong>
+                      {showAlert && (
+                        <div className="card-alerts">
+                          {eAlert.level === "expired" && (
+                            <span className="status-pill is-expired">
+                              <AlertTriangle size={11} />
+                              {eAlert.label}
+                            </span>
+                          )}
+                          {eAlert.level === "soon" && (
+                            <span className="status-pill is-soon">
+                              {eAlert.label}
+                            </span>
+                          )}
+                          {sAlert.level === "low" && (
+                            <span className="status-pill is-low">
+                              متبقي {p.stock}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <div className="price">
+                        <b>
+                          {p.stock ? (
+                            <>
+                              {p.price.toFixed(2)} <small>د.ل</small>
+                            </>
+                          ) : (
+                            "نفد المخزون"
+                          )}
+                        </b>
+                        <i>
+                          <Plus size={20} />
+                        </i>
+                      </div>
+                    </button>
+                  );
+                })}
                 {!visible.length && (
                   <p className="empty">
-                    {products.length
-                      ? "لا توجد نتائج مطابقة"
-                      : "أضف أصناف المحل من صفحة المنتجات"}
+                    {cat === QUICK_CAT
+                      ? "لا توجد أصناف في القائمة السريعة بعد. حدّدها من صفحة المنتجات بالنقر على النجمة."
+                      : products.length
+                        ? "لا توجد نتائج مطابقة"
+                        : "أضف أصناف المحل من صفحة المنتجات"}
                   </p>
                 )}
               </div>
             </section>
-            <aside>
-              <div className="carthead">
-                <ShoppingCart />
-                <h2>الفاتورة الحالية</h2>
-                <em>{items.length}</em>
-                <div className="grow" />
-                <button
-                  title={
-                    Object.keys(held).length
-                      ? "استرجاع الفاتورة"
-                      : "تعليق الفاتورة"
-                  }
-                  onClick={() => {
-                    if (!items.length && !Object.keys(held).length)
-                      return notify("الفاتورة فارغة");
-                    setCart(held);
-                    hold(items.length ? cart : {});
-                    off(0);
-                    notify(
-                      Object.keys(held).length
-                        ? "تم استرجاع الفاتورة"
-                        : "تم تعليق الفاتورة",
-                    );
-                  }}
-                >
-                  {Object.keys(held).length ? (
-                    <Play color="green" />
-                  ) : (
-                    <Pause />
-                  )}
-                </button>
-                <button
-                  title="تفريغ الفاتورة"
-                  className="red"
-                  disabled={!items.length}
-                  onClick={() => show("تفريغ الفاتورة")}
-                >
-                  <Trash2 />
-                </button>
-              </div>
-              <div className="lines">
-                {items.map((p) => (
-                  <div className="line" key={p.id}>
-                    <div className="thumb">
-                      <Photo p={p} />
-                    </div>
-                    <div className="grow">
-                      <strong>{p.name}</strong>
-                      <small>{money(p.price)}</small>
-                    </div>
-                    <div className="quantity">
-                      <button onClick={() => add(p)}>
-                        <Plus />
-                      </button>
-                      {p.qty}
-                      <button onClick={() => add(p, -1)}>
-                        {p.qty === 1 ? <Trash2 /> : <Minus />}
-                      </button>
-                    </div>
-                    <b>{money(p.price * p.qty)}</b>
-                  </div>
-                ))}
-                {!items.length && (
-                  <div className="empty">
-                    <ShoppingCart size={38} />
-                    أضف منتجات للفاتورة
-                  </div>
-                )}
-              </div>
-              <div className="summary">
-                <div>
-                  المجموع الفرعي<b>{money(sum)}</b>
-                </div>
-                <div>
-                  <button
-                    className="green"
-                    onClick={() => show("خصم على الفاتورة")}
-                    disabled={!items.length}
-                  >
-                    <Tag size={17} />
-                    {discount ? "تعديل الخصم" : "إضافة خصم"}
-                  </button>
-                  <b>{money(sum - total)}</b>
-                </div>
-                <div className="total">
-                  الإجمالي
-                  <b>
-                    {total.toFixed(2)} <small>د.ل</small>
-                  </b>
-                </div>
-                <div className="payments">
-                  {["نقدي", "بطاقة"].map((s, i) => (
-                    <button
-                      key={s}
-                      className={method === s ? "chosen" : ""}
-                      onClick={() => pay(s)}
-                    >
-                      {i ? <CreditCard /> : <Banknote />}
-                      {s}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  className="primary checkout"
-                  onClick={checkout}
-                  disabled={!items.length}
-                >
-                  <CheckCircle2 />
-                  إتمام البيع<kbd>F9</kbd>
-                </button>
-              </div>
-            </aside>
           </main>
         ) : (
           <Manager
@@ -574,7 +1181,7 @@ export default function App() {
             {modal === "الحساب" && (
               <>
                 <p>
-                  {db.name} • {user}
+                  {shopName} • {user}
                 </p>
                 <button
                   className="secondary"
@@ -662,7 +1269,7 @@ export default function App() {
             {modal === "تفاصيل الفاتورة" && receipt && (
               <>
                 <div id="ticket" style={{ maxWidth: db.width - 10 + "mm" }}>
-                  <h2>{db.name}</h2>
+                  <h2>{shopName}</h2>
                   <p>
                     {receipt.voided ? "فاتورة ملغاة" : "فاتورة بيع"}{" "}
                     <bdi>{invoice(receipt.id)}</bdi>
