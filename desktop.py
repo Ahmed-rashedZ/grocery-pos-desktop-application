@@ -29,8 +29,21 @@ class StoreAPI:
                 CREATE TABLE IF NOT EXISTS store(id INTEGER PRIMARY KEY, revision INTEGER, data TEXT);
                 CREATE TABLE IF NOT EXISTS sales(id INTEGER PRIMARY KEY, data TEXT);
             ''')
-            empty = dict(products=[], moves=[], name='متجر زاد', width=80, auto=False)
+            empty = dict(products=[], moves=[], name='codex', width=80, auto=False)
             db.execute('INSERT OR IGNORE INTO store VALUES(1,0,?)', (json.dumps(empty),))
+            if db.execute('PRAGMA user_version').fetchone()[0] < 1:
+                # الاسم الافتراضي السابق يتحول مرة واحدة فقط إلى codex،
+                # أما الاسم الذي كتبه المستخدم فيبقى كما هو
+                state = json.loads(db.execute('SELECT data FROM store WHERE id=1').fetchone()[0])
+                if state.get('name') == 'متجر زاد':
+                    state['name'] = 'codex'
+                    db.execute('UPDATE store SET data=? WHERE id=1',
+                               (json.dumps(state, ensure_ascii=False),))
+                db.execute('PRAGMA user_version = 1')
+
+    def shop(self):
+        with closing(sqlite3.connect(self._path)) as db:
+            return json.loads(db.execute('SELECT data FROM store WHERE id=1').fetchone()[0])['name']
 
     def configured(self):
         with closing(sqlite3.connect(self._path)) as db:
@@ -134,5 +147,5 @@ if __name__ == '__main__':
     app = StoreAPI(folder / 'store.sqlite')
     markup = (Path(__file__).parent / 'dist' / 'index.html').read_text(encoding='utf8')
     markup = markup.replace('<head>', '<head><script>window.__ZAD_DESKTOP__=true</script>', 1)
-    webview.create_window('زاد | المبيعات والمخزون', html=markup, js_api=app, width=1440, height=900, min_size=(1000, 700), maximized=True)
+    webview.create_window(f'{app.shop()} | المبيعات والمخزون', html=markup, js_api=app, width=1440, height=900, min_size=(1000, 700), maximized=True)
     webview.start(gui='edgechromium', private_mode=False, storage_path=str(folder / 'WebView'))

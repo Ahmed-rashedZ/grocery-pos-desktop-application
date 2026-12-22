@@ -6,13 +6,14 @@ import {
   money,
   round,
   categories,
+  unitName,
   dateText,
   invoice,
   desktop,
   api,
 } from "./data";
 import { Photo } from "./App";
-import { Plus, X, Pencil, Trash2, Search } from "lucide-react";
+import { Plus, X, Pencil, Trash2, Search, Star } from "lucide-react";
 type Props = {
   db: Store;
   page: number;
@@ -32,6 +33,7 @@ const empty: Product = {
   cat: 1,
   pic: "",
   stock: 0,
+  quick: false,
 };
 export default function Manager({
   db,
@@ -82,9 +84,13 @@ export default function Manager({
         price: +String(f.get("price")),
         cost: +String(f.get("cost")),
         cat: +String(f.get("cat")),
+        quick: f.get("quick") === "on",
+        box: Math.floor(+String(f.get("box"))) || undefined,
       });
-      if (!p.name || !p.code) return notify("أدخل اسم المنتج والباركود");
+      // الباركود اختياري للأصناف اليومية التي تُباع من القائمة السريعة
+      if (!p.name) return notify("أدخل اسم المنتج");
       if (
+        p.code &&
         db.products.some((a) => a.code === p.code && a.id !== p.id && !a.hidden)
       )
         return notify("الباركود مسجل لصنف آخر");
@@ -116,6 +122,17 @@ export default function Manager({
       set(null);
       notify("تم الحفظ");
     }
+  }
+  async function toggleQuick(p: Product) {
+    if (
+      await save({
+        ...db,
+        products: db.products.map((a) =>
+          a.id === p.id ? { ...a, quick: !a.quick } : a,
+        ),
+      })
+    )
+      notify(p.quick ? "أُخفي من القائمة السريعة" : "أُظهر في القائمة السريعة");
   }
   async function remove() {
     if (!confirm) return;
@@ -375,6 +392,8 @@ export default function Manager({
                       "التكلفة",
                       "سعر البيع",
                       "الرصيد",
+                      "الصندوق",
+                      "السريعة",
                       "",
                     ].map((s) => (
                       <th key={s}>{s}</th>
@@ -395,6 +414,21 @@ export default function Manager({
                       <td>{money(p.cost)}</td>
                       <td>{money(p.price)}</td>
                       <td className={p.stock <= 5 ? "red" : ""}>{p.stock}</td>
+                      <td>{p.box ? `${p.box} ${unitName(p.box, true)}` : "—"}</td>
+                      <td>
+                        <button
+                          className={"star" + (p.quick ? " on" : "")}
+                          title={
+                            p.quick
+                              ? "إخفاء من القائمة السريعة"
+                              : "إظهار في القائمة السريعة"
+                          }
+                          aria-pressed={!!p.quick}
+                          onClick={() => toggleQuick(p)}
+                        >
+                          <Star fill={p.quick ? "currentColor" : "none"} />
+                        </button>
+                      </td>
                       <td>
                         <div className="flex gap-5">
                           <button className="green" onClick={() => set(p)}>
@@ -502,6 +536,27 @@ export default function Manager({
                       name="price"
                       defaultValue={edit.price}
                     />
+                  </label>
+                </div>
+                <div className="flex gap-4">
+                  <label>
+                    القطع في الصندوق
+                    <input
+                      type="number"
+                      min="0"
+                      name="box"
+                      placeholder="اتركه فارغًا للقطاعي"
+                      defaultValue={edit.box ?? ""}
+                    />
+                  </label>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      name="quick"
+                      defaultChecked={edit.quick}
+                    />
+                    <b>القائمة السريعة</b>
+                    <span>إظهاره في تبويب «سريع» للأصناف اليومية</span>
                   </label>
                 </div>
                 <label>
