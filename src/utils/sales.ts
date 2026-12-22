@@ -1,5 +1,6 @@
 import type { Product, Sale, Store } from "../data";
 import { round2 } from "./inventory";
+import { calcLineCents, isWeighted, milliToQty, qtyToMilli, roundQty } from "./weight";
 
 export const RETURN_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -111,15 +112,25 @@ export function computeRefundBreakdown(
   returnQty: number,
 ) {
   const line = sale.items.find((it) => it.id === productId);
-  if (!line || returnQty <= 0 || returnQty > line.qty) {
+  const lineMilli = line ? qtyToMilli(line.qty) : 0;
+  const retMilli = qtyToMilli(returnQty);
+  if (!line || retMilli <= 0 || retMilli > lineMilli) {
     return null;
   }
   const toCents = (v: number) => Math.round(v * 100);
   const oldSub = sale.items.reduce(
-    (s, it) => s + toCents(it.price) * it.qty,
+    (s, it) => s + calcLineCents(it.price, it.qty),
     0,
   );
-  const newSub = oldSub - toCents(line.price) * returnQty;
+  const remMilli = Math.max(0, lineMilli - retMilli);
+  const newSub = sale.items.reduce(
+    (s, it) =>
+      s +
+      (it.id === productId
+        ? calcLineCents(it.price, milliToQty(remMilli))
+        : calcLineCents(it.price, it.qty)),
+    0,
+  );
   const oldDisc = toCents(sale.discount || 0);
   const newDisc = Math.min(oldDisc, newSub);
   const oldTotal = toCents(sale.total);
@@ -143,6 +154,7 @@ export function computeRefundBreakdown(
     refundCard: Math.min(oldCard, refundCardCents) / 100,
     newCashPaid: newCash / 100,
     newCardPaid: newCard / 100,
+    oldSub: oldSub / 100,
   };
 }
 
@@ -158,9 +170,13 @@ export function applyReturnToStore(
   if (!isWithin24Hours(sale.date, now)) {
     return { ok: false, error: "انتهت مدة الترجيع (24 ساعة)" };
   }
-  const qty = Math.floor(req.qty);
   const line = sale.items.find((it) => it.id === req.productId);
-  if (!line || qty <= 0 || qty > line.qty) {
+  if (!line) return { ok: false, error: "الصنف غير موجود في الفاتورة" };
+  const weighted = isWeighted(line);
+  const qty = weighted ? roundQty(req.qty) : Math.floor(req.qty);
+  const qtyMilli = qtyToMilli(qty);
+  const lineMilli = qtyToMilli(line.qty);
+  if (qtyMilli <= 0 || qtyMilli > lineMilli) {
     return { ok: false, error: "كمية الترجيع غير صالحة" };
   }
 
@@ -168,8 +184,12 @@ export function applyReturnToStore(
   if (!calc) return { ok: false, error: "تعذّر حساب مبلغ الترجيع" };
 
   const newItems = sale.items
-    .map((it) => (it.id === req.productId ? { ...it, qty: it.qty - qty } : it))
-    .filter((it) => it.qty > 0);
+    .map((it) => {
+      if (it.id !== req.productId) return it;
+      const rem = milliToQty(qtyToMilli(it.qty) - qtyMilli);
+      return { ...it, qty: rem };
+    })
+    .filter((it) => qtyToMilli(it.qty) > 0);
 
   const isNowVoided = newItems.length === 0;
   let newMethod = sale.method;
@@ -212,7 +232,7 @@ export function applyReturnToStore(
   const nextProducts: Product[] = store.products.map((p) => {
     if (p.id !== req.productId) return p;
     oldStock = p.stock;
-    newStock = p.stock + qty;
+    newStock = milliToQty(qtyToMilli(p.stock) + qtyMilli);
     prodName = p.name;
     return { ...p, stock: newStock };
   });

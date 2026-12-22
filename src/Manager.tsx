@@ -27,7 +27,6 @@ import {
   CalendarClock,
   SlidersHorizontal,
   Box,
-  Calculator,
   PackageX,
   Download,
   Upload,
@@ -38,11 +37,13 @@ import {
   Tag,
   Check,
   ScanBarcode,
+  Scale,
 } from "lucide-react";
 import {
   calcMargin,
   cleanNonNegativeInt,
   cleanNonNegativeMoney,
+  cleanNonNegativeQty,
   cleanPositiveInt,
   combineStock,
   countStoreAlerts,
@@ -58,6 +59,15 @@ import {
   splitStock,
   type MarginInfo,
 } from "./utils/inventory";
+import {
+  formatQty,
+  getScaleConfig,
+  isWeighted,
+  milliToQty,
+  parseScaleBarcode,
+  qtyToMilli,
+  roundQty,
+} from "./utils/weight";
 import { formatPaymentLabel } from "./utils/sales";
 import {
   EXPENSE_CATEGORIES,
@@ -105,6 +115,8 @@ type Draft = {
   cat: number;
   pic: string;
   quick: boolean;
+  unit: "piece" | "weight";
+  useBox: boolean;
   boxSize: string;
   boxes: string;
   loose: string;
@@ -129,24 +141,33 @@ const empty: Product = {
   cat: 1,
   pic: "",
   stock: 0,
+  unit: "piece",
+};
+const emptyWeight: Product = {
+  ...empty,
+  unit: "weight",
 };
 
 function makeDraft(p: Product): Draft {
-  const b = splitStock(p.stock, p.boxSize);
+  const weighted = isWeighted(p);
+  const b = splitStock(p.stock, weighted ? undefined : p.boxSize);
+  const hasBox = !weighted && Boolean(p.boxSize && p.boxSize >= 1);
   return {
     name: p.name,
     code: p.code,
     cat: p.cat,
     pic: p.pic,
     quick: Boolean(p.quick),
-    boxSize: p.boxSize ? String(p.boxSize) : "",
-    boxes: b.boxSize > 1 ? String(b.boxes) : "0",
-    loose: String(b.boxSize > 1 ? b.loose : b.total),
-    stock: String(b.total),
+    unit: weighted ? "weight" : "piece",
+    useBox: hasBox,
+    boxSize: hasBox && p.boxSize ? String(p.boxSize) : "",
+    boxes: hasBox && b.boxSize > 1 ? String(b.boxes) : "0",
+    loose: weighted ? String(roundQty(p.stock)) : String(hasBox && b.boxSize > 1 ? b.loose : b.total),
+    stock: weighted ? String(roundQty(p.stock)) : String(b.total),
     cost: p.id || p.cost ? String(p.cost) : "",
     price: p.id || p.price ? String(p.price) : "",
-    boxCost: p.boxCost !== undefined ? String(p.boxCost) : "",
-    boxPrice: p.boxPrice !== undefined ? String(p.boxPrice) : "",
+    boxCost: hasBox && p.boxCost !== undefined ? String(p.boxCost) : "",
+    boxPrice: hasBox && p.boxPrice !== undefined ? String(p.boxPrice) : "",
     expiryDate: p.expiryDate ?? "",
     minStock: p.minStock !== undefined ? String(p.minStock) : "",
     expiryAlertDays:
@@ -227,6 +248,8 @@ export default function Manager({
   openReceipt,
 }: Props) {
   const [edit, set] = useState<Product | null>(null),
+    [detailProduct, setDetailProduct] = useState<Product | null>(null),
+    [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1),
     [draft, setDraft] = useState<Draft>(() => makeDraft(empty)),
     [q, search] = useState(""),
     [mode, choose] = useState("الكل"),
@@ -251,6 +274,8 @@ export default function Manager({
     [editingCatId, setEditingCatId] = useState<number | null>(null),
     [editingCatName, setEditingCatName] = useState(""),
     [scanFlash, setScanFlash] = useState(false),
+    [scaleDraft, setScaleDraft] = useState(() => getScaleConfig(db)),
+    [sampleScaleCode, setSampleScaleCode] = useState("2010018002509"),
     [working, setWorking] = useState(false);
   const demoRestoreInput = useRef<HTMLInputElement>(null);
   const barcodeInputRef = useRef<HTMLInputElement>(null);
@@ -775,8 +800,9 @@ export default function Manager({
     }
   }
 
-  function openEdit(p: Product) {
+  function openEdit(p: Product, startStep: 1 | 2 | 3 = 1) {
     set(p);
+    setWizardStep(startStep);
     const d = makeDraft(p);
     if (!p.id && !storeCategories.some((c) => c.id === d.cat)) {
       d.cat = storeCategories[0]?.id ?? 0;
@@ -786,6 +812,28 @@ export default function Manager({
     setEditingCatId(null);
     setNewCatName("");
     setScanFlash(false);
+  }
+
+  function goToWizardStep(nextStep: 1 | 2 | 3) {
+    if (!edit || inventory) return;
+    if (nextStep > wizardStep) {
+      if (wizardStep === 1 && !draft.name.trim()) {
+        notify("أدخل اسم المنتج أولاً");
+        return;
+      }
+      if (wizardStep === 2) {
+        const priceCheck = cleanNonNegativeMoney(draft.price) ?? 0;
+        if (priceCheck <= 0) {
+          notify(
+            draft.unit === "weight"
+              ? "أدخل سعر بيع الكيلو أكبر من صفر"
+              : "أدخل سعر بيع القطعة أكبر من صفر",
+          );
+          return;
+        }
+      }
+    }
+    setWizardStep(nextStep);
   }
 
   function updateDraft(patch: Partial<Draft>) {
@@ -835,25 +883,11 @@ export default function Manager({
     }
   }
 
-  function deriveCostFromBox() {
-    const size = cleanPositiveInt(draft.boxSize);
-    const bCost = cleanNonNegativeMoney(draft.boxCost);
-    if (!size || bCost === undefined) return;
-    updateDraft({ cost: String(round2(bCost / size)) });
-  }
-
   function deriveBoxCostFromPiece() {
     const size = cleanPositiveInt(draft.boxSize);
     const uCost = cleanNonNegativeMoney(draft.cost);
     if (!size || uCost === undefined) return;
     updateDraft({ boxCost: String(round2(uCost * size)) });
-  }
-
-  function derivePriceFromBox() {
-    const size = cleanPositiveInt(draft.boxSize);
-    const bPrice = cleanNonNegativeMoney(draft.boxPrice);
-    if (!size || bPrice === undefined) return;
-    updateDraft({ price: String(round2(bPrice / size)) });
   }
 
   function deriveBoxPriceFromPiece() {
@@ -865,8 +899,16 @@ export default function Manager({
 
   async function submit() {
     if (!edit) return;
-    const nextStock = cleanNonNegativeInt(draft.stock);
-    if (nextStock === undefined) return notify("أدخل كمية رصيد صحيحة (0 أو أكثر)");
+    const isWeightDraft = inventory ? isWeighted(edit) : draft.unit === "weight";
+    const nextStock = isWeightDraft
+      ? cleanNonNegativeQty(draft.stock)
+      : cleanNonNegativeInt(draft.stock);
+    if (nextStock === undefined)
+      return notify(
+        isWeightDraft
+          ? "أدخل وزناً صحيحاً (0 أو أكثر، حتى 3 خانات عشرية)"
+          : "أدخل كمية رصيد صحيحة (0 أو أكثر)",
+      );
 
     const p: Product = {
       ...edit,
@@ -878,7 +920,9 @@ export default function Manager({
     if (expClean) p.expiryDate = expClean;
     else delete p.expiryDate;
 
-    const minStockClean = cleanNonNegativeInt(draft.minStock);
+    const minStockClean = isWeightDraft
+      ? cleanNonNegativeQty(draft.minStock)
+      : cleanNonNegativeInt(draft.minStock);
     if (minStockClean !== undefined) p.minStock = minStockClean;
     else delete p.minStock;
 
@@ -891,18 +935,35 @@ export default function Manager({
       const codeClean = draft.code.trim();
       const costClean = cleanNonNegativeMoney(draft.cost) ?? 0;
       const priceClean = cleanNonNegativeMoney(draft.price) ?? 0;
-      const boxSizeClean = cleanPositiveInt(draft.boxSize);
-      const boxCostClean = cleanNonNegativeMoney(draft.boxCost);
-      const boxPriceClean = cleanNonNegativeMoney(draft.boxPrice);
+      const boxSizeClean = draft.useBox
+        ? cleanPositiveInt(draft.boxSize)
+        : undefined;
+      const boxCostClean = draft.useBox
+        ? cleanNonNegativeMoney(draft.boxCost)
+        : undefined;
+      const boxPriceClean = draft.useBox
+        ? cleanNonNegativeMoney(draft.boxPrice)
+        : undefined;
 
-      if (!nameClean) return notify("أدخل اسم المنتج");
-      if (priceClean <= 0) return notify("أدخل سعر بيع صحيح أكبر من صفر");
+      if (!nameClean) {
+        setWizardStep(1);
+        return notify("أدخل اسم المنتج");
+      }
+      if (priceClean <= 0) {
+        setWizardStep(2);
+        return notify(
+          isWeightDraft
+            ? "أدخل سعر بيع الكيلو أكبر من صفر"
+            : "أدخل سعر بيع صحيح أكبر من صفر",
+        );
+      }
       if (
         codeClean &&
         db.products.some(
           (a) => a.code === codeClean && a.id !== p.id && !a.hidden,
         )
       ) {
+        setWizardStep(1);
         return notify("الباركود مسجل لصنف آخر");
       }
 
@@ -916,22 +977,30 @@ export default function Manager({
       if (draft.quick) p.quick = true;
       else delete p.quick;
 
-      if (boxSizeClean) {
-        p.boxSize = boxSizeClean;
-        if (boxCostClean !== undefined && boxCostClean > 0) {
-          p.boxCost = boxCostClean;
-        } else {
-          delete p.boxCost;
-        }
-        if (boxPriceClean !== undefined && boxPriceClean > 0) {
-          p.boxPrice = boxPriceClean;
-        } else {
-          delete p.boxPrice;
-        }
-      } else {
+      if (isWeightDraft) {
+        p.unit = "weight";
         delete p.boxSize;
         delete p.boxCost;
         delete p.boxPrice;
+      } else {
+        delete p.unit;
+        if (boxSizeClean) {
+          p.boxSize = boxSizeClean;
+          if (boxCostClean !== undefined && boxCostClean > 0) {
+            p.boxCost = boxCostClean;
+          } else {
+            delete p.boxCost;
+          }
+          if (boxPriceClean !== undefined && boxPriceClean > 0) {
+            p.boxPrice = boxPriceClean;
+          } else {
+            delete p.boxPrice;
+          }
+        } else {
+          delete p.boxSize;
+          delete p.boxCost;
+          delete p.boxPrice;
+        }
       }
     }
 
@@ -1019,10 +1088,14 @@ export default function Manager({
       next.sales = db.sales.map((s) =>
         s.id === confirm.id ? { ...s, voided: true } : s,
       );
-      next.products = db.products.map((p) => ({
-        ...p,
-        stock: p.stock + (confirm.items.find((i) => i.id === p.id)?.qty || 0),
-      }));
+      next.products = db.products.map((p) => {
+        const line = confirm.items.find((i) => i.id === p.id);
+        if (!line) return p;
+        return {
+          ...p,
+          stock: milliToQty(qtyToMilli(p.stock) + qtyToMilli(line.qty)),
+        };
+      });
     } else if ("amount" in confirm) {
       next.expenses = allExpenses.filter((e) => e.id !== confirm.id);
     } else
@@ -1036,12 +1109,20 @@ export default function Manager({
   }
 
   // Live preview values for the Add/Edit dialog
-  const draftBoxSize = cleanPositiveInt(draft.boxSize) ?? 0;
+  const draftIsWeight = edit
+    ? inventory
+      ? isWeighted(edit)
+      : draft.unit === "weight"
+    : draft.unit === "weight";
+  const draftBoxSize =
+    !draftIsWeight && draft.useBox ? cleanPositiveInt(draft.boxSize) ?? 0 : 0;
   const draftCost = cleanNonNegativeMoney(draft.cost) ?? 0;
   const draftPrice = cleanNonNegativeMoney(draft.price) ?? 0;
   const draftBoxCostRaw = cleanNonNegativeMoney(draft.boxCost);
   const draftBoxPriceRaw = cleanNonNegativeMoney(draft.boxPrice);
-  const draftStockVal = cleanNonNegativeInt(draft.stock) ?? 0;
+  const draftStockVal = draftIsWeight
+    ? cleanNonNegativeQty(draft.stock) ?? 0
+    : cleanNonNegativeInt(draft.stock) ?? 0;
   const draftPieceMargin = calcMargin(draftCost, draftPrice);
   const draftEffBoxCost =
     draftBoxSize >= 1
@@ -1060,9 +1141,16 @@ export default function Manager({
       ? calcMargin(draftEffBoxCost.value, draftEffBoxPrice.value)
       : null;
   const draftStockAlert = getStockAlert(
-    { stock: draftStockVal, minStock: cleanNonNegativeInt(draft.minStock) },
+    {
+      stock: draftStockVal,
+      minStock: draftIsWeight
+        ? cleanNonNegativeQty(draft.minStock)
+        : cleanNonNegativeInt(draft.minStock),
+      unit: draftIsWeight ? "weight" : "piece",
+    },
     db,
   );
+  const sampleScaleParsed = parseScaleBarcode(sampleScaleCode, scaleDraft);
   const draftExpiryAlert = getExpiryAlert(
     {
       expiryDate: draft.expiryDate.trim() || undefined,
@@ -1098,9 +1186,16 @@ export default function Manager({
                 <Tag size={17} />
                 إدارة التصنيفات
               </button>
+              <button
+                className="secondary add-weight-btn"
+                onClick={() => openEdit(emptyWeight)}
+              >
+                <Scale size={18} />
+                إضافة صنف بالوزن (كجم)
+              </button>
               <button className="primary" onClick={() => openEdit(empty)}>
                 <Plus />
-                إضافة منتج
+                إضافة منتج (قطعة)
               </button>
             </>
           )}
@@ -1142,6 +1237,10 @@ export default function Manager({
                 auto: f.has("auto"),
                 lowStockThreshold: lowThreshold,
                 expiryAlertDays: expDays,
+                scaleConfig: {
+                  ...scaleDraft,
+                  prefix: scaleDraft.prefix.trim() || "20,21",
+                },
                 products: nextProducts,
               })
             ) {
@@ -1214,6 +1313,119 @@ export default function Manager({
           </div>
 
           <div className="settings-col">
+            <div className="settings-section">
+              <h3>
+                <Scale size={17} />
+                باركود الميزان (اختياري)
+              </h3>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={scaleDraft.enabled}
+                  onChange={(e) =>
+                    setScaleDraft({ ...scaleDraft, enabled: e.target.checked })
+                  }
+                />
+                تفعيل قراءة باركود الميزان في نقطة البيع
+              </label>
+              <div className="grid-2">
+                <label>
+                  البادئة (مثال: 20,21)
+                  <input
+                    type="text"
+                    value={scaleDraft.prefix}
+                    onChange={(e) =>
+                      setScaleDraft({ ...scaleDraft, prefix: e.target.value })
+                    }
+                    placeholder="20,21"
+                  />
+                </label>
+                <label>
+                  طول كود الصنف (أرقام)
+                  <input
+                    type="number"
+                    min="1"
+                    max="12"
+                    value={scaleDraft.codeLength}
+                    onChange={(e) =>
+                      setScaleDraft({
+                        ...scaleDraft,
+                        codeLength: Math.max(1, Number(e.target.value) || 5),
+                      })
+                    }
+                  />
+                </label>
+              </div>
+              <div className="grid-3">
+                <label>
+                  بداية الوزن (من 1)
+                  <input
+                    type="number"
+                    min="1"
+                    max="30"
+                    value={scaleDraft.weightStart}
+                    onChange={(e) =>
+                      setScaleDraft({
+                        ...scaleDraft,
+                        weightStart: Math.max(1, Number(e.target.value) || 8),
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  طول خانة الوزن
+                  <input
+                    type="number"
+                    min="1"
+                    max="8"
+                    value={scaleDraft.weightLength}
+                    onChange={(e) =>
+                      setScaleDraft({
+                        ...scaleDraft,
+                        weightLength: Math.max(1, Number(e.target.value) || 5),
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  وحدة الوزن
+                  <select
+                    value={scaleDraft.divisor}
+                    onChange={(e) =>
+                      setScaleDraft({
+                        ...scaleDraft,
+                        divisor: Number(e.target.value) || 1000,
+                      })
+                    }
+                  >
+                    <option value={1000}>جرام (÷ 1000)</option>
+                    <option value={100}>10 جم (÷ 100)</option>
+                    <option value={10}>100 جم (÷ 10)</option>
+                    <option value={1}>كجم (÷ 1)</option>
+                  </select>
+                </label>
+              </div>
+              <label>
+                تجربة باركود ميزان
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={sampleScaleCode}
+                  onChange={(e) => setSampleScaleCode(e.target.value)}
+                  placeholder="2010018002509"
+                />
+              </label>
+              <div
+                className={
+                  "status-banner " + (sampleScaleParsed ? "is-ok" : "is-error")
+                }
+              >
+                {sampleScaleParsed
+                  ? `تحليل الباركود: بادئة ${sampleScaleParsed.prefix} • كود الصنف: ${sampleScaleParsed.itemCode} • الوزن: ${formatQty(sampleScaleParsed.weightKg, "weight")}`
+                  : "الباركود التجريبي لا يطابق الإعدادات الحالية"}
+              </div>
+            </div>
+
             <div className="settings-section">
               <h3>
                 <ShieldCheck size={18} />
@@ -1864,15 +2076,18 @@ export default function Manager({
                               <strong
                                 className={sAlert.level !== "ok" ? "red" : ""}
                               >
-                                {p.stock} قطعة
+                                {formatQty(p.stock, p.unit)}
                               </strong>
+                              {isWeighted(p) && (
+                                <span className="weight-chip">وزن</span>
+                              )}
                               {sAlert.level !== "ok" && (
                                 <span className={"status-pill is-" + sAlert.level}>
                                   {sAlert.label}
                                 </span>
                               )}
                             </div>
-                            {split.boxSize > 1 && (
+                            {!isWeighted(p) && split.boxSize > 1 && (
                               <small>
                                 {split.boxes} صندوق
                                 {split.loose ? ` + ${split.loose} ق` : ""} (×
@@ -1883,7 +2098,9 @@ export default function Manager({
                         </td>
                         <td>
                           <div className="cell-stack">
-                            <strong>{getEffectiveMinStock(p, db)} قطعة</strong>
+                            <strong>
+                              {formatQty(getEffectiveMinStock(p, db), p.unit)}
+                            </strong>
                             <small>
                               {p.minStock !== undefined ? "مخصص" : "عام"}
                             </small>
@@ -1938,22 +2155,21 @@ export default function Manager({
                   <tr>
                     <th>المنتج</th>
                     <th>التصنيف</th>
+                    <th>سعر البيع</th>
+                    <th>المخزون</th>
                     <th>سريع</th>
-                    <th>الرصيد / الصناديق</th>
-                    <th>القطعة (شراء / بيع / ربح)</th>
-                    <th>الصندوق (شراء / بيع / ربح)</th>
-                    <th>الصلاحية</th>
                     <th></th>
                   </tr>
                 </thead>
                 <tbody>
                   {products.map((p) => {
-                    const split = splitStock(p.stock, p.boxSize);
-                    const margins = getProductMargins(p);
-                    const effBoxCost = getEffectiveBoxCost(p);
-                    const effBoxPrice = getEffectiveBoxPrice(p);
+                    const weighted = isWeighted(p);
                     const sAlert = getStockAlert(p, db);
                     const eAlert = getExpiryAlert(p, db);
+                    const hasIssue =
+                      sAlert.level !== "ok" ||
+                      eAlert.level === "expired" ||
+                      eAlert.level === "soon";
                     return (
                       <tr
                         key={p.id}
@@ -1966,15 +2182,68 @@ export default function Manager({
                         }
                       >
                         <td>
-                          <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            className="product-row-btn"
+                            onClick={() => setDetailProduct(p)}
+                            title="عرض تفاصيل المنتج"
+                          >
                             <Photo p={p} />
                             <div className="cell-stack">
-                              <strong>{p.name}</strong>
-                              <small>{p.code || "بدون باركود"}</small>
+                              <div className="flex items-center gap-2">
+                                <strong>{p.name}</strong>
+                                {weighted && (
+                                  <span className="weight-chip">كجم</span>
+                                )}
+                                {!weighted && p.boxSize && p.boxSize > 1 && (
+                                  <span className="mini-box-pill">
+                                    صندوق ×{p.boxSize}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                          </div>
+                          </button>
                         </td>
                         <td>{getCategoryName(db, p.cat)}</td>
+                        <td>
+                          <strong className="green">
+                            {money(p.price)}
+                            {weighted && <small> /كجم</small>}
+                          </strong>
+                        </td>
+                        <td>
+                          <div className="cell-stack">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <strong
+                                className={sAlert.level !== "ok" ? "red" : ""}
+                              >
+                                {weighted
+                                  ? formatQty(p.stock, "weight")
+                                  : `${p.stock} ق`}
+                              </strong>
+                              {sAlert.level !== "ok" && (
+                                <span
+                                  className={"status-pill is-" + sAlert.level}
+                                >
+                                  {sAlert.level === "out" ? "نافد" : "منخفض"}
+                                </span>
+                              )}
+                              {eAlert.level === "expired" && (
+                                <span className="status-pill is-expired">
+                                  منتهي
+                                </span>
+                              )}
+                              {eAlert.level === "soon" && (
+                                <span className="status-pill is-soon">
+                                  {eAlert.label}
+                                </span>
+                              )}
+                            </div>
+                            {!hasIssue && p.expiryDate && (
+                              <small dir="ltr">{p.expiryDate}</small>
+                            )}
+                          </div>
+                        </td>
                         <td>
                           <button
                             type="button"
@@ -1995,107 +2264,37 @@ export default function Manager({
                             onClick={() => toggleQuick(p)}
                           >
                             <Star
-                              size={20}
+                              size={19}
                               fill={p.quick ? "currentColor" : "none"}
                             />
                           </button>
                         </td>
                         <td>
-                          <div className="cell-stack">
-                            <div className="flex items-center gap-2">
-                              <strong
-                                className={sAlert.level !== "ok" ? "red" : ""}
-                              >
-                                {p.stock} ق
-                              </strong>
-                              {sAlert.level !== "ok" && (
-                                <span className={"status-pill is-" + sAlert.level}>
-                                  {sAlert.label}
-                                </span>
-                              )}
-                            </div>
-                            {split.boxSize > 1 && (
-                              <small>
-                                {split.boxes} صندوق
-                                {split.loose ? ` + ${split.loose}` : ""} (×
-                                {split.boxSize})
-                              </small>
-                            )}
-                          </div>
-                        </td>
-                        <td>
-                          <div className="cell-stack">
-                            <span className="price-pair">
-                              <small>شراء {money(p.cost)}</small> •{" "}
-                              <b>{money(p.price)}</b>
-                            </span>
-                            <div className="flex items-center gap-2">
-                              <MarginBadge margin={margins.piece} />
-                              <small>
-                                {margins.piece.profit > 0 ? "+" : ""}
-                                {money(margins.piece.profit)}
-                              </small>
-                            </div>
-                          </div>
-                        </td>
-                        <td>
-                          {p.boxSize && p.boxSize >= 1 && effBoxCost && effBoxPrice && margins.box ? (
-                            <div className="cell-stack">
-                              <span className="price-pair">
-                                <small>
-                                  ×{p.boxSize} • شراء {money(effBoxCost.value)}
-                                </small>{" "}
-                                • <b>{money(effBoxPrice.value)}</b>
-                              </span>
-                              <div className="flex items-center gap-2">
-                                <MarginBadge margin={margins.box} />
-                                <small>
-                                  {margins.box.profit > 0 ? "+" : ""}
-                                  {money(margins.box.profit)}
-                                  {effBoxCost.derived || effBoxPrice.derived
-                                    ? " (مشتق)"
-                                    : ""}
-                                </small>
-                              </div>
-                            </div>
-                          ) : (
-                            <small>—</small>
-                          )}
-                        </td>
-                        <td>
-                          <div className="cell-stack">
-                            {p.expiryDate ? (
-                              <span dir="ltr">{p.expiryDate}</span>
-                            ) : (
-                              <small>—</small>
-                            )}
-                            {eAlert.level === "expired" && (
-                              <span className="status-pill is-expired">
-                                {eAlert.label}
-                              </span>
-                            )}
-                            {eAlert.level === "soon" && (
-                              <span className="status-pill is-soon">
-                                {eAlert.label}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td>
-                          <div className="flex gap-4">
+                          <div className="flex items-center gap-2">
                             <button
-                              className="green"
+                              type="button"
+                              className="row-action-btn"
+                              onClick={() => setDetailProduct(p)}
+                            >
+                              <Eye size={16} />
+                              تفاصيل
+                            </button>
+                            <button
+                              type="button"
+                              className="row-action-btn is-edit"
+                              title="تعديل"
                               onClick={() => openEdit(p)}
                             >
-                              <Pencil />
+                              <Pencil size={15} />
                               تعديل
                             </button>
                             <button
-                              className="red"
+                              type="button"
+                              className="mini-icon-btn red"
                               title="حذف"
                               onClick={() => ask(p)}
                             >
-                              <Trash2 />
+                              <Trash2 size={16} />
                             </button>
                           </div>
                         </td>
@@ -2109,6 +2308,183 @@ export default function Manager({
         </>
       )}
 
+      {detailProduct && (() => {
+        const dp = db.products.find((x) => x.id === detailProduct.id) ?? detailProduct;
+        const dpWeighted = isWeighted(dp);
+        const dpSplit = splitStock(dp.stock, dp.boxSize);
+        const dpMargins = getProductMargins(dp);
+        const dpBoxCost = getEffectiveBoxCost(dp);
+        const dpBoxPrice = getEffectiveBoxPrice(dp);
+        const dpStockAlert = getStockAlert(dp, db);
+        const dpExpiryAlert = getExpiryAlert(dp, db);
+        return (
+          <div
+            className="overlay"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setDetailProduct(null);
+            }}
+          >
+            <div className="dialog dialog-wizard">
+              <div className="heading">
+                <div className="detail-head">
+                  <div className="detail-photo">
+                    <Photo p={dp} />
+                  </div>
+                  <div className="detail-title">
+                    <h2>{dp.name}</h2>
+                    <div className="detail-tags">
+                      <span className="status-pill is-none">
+                        {getCategoryName(db, dp.cat)}
+                      </span>
+                      <span className={dpWeighted ? "weight-chip" : "mini-box-pill"}>
+                        {dpWeighted ? "بالوزن (كجم)" : "قطعة / صندوق"}
+                      </span>
+                      {dp.quick && (
+                        <span className="badge-star-inline">
+                          <Star size={11} fill="currentColor" />
+                          سريع
+                        </span>
+                      )}
+                      <small dir="ltr">
+                        {dp.code ? `باركود: ${dp.code}` : "بدون باركود"}
+                      </small>
+                    </div>
+                  </div>
+                </div>
+                <button type="button" onClick={() => setDetailProduct(null)}>
+                  <X />
+                </button>
+              </div>
+
+              <div className="detail-grid">
+                <div className="detail-card">
+                  <small>المخزون المتوفر</small>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <b className={dpStockAlert.level !== "ok" ? "red" : ""}>
+                      {formatQty(dp.stock, dp.unit)}
+                    </b>
+                    <span className={"status-pill is-" + dpStockAlert.level}>
+                      {dpStockAlert.label}
+                    </span>
+                  </div>
+                  {!dpWeighted && dpSplit.boxSize > 1 && (
+                    <small>
+                      {dpSplit.boxes} صندوق
+                      {dpSplit.loose ? ` + ${dpSplit.loose} قطعة` : ""} (الصندوق ×
+                      {dpSplit.boxSize})
+                    </small>
+                  )}
+                  <small>
+                    حد التنبيه: {formatQty(getEffectiveMinStock(dp, db), dp.unit)}{" "}
+                    ({dp.minStock !== undefined ? "مخصص" : "عام"})
+                  </small>
+                </div>
+
+                <div className="detail-card">
+                  <small>الصلاحية والتنبيه</small>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <b dir="ltr">{dp.expiryDate || "غير محددة"}</b>
+                    {dpExpiryAlert.level !== "none" && (
+                      <span className={"status-pill is-" + dpExpiryAlert.level}>
+                        {dpExpiryAlert.level === "ok"
+                          ? "ساري"
+                          : dpExpiryAlert.label}
+                      </span>
+                    )}
+                  </div>
+                  <small>
+                    التنبيه قبل: {getEffectiveExpiryAlertDays(dp, db)} يوم (
+                    {dp.expiryAlertDays !== undefined ? "مخصص" : "عام"})
+                  </small>
+                </div>
+              </div>
+
+              <div
+                className={
+                  !dpWeighted && dp.boxSize && dp.boxSize >= 1 && dpMargins.box
+                    ? "pricing-columns"
+                    : ""
+                }
+              >
+                <div className="pricing-card">
+                  <div className="pricing-card-title">
+                    <strong>
+                      {dpWeighted ? "تسعير الكيلو (د.ل/كجم)" : "تسعير القطعة"}
+                    </strong>
+                    <MarginBadge margin={dpMargins.piece} />
+                  </div>
+                  <div className="detail-price-rows">
+                    <span>
+                      سعر الشراء: <b>{money(dp.cost)}</b>
+                    </span>
+                    <span>
+                      سعر البيع: <b className="green">{money(dp.price)}</b>
+                    </span>
+                  </div>
+                  <MarginCard
+                    label={dpWeighted ? "هامش ربح الكيلو" : "هامش ربح القطعة"}
+                    margin={dpMargins.piece}
+                  />
+                </div>
+
+                {!dpWeighted &&
+                  dp.boxSize &&
+                  dp.boxSize >= 1 &&
+                  dpBoxCost &&
+                  dpBoxPrice &&
+                  dpMargins.box && (
+                    <div className="pricing-card">
+                      <div className="pricing-card-title">
+                        <strong>تسعير الصندوق (×{dp.boxSize})</strong>
+                        <MarginBadge margin={dpMargins.box} />
+                      </div>
+                      <div className="detail-price-rows">
+                        <span>
+                          سعر الشراء: <b>{money(dpBoxCost.value)}</b>
+                        </span>
+                        <span>
+                          سعر البيع:{" "}
+                          <b className="green">{money(dpBoxPrice.value)}</b>
+                        </span>
+                      </div>
+                      <MarginCard
+                        label="هامش ربح الصندوق"
+                        margin={dpMargins.box}
+                        derivedNote={
+                          dpBoxCost.derived || dpBoxPrice.derived
+                            ? "يشمل قيمة مشتقة تلقائياً"
+                            : undefined
+                        }
+                      />
+                    </div>
+                  )}
+              </div>
+
+              <div className="dialog-footer">
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => {
+                    setDetailProduct(null);
+                    openEdit(dp, 1);
+                  }}
+                >
+                  <Pencil size={17} />
+                  تعديل المنتج
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setDetailProduct(null)}
+                >
+                  إغلاق
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {edit && (
         <div
           className="overlay"
@@ -2117,123 +2493,297 @@ export default function Manager({
           }}
         >
           <form
-            className="dialog dialog-wide"
+            className={"dialog " + (inventory ? "dialog-medium" : "dialog-wizard")}
             onSubmit={(e) => {
               e.preventDefault();
+              if (!inventory && wizardStep < 3) {
+                goToWizardStep((wizardStep + 1) as 1 | 2 | 3);
+                return;
+              }
               submit();
             }}
           >
             <div className="heading">
-              <h2>
-                {inventory
-                  ? `جرد وتعديل: ${edit.name}`
-                  : edit.id
-                    ? "تعديل المنتج"
-                    : "إضافة منتج جديد"}
-              </h2>
+              <div className="flex items-center gap-3 flex-wrap">
+                <h2>
+                  {inventory
+                    ? `جرد وتعديل: ${edit.name}`
+                    : edit.id
+                      ? `تعديل: ${edit.name}`
+                      : draftIsWeight
+                        ? "إضافة صنف بالوزن (كجم)"
+                        : "إضافة منتج (قطعة / صندوق)"}
+                </h2>
+                {!inventory && (
+                  <span className={draftIsWeight ? "weight-chip" : "mini-box-pill"}>
+                    {draftIsWeight ? (
+                      <>
+                        <Scale size={12} />
+                        بالوزن
+                      </>
+                    ) : (
+                      <>
+                        <Box size={12} />
+                        قطعة / صندوق
+                      </>
+                    )}
+                  </span>
+                )}
+              </div>
               <button type="button" onClick={() => set(null)}>
                 <X />
               </button>
             </div>
 
             {inventory ? (
-              <div className="dialog-section">
-                <p className="muted-line">
-                  الرصيد الحالي:{" "}
-                  <strong>
-                    {edit.stock} قطعة
-                    {edit.boxSize && edit.boxSize > 1
-                      ? ` (${splitStock(edit.stock, edit.boxSize).boxes} صندوق + ${splitStock(edit.stock, edit.boxSize).loose} ق • الصندوق ×${edit.boxSize})`
-                      : ""}
-                  </strong>
-                </p>
-                <label>
-                  نوع الحركة
-                  <select
-                    value={draft.reason}
-                    onChange={(e) => updateDraft({ reason: e.target.value })}
-                  >
-                    <option>جرد</option>
-                    <option>توريد</option>
-                    <option>تالف</option>
-                  </select>
-                </label>
-              </div>
-            ) : (
-              <div className="dialog-section">
-                <h3>البيانات الأساسية</h3>
-                <div className="grid-2">
+              <>
+                <div className="dialog-section">
+                  <p className="muted-line">
+                    الرصيد الحالي:{" "}
+                    <strong>
+                      {formatQty(edit.stock, edit.unit)}
+                      {!isWeighted(edit) && edit.boxSize && edit.boxSize > 1
+                        ? ` (${splitStock(edit.stock, edit.boxSize).boxes} صندوق + ${splitStock(edit.stock, edit.boxSize).loose} ق • الصندوق ×${edit.boxSize})`
+                        : ""}
+                    </strong>
+                  </p>
                   <label>
-                    اسم المنتج
-                    <input
-                      required
-                      value={draft.name}
-                      onChange={(e) => updateDraft({ name: e.target.value })}
-                    />
-                  </label>
-                  <label>
-                    <div className="field-label-row">
-                      <span>الباركود (اختياري للأصناف السريعة)</span>
-                      <span
-                        className={
-                          "scan-indicator" + (scanFlash ? " is-flash" : "")
-                        }
-                      >
-                        <ScanBarcode size={13} />
-                        {scanFlash ? "تم التقاط الكود ✓" : "المسح التلقائي مفعّل"}
-                      </span>
-                    </div>
-                    <div className="barcode-input-wrap">
-                      <input
-                        ref={barcodeInputRef}
-                        placeholder="امسح بالسكانر من أي مكان بالنافذة..."
-                        value={draft.code}
-                        onChange={(e) => updateDraft({ code: e.target.value })}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") e.preventDefault();
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="scan-focus-btn"
-                        title="التركيز على حقل الباركود للمسح"
-                        onClick={() => {
-                          barcodeInputRef.current?.focus();
-                          barcodeInputRef.current?.select();
-                        }}
-                      >
-                        <ScanBarcode size={18} />
-                      </button>
-                    </div>
-                  </label>
-                </div>
-                <div className="grid-2">
-                  <label>
-                    <div className="field-label-row">
-                      <span>التصنيف</span>
-                      <button
-                        type="button"
-                        className="inline-link-btn"
-                        onClick={() => {
-                          setEditingCatId(null);
-                          setNewCatName("");
-                          setInlineCatOpen((v) => !v);
-                        }}
-                      >
-                        <Tag size={13} />
-                        {inlineCatOpen ? "إخفاء الإدارة" : "إضافة / حذف"}
-                      </button>
-                    </div>
+                    نوع الحركة
                     <select
-                      value={
-                        storeCategories.some((c) => c.id === draft.cat)
-                          ? draft.cat
-                          : 0
-                      }
-                      onChange={(e) =>
-                        updateDraft({ cat: Number(e.target.value) })
-                      }
+                      value={draft.reason}
+                      onChange={(e) => updateDraft({ reason: e.target.value })}
                     >
+                      <option>جرد</option>
+                      <option>توريد</option>
+                      <option>تالف</option>
+                    </select>
+                  </label>
+                  <div className={!draftIsWeight && draftBoxSize > 1 ? "grid-3" : ""}>
+                    {!draftIsWeight && draftBoxSize > 1 && (
+                      <>
+                        <label>
+                          عدد الصناديق
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={draft.boxes}
+                            onChange={(e) =>
+                              onBoxesOrLooseChange(e.target.value, draft.loose)
+                            }
+                          />
+                        </label>
+                        <label>
+                          قطع إضافية (فرط)
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={draft.loose}
+                            onChange={(e) =>
+                              onBoxesOrLooseChange(draft.boxes, e.target.value)
+                            }
+                          />
+                        </label>
+                      </>
+                    )}
+                    <label>
+                      {draftIsWeight
+                        ? "الرصيد النهائي (كجم)"
+                        : "الرصيد النهائي (إجمالي القطع)"}
+                      <input
+                        type="number"
+                        min="0"
+                        step={draftIsWeight ? "0.001" : "1"}
+                        required
+                        value={draft.stock}
+                        onChange={(e) => onTotalStockChange(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
+                <div className="dialog-section">
+                  <h3>
+                    <CalendarClock size={16} />
+                    الصلاحية وحدود التنبيه
+                  </h3>
+                  <div className="grid-3">
+                    <label>
+                      تاريخ الصلاحية
+                      <input
+                        type="date"
+                        value={draft.expiryDate}
+                        onChange={(e) =>
+                          updateDraft({ expiryDate: e.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      {draftIsWeight ? "حد الرصيد (كجم)" : "حد الرصيد (قطعة)"}
+                      <input
+                        type="number"
+                        min="0"
+                        step={draftIsWeight ? "0.001" : "1"}
+                        placeholder={`عام (${thresholds.lowStockThreshold})`}
+                        value={draft.minStock}
+                        onChange={(e) =>
+                          updateDraft({ minStock: e.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      أيام تنبيه الصلاحية
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder={`عام (${thresholds.expiryAlertDays})`}
+                        value={draft.expiryAlertDays}
+                        onChange={(e) =>
+                          updateDraft({ expiryAlertDays: e.target.value })
+                        }
+                      />
+                    </label>
+                  </div>
+                  <div className="preview-pills">
+                    <span className={"status-pill is-" + draftStockAlert.level}>
+                      الرصيد: {draftStockAlert.label}
+                    </span>
+                    {draftExpiryAlert.level !== "none" && (
+                      <span className={"status-pill is-" + draftExpiryAlert.level}>
+                        الصلاحية: {draftExpiryAlert.label}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="dialog-footer">
+                  <button type="submit" className="primary">
+                    حفظ التغييرات
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => set(null)}
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="wizard-steps">
+                  {(
+                    [
+                      [1, "البيانات الأساسية"],
+                      [2, "السعر والمخزون"],
+                      [3, "الصلاحية والتنبيهات"],
+                    ] as const
+                  ).map(([stepNum, label]) => (
+                    <button
+                      key={stepNum}
+                      type="button"
+                      className={
+                        "wizard-step" +
+                        (wizardStep === stepNum
+                          ? " is-current"
+                          : wizardStep > stepNum
+                            ? " is-done"
+                            : "")
+                      }
+                      onClick={() => {
+                        if (edit.id || stepNum <= wizardStep) {
+                          setWizardStep(stepNum);
+                        } else {
+                          goToWizardStep(stepNum);
+                        }
+                      }}
+                    >
+                      <em>{wizardStep > stepNum ? <Check size={14} /> : stepNum}</em>
+                      <span>{label}</span>
+                    </button>
+                  ))}
+                </div>
+
+                {wizardStep === 1 && (
+                  <div className="wizard-panel">
+                    <label>
+                      اسم المنتج
+                      <input
+                        autoFocus
+                        required
+                        placeholder={
+                          draftIsWeight
+                            ? "مثال: تفاح أخضر، بزار، جبن..."
+                            : "مثال: حليب كامل الدسم 1 لتر"
+                        }
+                        value={draft.name}
+                        onChange={(e) => updateDraft({ name: e.target.value })}
+                      />
+                    </label>
+                    <label>
+                      <div className="field-label-row">
+                        <span>الباركود (اختياري للأصناف السريعة)</span>
+                        <span
+                          className={
+                            "scan-indicator" + (scanFlash ? " is-flash" : "")
+                          }
+                        >
+                          <ScanBarcode size={13} />
+                          {scanFlash ? "تم التقاط الكود ✓" : "المسح التلقائي مفعّل"}
+                        </span>
+                      </div>
+                      <div className="barcode-input-wrap">
+                        <input
+                          ref={barcodeInputRef}
+                          placeholder="امسح بالسكانر من أي مكان بالنافذة..."
+                          value={draft.code}
+                          onChange={(e) =>
+                            updateDraft({ code: e.target.value })
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") e.preventDefault();
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="scan-focus-btn"
+                          title="التركيز على حقل الباركود للمسح"
+                          onClick={() => {
+                            barcodeInputRef.current?.focus();
+                            barcodeInputRef.current?.select();
+                          }}
+                        >
+                          <ScanBarcode size={18} />
+                        </button>
+                      </div>
+                    </label>
+                    <div className="grid-2">
+                      <label>
+                        <div className="field-label-row">
+                          <span>التصنيف</span>
+                          <button
+                            type="button"
+                            className="inline-link-btn"
+                            onClick={() => {
+                              setEditingCatId(null);
+                              setNewCatName("");
+                              setInlineCatOpen((v) => !v);
+                            }}
+                          >
+                            <Tag size={13} />
+                            {inlineCatOpen ? "إخفاء الإدارة" : "إضافة / حذف"}
+                          </button>
+                        </div>
+                        <select
+                          value={
+                            storeCategories.some((c) => c.id === draft.cat)
+                              ? draft.cat
+                              : 0
+                          }
+                          onChange={(e) =>
+                            updateDraft({ cat: Number(e.target.value) })
+                          }
+                        >
                           <option value={0}>بدون تصنيف</option>
                           {storeCategories.map((c) => (
                             <option key={c.id} value={c.id}>
@@ -2241,132 +2791,66 @@ export default function Manager({
                             </option>
                           ))}
                         </select>
-                  </label>
-                  <label>
-                    صورة المنتج
-                    <input
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp"
-                      onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (!f) return;
-                        const im = new Image();
-                        im.onload = () => {
-                          const canvas = document.createElement("canvas");
-                          const r = Math.min(
-                            1,
-                            320 / Math.max(im.width, im.height),
-                          );
-                          canvas.width = im.width * r;
-                          canvas.height = im.height * r;
-                          canvas
-                            .getContext("2d")!
-                            .drawImage(im, 0, 0, canvas.width, canvas.height);
-                          updateDraft({
-                            pic: canvas.toDataURL("image/webp", 0.85),
-                          });
-                          URL.revokeObjectURL(im.src);
-                        };
-                        im.src = URL.createObjectURL(f);
-                      }}
-                    />
-                  </label>
-                </div>
-                {inlineCatOpen && renderCategoryManager()}
-                <label className="check-row">
-                  <input
-                    type="checkbox"
-                    checked={draft.quick}
-                    onChange={(e) => updateDraft({ quick: e.target.checked })}
-                  />
-                  إظهار في القائمة السريعة ("سريع")
-                </label>
-              </div>
-            )}
-
-            <div className="dialog-section">
-              <h3>
-                <Box size={16} />
-                الصناديق والمخزون
-              </h3>
-              <div className={draftBoxSize > 1 ? "grid-4" : "grid-2"}>
-                {!inventory && (
-                  <label>
-                    عدد القطع في الصندوق
-                    <input
-                      type="number"
-                      min="1"
-                      step="1"
-                      placeholder="مثال: 12"
-                      value={draft.boxSize}
-                      onChange={(e) => onBoxSizeChange(e.target.value)}
-                    />
-                  </label>
-                )}
-                {draftBoxSize > 1 && (
-                  <>
-                    <label>
-                      عدد الصناديق المتوفرة
-                      <input
-                        type="number"
-                        min="0"
-                        step="1"
-                        value={draft.boxes}
-                        onChange={(e) =>
-                          onBoxesOrLooseChange(e.target.value, draft.loose)
-                        }
-                      />
-                    </label>
-                    <label>
-                      قطع إضافية (فرط)
-                      <input
-                        type="number"
-                        min="0"
-                        step="1"
-                        value={draft.loose}
-                        onChange={(e) =>
-                          onBoxesOrLooseChange(draft.boxes, e.target.value)
-                        }
-                      />
-                    </label>
-                  </>
-                )}
-                <label>
-                  {inventory ? "الرصيد النهائي (إجمالي القطع)" : "إجمالي القطع المتوفرة"}
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    required
-                    value={draft.stock}
-                    onChange={(e) => onTotalStockChange(e.target.value)}
-                  />
-                </label>
-              </div>
-              {draftBoxSize > 1 && (
-                <small className="calc-hint">
-                  الحساب التلقائي: {cleanNonNegativeInt(draft.boxes) ?? 0} ×{" "}
-                  {draftBoxSize} + {cleanNonNegativeInt(draft.loose) ?? 0} ={" "}
-                  <strong>{draftStockVal} قطعة</strong>
-                </small>
-              )}
-            </div>
-
-            {!inventory && (
-              <div className="dialog-section">
-                <h3>
-                  <Calculator size={16} />
-                  التسعير وحساب هوامش الربح تلقائياً
-                </h3>
-                <div className="pricing-columns">
-                  <div className="pricing-card">
-                    <div className="pricing-card-title">
-                      <strong>تسعير القطعة الواحدة</strong>
+                      </label>
+                      <label>
+                        صورة المنتج (اختياري)
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            const im = new Image();
+                            im.onload = () => {
+                              const canvas = document.createElement("canvas");
+                              const r = Math.min(
+                                1,
+                                320 / Math.max(im.width, im.height),
+                              );
+                              canvas.width = im.width * r;
+                              canvas.height = im.height * r;
+                              canvas
+                                .getContext("2d")!
+                                .drawImage(
+                                  im,
+                                  0,
+                                  0,
+                                  canvas.width,
+                                  canvas.height,
+                                );
+                              updateDraft({
+                                pic: canvas.toDataURL("image/webp", 0.85),
+                              });
+                              URL.revokeObjectURL(im.src);
+                            };
+                            im.src = URL.createObjectURL(f);
+                          }}
+                        />
+                      </label>
                     </div>
+                    {inlineCatOpen && renderCategoryManager()}
+                    <label className="check-row">
+                      <input
+                        type="checkbox"
+                        checked={draft.quick}
+                        onChange={(e) =>
+                          updateDraft({ quick: e.target.checked })
+                        }
+                      />
+                      إظهار في القائمة السريعة ("سريع")
+                    </label>
+                  </div>
+                )}
+
+                {wizardStep === 2 && (
+                  <div className="wizard-panel">
                     <div className="grid-2">
                       <label>
-                        سعر شراء القطعة (التكلفة)
+                        {draftIsWeight
+                          ? "سعر شراء الكيلو (د.ل/كجم)"
+                          : "سعر شراء القطعة (التكلفة)"}
                         <input
+                          autoFocus
                           type="number"
                           min="0"
                           step="0.01"
@@ -2378,7 +2862,9 @@ export default function Manager({
                         />
                       </label>
                       <label>
-                        سعر بيع القطعة
+                        {draftIsWeight
+                          ? "سعر بيع الكيلو (د.ل/كجم)"
+                          : "سعر بيع القطعة"}
                         <input
                           type="number"
                           min="0.01"
@@ -2391,191 +2877,318 @@ export default function Manager({
                         />
                       </label>
                     </div>
-                    {draftBoxSize >= 1 && (
-                      <div className="derive-row">
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          onClick={deriveCostFromBox}
-                          disabled={!draftBoxCostRaw}
-                        >
-                          شراء القطعة من الصندوق
-                        </button>
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          onClick={derivePriceFromBox}
-                          disabled={!draftBoxPriceRaw}
-                        >
-                          بيع القطعة من الصندوق
-                        </button>
-                      </div>
-                    )}
                     <MarginCard
-                      label="هامش ربح القطعة"
+                      label={
+                        draftIsWeight ? "هامش ربح الكيلو الواحد" : "هامش ربح القطعة"
+                      }
                       margin={draftPieceMargin}
                     />
-                  </div>
 
-                  <div
-                    className={
-                      "pricing-card" + (draftBoxSize < 1 ? " is-muted" : "")
-                    }
-                  >
-                    <div className="pricing-card-title">
-                      <strong>
-                        تسعير الصندوق
-                        {draftBoxSize >= 1 ? ` (×${draftBoxSize})` : ""}
-                      </strong>
-                      {draftBoxSize < 1 && (
-                        <small>حدد عدد القطع في الصندوق لتفعيلها</small>
-                      )}
-                    </div>
-                    <div className="grid-2">
-                      <label>
-                        سعر شراء الصندوق
+                    {!draftIsWeight && (
+                      <label className="check-row box-toggle-row">
                         <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          disabled={draftBoxSize < 1}
-                          placeholder={
-                            draftBoxSize >= 1
-                              ? String(round2(draftCost * draftBoxSize))
-                              : "—"
-                          }
-                          value={draft.boxCost}
-                          onChange={(e) =>
-                            updateDraft({ boxCost: e.target.value })
-                          }
+                          type="checkbox"
+                          checked={draft.useBox}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            updateDraft({
+                              useBox: checked,
+                              ...(checked && !draft.boxSize
+                                ? { boxSize: "12" }
+                                : {}),
+                            });
+                          }}
                         />
+                        <Box size={17} />
+                        <span>هل يُباع / يُخزّن هذا الصنف بالصندوق أيضاً؟</span>
                       </label>
-                      <label>
-                        سعر بيع الصندوق
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          disabled={draftBoxSize < 1}
-                          placeholder={
-                            draftBoxSize >= 1
-                              ? String(round2(draftPrice * draftBoxSize))
-                              : "—"
-                          }
-                          value={draft.boxPrice}
-                          onChange={(e) =>
-                            updateDraft({ boxPrice: e.target.value })
-                          }
-                        />
-                      </label>
-                    </div>
-                    {draftBoxSize >= 1 && (
-                      <div className="derive-row">
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          onClick={deriveBoxCostFromPiece}
-                        >
-                          شراء الصندوق من القطعة
-                        </button>
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          onClick={deriveBoxPriceFromPiece}
-                        >
-                          بيع الصندوق من القطعة
-                        </button>
-                      </div>
                     )}
-                    {draftBoxMargin && draftEffBoxCost && draftEffBoxPrice ? (
-                      <MarginCard
-                        label="هامش ربح الصندوق"
-                        margin={draftBoxMargin}
-                        derivedNote={
-                          draftEffBoxCost.derived || draftEffBoxPrice.derived
-                            ? "يشمل قيمة محسوبة تلقائياً من القطعة"
-                            : undefined
+
+                    {!draftIsWeight && draft.useBox ? (
+                      <div className="box-step-card">
+                        <div className="grid-4">
+                          <label>
+                            قطع/صندوق
+                            <input
+                              type="number"
+                              min="1"
+                              step="1"
+                              placeholder="12"
+                              value={draft.boxSize}
+                              onChange={(e) => onBoxSizeChange(e.target.value)}
+                            />
+                          </label>
+                          <label>
+                            عدد الصناديق
+                            <input
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={draft.boxes}
+                              onChange={(e) =>
+                                onBoxesOrLooseChange(
+                                  e.target.value,
+                                  draft.loose,
+                                )
+                              }
+                            />
+                          </label>
+                          <label>
+                            قطع فرط
+                            <input
+                              type="number"
+                              min="0"
+                              step="1"
+                              value={draft.loose}
+                              onChange={(e) =>
+                                onBoxesOrLooseChange(
+                                  draft.boxes,
+                                  e.target.value,
+                                )
+                              }
+                            />
+                          </label>
+                          <label>
+                            إجمالي القطع
+                            <input
+                              type="number"
+                              min="0"
+                              step="1"
+                              required
+                              value={draft.stock}
+                              onChange={(e) =>
+                                onTotalStockChange(e.target.value)
+                              }
+                            />
+                          </label>
+                        </div>
+                        {draftBoxSize > 1 && (
+                          <small className="calc-hint">
+                            المجموع: {cleanNonNegativeInt(draft.boxes) ?? 0} ×{" "}
+                            {draftBoxSize} +{" "}
+                            {cleanNonNegativeInt(draft.loose) ?? 0} ={" "}
+                            <strong>{draftStockVal} قطعة</strong>
+                          </small>
+                        )}
+                        <div className="grid-2">
+                          <label>
+                            سعر شراء الصندوق (اختياري)
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder={
+                                draftBoxSize >= 1
+                                  ? String(round2(draftCost * draftBoxSize))
+                                  : "—"
+                              }
+                              value={draft.boxCost}
+                              onChange={(e) =>
+                                updateDraft({ boxCost: e.target.value })
+                              }
+                            />
+                          </label>
+                          <label>
+                            سعر بيع الصندوق (اختياري)
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder={
+                                draftBoxSize >= 1
+                                  ? String(round2(draftPrice * draftBoxSize))
+                                  : "—"
+                              }
+                              value={draft.boxPrice}
+                              onChange={(e) =>
+                                updateDraft({ boxPrice: e.target.value })
+                              }
+                            />
+                          </label>
+                        </div>
+                        {draftBoxSize >= 1 && (
+                          <div className="derive-row">
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              onClick={deriveBoxCostFromPiece}
+                            >
+                              حساب شراء الصندوق من القطعة
+                            </button>
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              onClick={deriveBoxPriceFromPiece}
+                            >
+                              حساب بيع الصندوق من القطعة
+                            </button>
+                          </div>
+                        )}
+                        {draftBoxMargin && draftEffBoxCost && draftEffBoxPrice && (
+                          <MarginCard
+                            label={`هامش ربح الصندوق (×${draftBoxSize})`}
+                            margin={draftBoxMargin}
+                            derivedNote={
+                              draftEffBoxCost.derived || draftEffBoxPrice.derived
+                                ? "مشتق تلقائياً من سعر القطعة"
+                                : undefined
+                            }
+                          />
+                        )}
+                      </div>
+                    ) : (
+                      <label>
+                        {draftIsWeight
+                          ? "الوزن المتوفر بالمخزون (كجم)"
+                          : "الكمية المتوفرة بالمخزون (قطعة)"}
+                        <input
+                          type="number"
+                          min="0"
+                          step={draftIsWeight ? "0.001" : "1"}
+                          required
+                          value={draft.stock}
+                          onChange={(e) => onTotalStockChange(e.target.value)}
+                        />
+                        {draftIsWeight && (
+                          <small>
+                            يدعم حتى 3 خانات عشرية (مثال: 0.250 كجم = 250 جم)
+                          </small>
+                        )}
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                {wizardStep === 3 && (
+                  <div className="wizard-panel">
+                    <small>
+                      هذه الخطوة اختيارية — اترك حقول التنبيه فارغة لاستخدام
+                      الإعدادات العامة تلقائياً.
+                    </small>
+                    <label>
+                      تاريخ الصلاحية (اختياري)
+                      <input
+                        type="date"
+                        value={draft.expiryDate}
+                        onChange={(e) =>
+                          updateDraft({ expiryDate: e.target.value })
                         }
                       />
-                    ) : (
-                      <div className="margin-box is-flat">
-                        <small>أدخل عدد القطع داخل الصندوق لحساب ربحه تلقائياً</small>
-                      </div>
+                    </label>
+                    <div className="grid-2">
+                      <label>
+                        {draftIsWeight
+                          ? "حد تنبيه الرصيد (كجم)"
+                          : "حد تنبيه الرصيد (قطعة)"}
+                        <input
+                          type="number"
+                          min="0"
+                          step={draftIsWeight ? "0.001" : "1"}
+                          placeholder={`عام (${thresholds.lowStockThreshold})`}
+                          value={draft.minStock}
+                          onChange={(e) =>
+                            updateDraft({ minStock: e.target.value })
+                          }
+                        />
+                      </label>
+                      <label>
+                        أيام التنبيه قبل انتهاء الصلاحية
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          placeholder={`عام (${thresholds.expiryAlertDays})`}
+                          value={draft.expiryAlertDays}
+                          onChange={(e) =>
+                            updateDraft({ expiryAlertDays: e.target.value })
+                          }
+                        />
+                      </label>
+                    </div>
+                    <div className="preview-pills">
+                      <span className={"status-pill is-" + draftStockAlert.level}>
+                        الرصيد: {draftStockAlert.label}
+                      </span>
+                      {draftExpiryAlert.level !== "none" && (
+                        <span
+                          className={"status-pill is-" + draftExpiryAlert.level}
+                        >
+                          الصلاحية: {draftExpiryAlert.label}
+                        </span>
+                      )}
+                    </div>
+                    {edit.id > 0 && (
+                      <button
+                        type="button"
+                        className="inline-link-btn unit-flip-link"
+                        onClick={() =>
+                          updateDraft({
+                            unit: draftIsWeight ? "piece" : "weight",
+                            useBox: false,
+                            boxSize: "",
+                            boxCost: "",
+                            boxPrice: "",
+                          })
+                        }
+                      >
+                        تغيير نوع الصنف إلى{" "}
+                        {draftIsWeight ? "قطعة / صندوق" : "بالوزن (كجم)"}
+                      </button>
                     )}
                   </div>
-                </div>
-              </div>
-            )}
-
-            <div className="dialog-section">
-              <h3>
-                <CalendarClock size={16} />
-                تاريخ الصلاحية وحدود التنبيه
-              </h3>
-              <div className="grid-3">
-                <label>
-                  تاريخ الصلاحية (اختياري)
-                  <input
-                    type="date"
-                    value={draft.expiryDate}
-                    onChange={(e) =>
-                      updateDraft({ expiryDate: e.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  حد تنبيه الرصيد (قطعة)
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    placeholder={`عام (${thresholds.lowStockThreshold})`}
-                    value={draft.minStock}
-                    onChange={(e) => updateDraft({ minStock: e.target.value })}
-                  />
-                </label>
-                <label>
-                  أيام تنبيه الصلاحية قبل الانتهاء
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    placeholder={`عام (${thresholds.expiryAlertDays})`}
-                    value={draft.expiryAlertDays}
-                    onChange={(e) =>
-                      updateDraft({ expiryAlertDays: e.target.value })
-                    }
-                  />
-                </label>
-              </div>
-              <div className="preview-pills">
-                <span className={"status-pill is-" + draftStockAlert.level}>
-                  الرصيد: {draftStockAlert.label}
-                </span>
-                {draftExpiryAlert.level !== "none" && (
-                  <span className={"status-pill is-" + draftExpiryAlert.level}>
-                    الصلاحية: {draftExpiryAlert.label}
-                  </span>
                 )}
-                <small>
-                  ترك الحدين فارغَين يجعل الصنف يعتمد على الإعداد العام من
-                  الإعدادات أو شاشة المخزون.
-                </small>
-              </div>
-            </div>
 
-            <div className="dialog-footer">
-              <button type="submit" className="primary">
-                حفظ التغييرات
-              </button>
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => set(null)}
-              >
-                إلغاء
-              </button>
-            </div>
+                <div className="dialog-footer wizard-footer">
+                  {wizardStep > 1 ? (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() =>
+                        setWizardStep((wizardStep - 1) as 1 | 2 | 3)
+                      }
+                    >
+                      السابق
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => set(null)}
+                    >
+                      إلغاء
+                    </button>
+                  )}
+
+                  {edit.id > 0 && wizardStep < 3 && (
+                    <button
+                      type="button"
+                      className="secondary green-outline"
+                      onClick={submit}
+                    >
+                      حفظ التعديلات
+                    </button>
+                  )}
+
+                  {wizardStep < 3 ? (
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() =>
+                        goToWizardStep((wizardStep + 1) as 1 | 2 | 3)
+                      }
+                    >
+                      التالي:{" "}
+                      {wizardStep === 1 ? "السعر والمخزون" : "الصلاحية والتنبيهات"}
+                    </button>
+                  ) : (
+                    <button type="submit" className="primary">
+                      <Check size={17} />
+                      {edit.id ? "حفظ التغييرات" : "حفظ وإضافة المنتج"}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </form>
         </div>
       )}

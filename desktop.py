@@ -17,6 +17,25 @@ def digest(pin, salt):
     return hashlib.pbkdf2_hmac('sha256', pin.encode(), salt, 600000)
 
 
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _round_qty(v):
+    r = round(float(v), 3)
+    return int(r) if r == int(r) else r
+
+
+def _qty_milli(v):
+    return round(float(v) * 1000)
+
+
+def _line_cents(price, qty):
+    price_cents = round(float(price) * 100)
+    qty_milli = _qty_milli(qty)
+    return (price_cents * qty_milli + 500) // 1000
+
+
 class StoreAPI:
     def __init__(self, path):
         self._path = path
@@ -136,10 +155,23 @@ class StoreAPI:
         for line in sale['items']:
             p = products.pop(line['id'], None)
             qty = line['qty']
-            if p is None or type(qty) is not int or not 0 < qty <= p['stock'] or line != dict(p, qty=qty):
+            if p is None or line != dict(p, qty=qty):
                 return False
-            p['stock'] -= qty
-            subtotal += round(p['price'] * 100) * qty
+            if p.get('unit') == 'weight':
+                if not _is_num(qty) or qty <= 0 or qty != qty:
+                    return False
+                qty_m = _qty_milli(qty)
+                if abs(float(qty) * 1000 - qty_m) > 1e-5:
+                    return False
+                stock_m = _qty_milli(p['stock'])
+                if qty_m <= 0 or qty_m > stock_m:
+                    return False
+                p['stock'] = _round_qty((stock_m - qty_m) / 1000)
+            else:
+                if type(qty) is not int or not 0 < qty <= p['stock']:
+                    return False
+                p['stock'] -= qty
+            subtotal += _line_cents(p['price'], qty)
         if not (0 <= sale['discount'] <= subtotal/100 and sale['paid'] >= sale['total'] and sale['method'] in ('نقدي', 'بطاقة', 'مقسم')):
             return False
         total_cents = round(sale['total'] * 100)
@@ -168,7 +200,7 @@ class StoreAPI:
             product_id = payload.get('productId')
             qty = payload.get('qty')
             reason = str(payload.get('reason') or 'ترجيع زبون').strip() or 'ترجيع زبون'
-            if type(sale_id) is not int or type(product_id) is not int or type(qty) is not int or qty <= 0:
+            if type(sale_id) is not int or type(product_id) is not int or not _is_num(qty) or qty <= 0 or qty != qty:
                 return {'ok': False, 'error': 'كمية أو معرّف الصنف غير صالح'}
             try:
                 db.execute('BEGIN IMMEDIATE')
@@ -194,15 +226,36 @@ class StoreAPI:
                     return {'ok': False, 'error': 'انتهت مدة الترجيع (24 ساعة)'}
                 items = sale.get('items', [])
                 line = next((it for it in items if it.get('id') == product_id), None)
-                if not line or qty > line.get('qty', 0):
+                if not line:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الصنف غير موجود في الفاتورة'}
+                is_weight = line.get('unit') == 'weight'
+                if is_weight:
+                    qty_m = _qty_milli(qty)
+                    if abs(float(qty) * 1000 - qty_m) > 1e-5 or qty_m <= 0:
+                        db.rollback()
+                        return {'ok': False, 'error': 'أدخل وزناً صحيحاً (حتى 3 خانات عشرية)'}
+                    qty_val = _round_qty(qty_m / 1000)
+                else:
+                    if type(qty) is not int or qty <= 0:
+                        db.rollback()
+                        return {'ok': False, 'error': 'كمية الصنف يجب أن تكون رقماً صحيحاً'}
+                    qty_m = qty * 1000
+                    qty_val = qty
+                line_m = _qty_milli(line.get('qty', 0))
+                if qty_m > line_m:
                     db.rollback()
                     return {'ok': False, 'error': 'الكمية المطلوبة غير متوفرة في الفاتورة'}
 
                 def cents(v):
                     return round(float(v) * 100)
 
-                old_sub = sum(cents(it['price']) * it['qty'] for it in items)
-                new_sub = old_sub - cents(line['price']) * qty
+                rem_m = max(0, line_m - qty_m)
+                old_sub = sum(_line_cents(it['price'], it['qty']) for it in items)
+                new_sub = sum(
+                    _line_cents(it['price'], rem_m / 1000) if it.get('id') == product_id else _line_cents(it['price'], it['qty'])
+                    for it in items
+                )
                 old_disc = cents(sale.get('discount', 0))
                 new_disc = min(old_disc, new_sub)
                 old_total = cents(sale['total'])
@@ -227,9 +280,8 @@ class StoreAPI:
                 new_items = []
                 for it in items:
                     if it.get('id') == product_id:
-                        rem = it['qty'] - qty
-                        if rem > 0:
-                            new_items.append(dict(it, qty=rem))
+                        if rem_m > 0:
+                            new_items.append(dict(it, qty=_round_qty(rem_m / 1000)))
                     else:
                         new_items.append(it)
 
@@ -249,7 +301,7 @@ class StoreAPI:
                     'user': self._role,
                     'productId': product_id,
                     'name': line.get('name', ''),
-                    'qty': qty,
+                    'qty': qty_val,
                     'refund': refund_cents / 100,
                     'refundCash': refund_cash_cents / 100,
                     'refundCard': refund_card_cents / 100,
@@ -271,12 +323,12 @@ class StoreAPI:
                 prod = next((p for p in state['products'] if p.get('id') == product_id), None)
                 if prod is not None:
                     old_stock = prod['stock']
-                    new_stock = old_stock + qty
+                    new_stock = _round_qty((_qty_milli(old_stock) + qty_m) / 1000)
                     prod['stock'] = new_stock
                     prod_name = prod.get('name', line.get('name', ''))
                 else:
                     old_stock = 0
-                    new_stock = qty
+                    new_stock = qty_val
                     prod_name = line.get('name', '')
 
                 inv_tag = '#' + str(sale_id).zfill(5)

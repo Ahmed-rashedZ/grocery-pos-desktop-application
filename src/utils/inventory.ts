@@ -59,6 +59,13 @@ export function cleanNonNegativeMoney(value: unknown): number | undefined {
   return Number.isFinite(n) && n >= 0 ? round2(n) : undefined;
 }
 
+export function cleanNonNegativeQty(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === "") return undefined;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return Math.round((n + Number.EPSILON) * 1000) / 1000;
+}
+
 export function getStoreThresholds(store: Pick<Store, "lowStockThreshold" | "expiryAlertDays">) {
   return {
     lowStockThreshold:
@@ -99,6 +106,10 @@ export function migrateStore(
             c.name.trim(),
         )
       : fallback.categories,
+    scaleConfig:
+      raw.scaleConfig && typeof raw.scaleConfig === "object"
+        ? raw.scaleConfig
+        : fallback.scaleConfig,
   };
 }
 
@@ -231,16 +242,17 @@ export function getEffectiveExpiryAlertDays(
 }
 
 export function getStockAlert(
-  p: Pick<Product, "stock" | "minStock">,
+  p: Pick<Product, "stock" | "minStock" | "unit">,
   store: Pick<Store, "lowStockThreshold" | "expiryAlertDays">,
 ): StockAlert {
   const threshold = getEffectiveMinStock(p, store);
   const stock = Number.isFinite(p.stock) ? p.stock : 0;
+  const unitSuffix = p.unit === "weight" ? " كجم" : "";
   if (stock <= 0) {
     return { level: "out", threshold, label: "نفد المخزون" };
   }
   if (stock <= threshold) {
-    return { level: "low", threshold, label: `منخفض (≤ ${threshold})` };
+    return { level: "low", threshold, label: `منخفض (≤ ${threshold}${unitSuffix})` };
   }
   return { level: "ok", threshold, label: "متوفر" };
 }

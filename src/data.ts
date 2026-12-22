@@ -54,6 +54,14 @@ export const pics = import.meta.glob("./items/*.webp", {
   eager: true,
   import: "default",
 }) as Record<string, string>;
+export type ScaleBarcodeConfig = {
+  enabled: boolean;
+  prefix: string;
+  codeLength: number;
+  weightStart: number;
+  weightLength: number;
+  divisor: number;
+};
 export type Product = {
   id: number;
   name: string;
@@ -65,6 +73,7 @@ export type Product = {
   pic: string;
   hidden?: boolean;
   quick?: boolean;
+  unit?: "piece" | "weight";
   boxSize?: number;
   boxCost?: number;
   boxPrice?: number;
@@ -130,6 +139,7 @@ export type Store = {
   }[];
   expenses?: Expense[];
   categories?: Category[];
+  scaleConfig?: ScaleBarcodeConfig;
   name: string;
   width: number;
   auto: boolean;
@@ -163,7 +173,7 @@ const rows: [
   [13, "معجون طماطم", 4, 4, 8, false, 12, 210],
   [15, "كرواسون", 3, 2, 15, true, undefined, 1],
   [16, "سكر 1 كجم", 4, 5, 42, false, 10, 500],
-  [17, "تفاح أخضر", 6, 2, 26, true, undefined, 6],
+  [17, "تفاح أخضر", 6, 6.5, 18.5, true, undefined, 6],
 ];
 export const demo: Store = {
   name: "codex",
@@ -172,6 +182,14 @@ export const demo: Store = {
   lowStockThreshold: DEFAULT_LOW_STOCK_THRESHOLD,
   expiryAlertDays: DEFAULT_EXPIRY_ALERT_DAYS,
   categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+  scaleConfig: {
+    enabled: false,
+    prefix: "20,21",
+    codeLength: 5,
+    weightStart: 8,
+    weightLength: 5,
+    divisor: 1000,
+  },
   sales: [],
   moves: [],
   expenses: [
@@ -196,6 +214,7 @@ export const demo: Store = {
   products: rows.map(
     ([pic, name, cat, price, stock, quick, boxSize, expiryDays], i) => {
       const cost = round2(price * 0.8);
+      const isWeightDemo = pic === 17;
       return {
         id: i + 1,
         name,
@@ -205,8 +224,9 @@ export const demo: Store = {
         stock,
         cost,
         pic: String(pic),
+        ...(isWeightDemo ? { unit: "weight" as const } : {}),
         ...(quick ? { quick: true } : {}),
-        ...(boxSize
+        ...(boxSize && !isWeightDemo
           ? {
               boxSize,
               boxCost: round2(cost * boxSize),

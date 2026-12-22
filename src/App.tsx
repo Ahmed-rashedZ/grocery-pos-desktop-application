@@ -39,6 +39,7 @@ import {
   Wallet,
   Eye,
   EyeOff,
+  Scale,
 } from "lucide-react";
 import {
   demo,
@@ -73,6 +74,17 @@ import {
   getSalePaymentSplit,
   validateSplitPayment,
 } from "./utils/sales";
+import {
+  calcLineTotal,
+  findProductByScaleCode,
+  formatQty,
+  getScaleConfig,
+  isWeighted,
+  milliToQty,
+  parseScaleBarcode,
+  qtyToMilli,
+  roundQty,
+} from "./utils/weight";
 import Manager from "./Manager";
 const tabs = [
   "نقطة البيع",
@@ -189,7 +201,7 @@ export default function App() {
     items = products
       .filter((p) => cart[p.id])
       .map((p) => ({ ...p, qty: cart[p.id] })),
-    sum = round(items.reduce((s, p) => s + p.price * p.qty, 0)),
+    sum = round(items.reduce((s, p) => s + calcLineTotal(p.price, p.qty), 0)),
     total = round(sum - Math.min(sum, discount)),
     term = q.trim(),
     visible = products.filter(
@@ -198,30 +210,50 @@ export default function App() {
         (!term || p.name.includes(term) || (p.code && p.code.includes(term))),
     ),
     activeItem = items.find((p) => p.id === selectedId) ?? items[0] ?? null,
-    effectiveBox = activeItem
-      ? boxOverrides[activeItem.id] ?? activeItem.boxSize ?? 0
+    activeWeighted = isWeighted(activeItem),
+    effectiveBox =
+      activeItem && !activeWeighted
+        ? boxOverrides[activeItem.id] ?? activeItem.boxSize ?? 0
+        : 0,
+    enteredNum = padBuffer
+      ? activeWeighted
+        ? roundQty(parseFloat(padBuffer) || 0)
+        : parseInt(padBuffer, 10)
       : 0,
-    enteredNum = padBuffer ? parseInt(padBuffer, 10) : 0,
-    modeReady = entryMode === "piece" || effectiveBox >= 1,
+    modeReady = activeWeighted
+      ? true
+      : entryMode === "piece" || effectiveBox >= 1,
     computedTarget = activeItem
       ? padBuffer
-        ? entryMode === "box"
-          ? enteredNum * effectiveBox
-          : enteredNum
+        ? activeWeighted
+          ? enteredNum
+          : entryMode === "box"
+            ? enteredNum * effectiveBox
+            : enteredNum
         : 0
       : 0,
     computedDelta = activeItem
-      ? entryMode === "box"
-        ? (padBuffer ? enteredNum : 1) * effectiveBox
-        : padBuffer
+      ? activeWeighted
+        ? padBuffer && enteredNum > 0
           ? enteredNum
-          : 1
+          : 0.25
+        : entryMode === "box"
+          ? (padBuffer ? enteredNum : 1) * effectiveBox
+          : padBuffer
+            ? enteredNum
+            : 1
       : 0,
     overStock = Boolean(
-      activeItem && padBuffer && modeReady && computedTarget > activeItem.stock,
+      activeItem &&
+        padBuffer &&
+        modeReady &&
+        qtyToMilli(computedTarget) > qtyToMilli(activeItem.stock),
     ),
     canRemoveDelta = Boolean(
-      activeItem && modeReady && computedDelta > 0 && activeItem.qty >= computedDelta,
+      activeItem &&
+        modeReady &&
+        qtyToMilli(computedDelta) > 0 &&
+        qtyToMilli(activeItem.qty) >= qtyToMilli(computedDelta),
     ),
     deltaUnits = padBuffer ? enteredNum : 1;
   useEffect(() => {
@@ -264,32 +296,47 @@ export default function App() {
       wait(false);
     }
   }
-  function add(p: Product, d = 1) {
-    if (d > 0) {
+  function add(p: Product, d?: number) {
+    const weighted = isWeighted(p);
+    const delta =
+      d !== undefined
+        ? d
+        : weighted
+          ? Math.min(1, p.stock)
+          : 1;
+    if (delta > 0) {
       if (activeItem?.id !== p.id) {
         setEntryMode("piece");
         setPickingBox(false);
       }
       setSelectedId(p.id);
       setPadBuffer("");
-    } else if (d < 0 && (cart[p.id] || 0) + d <= 0 && activeItem?.id === p.id) {
+    } else if (
+      delta < 0 &&
+      qtyToMilli((cart[p.id] || 0) + delta) <= 0 &&
+      activeItem?.id === p.id
+    ) {
       setSelectedId(null);
       setPadBuffer("");
       setEntryMode("piece");
       setPickingBox(false);
     }
     setCart((c) => {
-      const n = (c[p.id] || 0) + d;
-      if (n > p.stock) {
-        queueMicrotask(() => notify("الكمية المتوفرة: " + p.stock));
+      const curMilli = qtyToMilli(c[p.id] || 0);
+      const nextMilli = curMilli + qtyToMilli(delta);
+      const stockMilli = qtyToMilli(p.stock);
+      if (nextMilli > stockMilli) {
+        queueMicrotask(() =>
+          notify("الكمية المتوفرة: " + formatQty(p.stock, p.unit)),
+        );
         return c;
       }
-      if (n <= 0) {
+      if (nextMilli <= 0) {
         const next = { ...c };
         delete next[p.id];
         return next;
       }
-      return { ...c, [p.id]: n };
+      return { ...c, [p.id]: milliToQty(nextMilli) };
     });
   }
   function selectLine(id: number) {
@@ -301,18 +348,21 @@ export default function App() {
     }
   }
   function setLineQty(p: Product, targetQty: number) {
-    if (targetQty <= 0) {
-      notify("أدخل كمية 1 أو أكثر");
+    const targetMilli = qtyToMilli(targetQty);
+    const stockMilli = qtyToMilli(p.stock);
+    if (targetMilli <= 0) {
+      notify(isWeighted(p) ? "أدخل وزناً أكبر من صفر" : "أدخل كمية 1 أو أكثر");
       return false;
     }
-    if (targetQty > p.stock) {
-      notify("الكمية المتوفرة: " + p.stock);
+    if (targetMilli > stockMilli) {
+      notify("الكمية المتوفرة: " + formatQty(p.stock, p.unit));
       return false;
     }
-    setCart((c) => ({ ...c, [p.id]: targetQty }));
+    setCart((c) => ({ ...c, [p.id]: milliToQty(targetMilli) }));
     return true;
   }
   function switchMode(mode: "piece" | "box") {
+    if (activeWeighted) return;
     setEntryMode(mode);
     setPadBuffer("");
     if (mode === "box" && activeItem && !(boxOverrides[activeItem.id] ?? activeItem.boxSize)) {
@@ -332,6 +382,20 @@ export default function App() {
   }
   function pressDigit(digit: string) {
     if (!activeItem) return;
+    if (activeWeighted) {
+      setPadBuffer((b) => {
+        if (digit === ".") {
+          if (b.includes(".")) return b;
+          return b ? b + "." : "0.";
+        }
+        if (b === "0") return digit;
+        const dotIdx = b.indexOf(".");
+        if (dotIdx !== -1 && b.length - dotIdx - 1 >= 3) return b;
+        if (b.length >= 7) return b;
+        return b + digit;
+      });
+      return;
+    }
     if (entryMode === "box" && effectiveBox < 1) {
       setPickingBox(true);
       notify("حدد عدد القطع في الصندوق أولاً");
@@ -343,8 +407,27 @@ export default function App() {
       return b + digit;
     });
   }
+  function applyQuickWeight(kg: number) {
+    if (!activeItem || !activeWeighted) return;
+    if (setLineQty(activeItem, kg)) {
+      setPadBuffer("");
+      notify(
+        `${activeItem.name}: ${formatQty(kg, "weight")} (${money(calcLineTotal(activeItem.price, kg))})`,
+      );
+    }
+  }
   function applyPad() {
     if (!activeItem) return;
+    if (activeWeighted) {
+      if (!padBuffer) return;
+      if (setLineQty(activeItem, computedTarget)) {
+        notify(
+          `${activeItem.name}: ${formatQty(computedTarget, "weight")} (${money(calcLineTotal(activeItem.price, computedTarget))})`,
+        );
+        setPadBuffer("");
+      }
+      return;
+    }
     if (entryMode === "box" && effectiveBox < 1) {
       setPickingBox(true);
       return notify("حدد عدد القطع في الصندوق أولاً");
@@ -373,14 +456,16 @@ export default function App() {
   }
   function incrementPad() {
     if (!activeItem) return;
-    if (entryMode === "box" && effectiveBox < 1) {
+    if (!activeWeighted && entryMode === "box" && effectiveBox < 1) {
       setPickingBox(true);
       return notify("حدد عدد القطع في الصندوق أولاً");
     }
-    if (computedDelta <= 0) return notify("أدخل كمية 1 أو أكثر");
-    const nextQty = activeItem.qty + computedDelta;
+    if (qtyToMilli(computedDelta) <= 0) return notify("أدخل كمية أكبر من صفر");
+    const nextQty = milliToQty(qtyToMilli(activeItem.qty) + qtyToMilli(computedDelta));
     if (setLineQty(activeItem, nextQty)) {
-      if (entryMode === "box") {
+      if (activeWeighted) {
+        notify(`+${formatQty(computedDelta, "weight")}`);
+      } else if (entryMode === "box") {
         notify(
           `تمت إضافة ${deltaUnits} صندوق (+${computedDelta} قطعة)`,
         );
@@ -390,25 +475,30 @@ export default function App() {
   }
   function decrementPad() {
     if (!activeItem) return;
-    if (entryMode === "box" && effectiveBox < 1) {
+    if (!activeWeighted && entryMode === "box" && effectiveBox < 1) {
       setPickingBox(true);
       return notify("حدد عدد القطع في الصندوق أولاً");
     }
-    if (computedDelta <= 0) return notify("أدخل كمية 1 أو أكثر");
-    if (activeItem.qty < computedDelta) {
+    if (qtyToMilli(computedDelta) <= 0) return notify("أدخل كمية أكبر من صفر");
+    if (qtyToMilli(activeItem.qty) < qtyToMilli(computedDelta)) {
       return notify(
-        entryMode === "box"
-          ? `الموجود (${activeItem.qty}) أقل من ${deltaUnits} صندوق (${computedDelta} قطعة)`
-          : `الكمية الموجودة: ${activeItem.qty}`,
+        activeWeighted
+          ? `الوزن الموجود: ${formatQty(activeItem.qty, "weight")}`
+          : entryMode === "box"
+            ? `الموجود (${activeItem.qty}) أقل من ${deltaUnits} صندوق (${computedDelta} قطعة)`
+            : `الكمية الموجودة: ${activeItem.qty}`,
       );
     }
-    const nextQty = activeItem.qty - computedDelta;
-    if (nextQty === 0) {
+    const nextMilli = qtyToMilli(activeItem.qty) - qtyToMilli(computedDelta);
+    if (nextMilli <= 0) {
       removeLine(activeItem);
       return;
     }
+    const nextQty = milliToQty(nextMilli);
     if (setLineQty(activeItem, nextQty)) {
-      if (entryMode === "box") {
+      if (activeWeighted) {
+        notify(`−${formatQty(computedDelta, "weight")}`);
+      } else if (entryMode === "box") {
         notify(
           `تم حذف ${deltaUnits} صندوق (-${computedDelta} قطعة)`,
         );
@@ -424,7 +514,27 @@ export default function App() {
       add(p);
       filter(0);
       search("");
-    } else notify("الباركود غير مسجل");
+      return;
+    }
+    const scaleCfg = getScaleConfig(db);
+    if (scaleCfg.enabled) {
+      const parsed = parseScaleBarcode(trimmed, scaleCfg);
+      if (parsed) {
+        const match = findProductByScaleCode(products, parsed.itemCode);
+        if (match) {
+          add(match, parsed.weightKg);
+          filter(0);
+          search("");
+          notify(
+            `ميزان: ${match.name} (${formatQty(parsed.weightKg, "weight")})`,
+          );
+          return;
+        }
+        notify(`كود الصنف من الميزان غير مسجل (${parsed.itemCode})`);
+        return;
+      }
+    }
+    notify("الباركود غير مسجل");
   }
   function checkout() {
     if (!items.length) return;
@@ -497,7 +607,9 @@ export default function App() {
     const matches = findReturnableSales(db.sales, p.id);
     if (matches.length === 1) {
       setReturnSaleId(matches[0].sale.id);
-      setReturnQty(1);
+      setReturnQty(
+        isWeighted(p) ? Math.min(0.25, matches[0].qtyInSale) : 1,
+      );
     } else {
       setReturnSaleId(null);
       setReturnQty(1);
@@ -505,6 +617,8 @@ export default function App() {
   }
   async function confirmReturn() {
     if (!returnProductId || !returnSaleId || lock.current) return;
+    const retProd = db.products.find((p) => p.id === returnProductId);
+    const retLabel = formatQty(returnQty, retProd?.unit);
     lock.current = true;
     wait(true);
     try {
@@ -519,9 +633,7 @@ export default function App() {
           return notify(res?.error || "تعذّر تنفيذ عملية الترجيع");
         }
         setDb(migrateStore(res.state, demo));
-        notify(
-          `تم ترجيع ${returnQty} قطعة • استرجاع ${money(res.refund)}`,
-        );
+        notify(`تم ترجيع ${retLabel} • استرجاع ${money(res.refund)}`);
         show("");
       } else {
         const res = applyReturnToStore(db, {
@@ -534,9 +646,7 @@ export default function App() {
         if (!res.ok) return notify(res.error);
         localStorage.setItem("zad-store", JSON.stringify(res.store));
         setDb(res.store);
-        notify(
-          `تم ترجيع ${returnQty} قطعة • استرجاع ${money(res.refund)}`,
-        );
+        notify(`تم ترجيع ${retLabel} • استرجاع ${money(res.refund)}`);
         show("");
       }
     } catch {
@@ -635,7 +745,9 @@ export default function App() {
         sales: [s, ...db.sales],
         products: db.products.map((p) => ({
           ...p,
-          stock: p.stock - (cart[p.id] || 0),
+          stock: cart[p.id]
+            ? milliToQty(qtyToMilli(p.stock) - qtyToMilli(cart[p.id]))
+            : p.stock,
         })),
       })
     ) {
@@ -788,7 +900,9 @@ export default function App() {
                         <div className="pad-item-row">
                           <div className="pad-item-title">
                             <strong>{activeItem.name}</strong>
-                            <small>المتاح: {activeItem.stock}</small>
+                            <small>
+                              المتاح: {formatQty(activeItem.stock, activeItem.unit)}
+                            </small>
                           </div>
                           <button
                             type="button"
@@ -803,16 +917,22 @@ export default function App() {
                         </div>
                         <div className="pad-readout">
                           <b className={overStock ? "red" : ""}>
-                            {padBuffer
-                              ? enteredNum
-                              : entryMode === "piece"
-                                ? activeItem.qty
-                                : effectiveBox >= 1
-                                  ? Math.floor(activeItem.qty / effectiveBox)
-                                  : 0}
+                            {activeWeighted
+                              ? padBuffer || formatQty(activeItem.qty, "weight", false)
+                              : padBuffer
+                                ? enteredNum
+                                : entryMode === "piece"
+                                  ? activeItem.qty
+                                  : effectiveBox >= 1
+                                    ? Math.floor(activeItem.qty / effectiveBox)
+                                    : 0}
                           </b>
                           <span>
-                            {entryMode === "box" ? "صندوق" : "قطعة"}
+                            {activeWeighted
+                              ? "كجم"
+                              : entryMode === "box"
+                                ? "صندوق"
+                                : "قطعة"}
                           </span>
                         </div>
                         <div
@@ -820,7 +940,15 @@ export default function App() {
                             "pad-formula" + (overStock ? " red" : "")
                           }
                         >
-                          {entryMode === "box" ? (
+                          {activeWeighted ? (
+                            <span>
+                              {padBuffer
+                                ? overStock
+                                  ? `${formatQty(computedTarget, "weight")} (تجاوز الرصيد)`
+                                  : `${formatQty(computedTarget, "weight")} × ${activeItem.price.toFixed(2)} = ${money(calcLineTotal(activeItem.price, computedTarget))}`
+                                : `الحالي: ${formatQty(activeItem.qty, "weight")} • ${money(activeItem.price)}/كجم`}
+                            </span>
+                          ) : entryMode === "box" ? (
                             effectiveBox >= 1 ? (
                               <>
                                 <span>
@@ -864,29 +992,50 @@ export default function App() {
                       </div>
                     )}
                   </div>
-                  <div className="pad-modes">
-                    <button
-                      type="button"
-                      disabled={!activeItem}
-                      className={entryMode === "piece" ? "active" : ""}
-                      onClick={() => switchMode("piece")}
-                    >
-                      <Layers size={16} />
-                      <span>قطاعي (قطع)</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!activeItem}
-                      className={entryMode === "box" ? "active" : ""}
-                      onClick={() => switchMode("box")}
-                    >
-                      <Box size={16} />
-                      <span>
-                        صندوق{effectiveBox >= 1 ? ` ×${effectiveBox}` : ""}
-                      </span>
-                    </button>
-                  </div>
-                  {pickingBox && activeItem ? (
+                  {activeWeighted ? (
+                    <div className="weight-shortcuts">
+                      {[0.25, 0.5, 1].map((w) => (
+                        <button
+                          key={w}
+                          type="button"
+                          onClick={() => applyQuickWeight(w)}
+                        >
+                          {w} كجم
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="pad-clear-mini"
+                        onClick={() => setPadBuffer("")}
+                      >
+                        مسح
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="pad-modes">
+                      <button
+                        type="button"
+                        disabled={!activeItem}
+                        className={entryMode === "piece" ? "active" : ""}
+                        onClick={() => switchMode("piece")}
+                      >
+                        <Layers size={16} />
+                        <span>قطاعي (قطع)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!activeItem}
+                        className={entryMode === "box" ? "active" : ""}
+                        onClick={() => switchMode("box")}
+                      >
+                        <Box size={16} />
+                        <span>
+                          صندوق{effectiveBox >= 1 ? ` ×${effectiveBox}` : ""}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                  {pickingBox && activeItem && !activeWeighted ? (
                     <div className="box-picker">
                       <small>عدد القطع في الصندوق الواحد:</small>
                       <div className="box-presets">
@@ -945,14 +1094,25 @@ export default function App() {
                           </button>
                         ),
                       )}
-                      <button
-                        type="button"
-                        className="pad-clear"
-                        disabled={!activeItem}
-                        onClick={() => setPadBuffer("")}
-                      >
-                        مسح
-                      </button>
+                      {activeWeighted ? (
+                        <button
+                          type="button"
+                          className="pad-dot"
+                          disabled={!activeItem}
+                          onClick={() => pressDigit(".")}
+                        >
+                          .
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="pad-clear"
+                          disabled={!activeItem}
+                          onClick={() => setPadBuffer("")}
+                        >
+                          مسح
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={!activeItem}
@@ -975,16 +1135,26 @@ export default function App() {
                     <button
                       type="button"
                       className="primary pad-apply"
-                      disabled={!activeItem || !padBuffer || !modeReady || overStock}
+                      disabled={
+                        !activeItem ||
+                        !padBuffer ||
+                        !modeReady ||
+                        overStock ||
+                        (activeWeighted && qtyToMilli(computedTarget) <= 0)
+                      }
                       onClick={applyPad}
                     >
                       <Check size={17} />
                       <span>
                         {padBuffer && modeReady
-                          ? entryMode === "box"
-                            ? `تعيين ${enteredNum} صندوق (${computedTarget} ق)`
-                            : `تعيين (${computedTarget} قطعة)`
-                          : "تطبيق الكمية"}
+                          ? activeWeighted
+                            ? `تعيين (${formatQty(computedTarget, "weight")})`
+                            : entryMode === "box"
+                              ? `تعيين ${enteredNum} صندوق (${computedTarget} ق)`
+                              : `تعيين (${computedTarget} قطعة)`
+                          : activeWeighted
+                            ? "تطبيق الوزن"
+                            : "تطبيق الكمية"}
                       </span>
                     </button>
                     <div className="pad-step-row">
@@ -993,21 +1163,25 @@ export default function App() {
                         className="secondary pad-plus"
                         disabled={!activeItem || !modeReady}
                         title={
-                          entryMode === "box"
-                            ? "إضافة صندوق كامل فوق الكمية الحالية"
-                            : "إضافة فوق الكمية الحالية"
+                          activeWeighted
+                            ? "زيادة الوزن فوق الحالي"
+                            : entryMode === "box"
+                              ? "إضافة صندوق كامل فوق الكمية الحالية"
+                              : "إضافة فوق الكمية الحالية"
                         }
                         onClick={incrementPad}
                       >
                         <Plus size={16} />
                         <span>
-                          {!modeReady
-                            ? "إضافة"
-                            : entryMode === "box"
-                              ? deltaUnits === 1
-                                ? `صندوق (${computedDelta})`
-                                : `${deltaUnits} صندوق (${computedDelta})`
-                              : `${computedDelta} قطعة`}
+                          {activeWeighted
+                            ? `${roundQty(computedDelta)} كجم`
+                            : !modeReady
+                              ? "إضافة"
+                              : entryMode === "box"
+                                ? deltaUnits === 1
+                                  ? `صندوق (${computedDelta})`
+                                  : `${deltaUnits} صندوق (${computedDelta})`
+                                : `${computedDelta} قطعة`}
                         </span>
                       </button>
                       <button
@@ -1015,21 +1189,25 @@ export default function App() {
                         className="secondary pad-minus"
                         disabled={!canRemoveDelta}
                         title={
-                          entryMode === "box"
-                            ? "حذف صندوق كامل من الكمية الحالية"
-                            : "طرح من الكمية الحالية"
+                          activeWeighted
+                            ? "طرح الوزن من الحالي"
+                            : entryMode === "box"
+                              ? "حذف صندوق كامل من الكمية الحالية"
+                              : "طرح من الكمية الحالية"
                         }
                         onClick={decrementPad}
                       >
                         <Minus size={16} />
                         <span>
-                          {!modeReady
-                            ? "حذف"
-                            : entryMode === "box"
-                              ? deltaUnits === 1
-                                ? `صندوق (${computedDelta})`
-                                : `${deltaUnits} صندوق (${computedDelta})`
-                              : `${computedDelta} قطعة`}
+                          {activeWeighted
+                            ? `${roundQty(computedDelta)} كجم`
+                            : !modeReady
+                              ? "حذف"
+                              : entryMode === "box"
+                                ? deltaUnits === 1
+                                  ? `صندوق (${computedDelta})`
+                                  : `${deltaUnits} صندوق (${computedDelta})`
+                                : `${computedDelta} قطعة`}
                         </span>
                       </button>
                     </div>
@@ -1038,8 +1216,10 @@ export default function App() {
                 <div className="lines">
                   {items.map((p) => {
                     const isSelected = activeItem?.id === p.id;
-                    const pBox = boxOverrides[p.id] ?? p.boxSize;
-                    const bText = boxSummary(p.qty, p.price, pBox);
+                    const weighted = isWeighted(p);
+                    const pBox = !weighted ? boxOverrides[p.id] ?? p.boxSize : undefined;
+                    const bText = !weighted ? boxSummary(p.qty, p.price, pBox) : "";
+                    const step = weighted ? 0.25 : 1;
                     return (
                       <div
                         className={"line" + (isSelected ? " selected-line" : "")}
@@ -1056,7 +1236,15 @@ export default function App() {
                           <div className="line-info">
                             <strong>{p.name}</strong>
                             <small>
-                              <span>{money(p.price)}</span>
+                              <span>
+                                {weighted ? `${money(p.price)} / كجم` : money(p.price)}
+                              </span>
+                              {weighted && (
+                                <em className="weight-chip">
+                                  <Scale size={11} />
+                                  وزن
+                                </em>
+                              )}
                               {bText && <em className="box-chip">{bText}</em>}
                             </small>
                           </div>
@@ -1065,8 +1253,8 @@ export default function App() {
                           <div className="quantity">
                             <button
                               type="button"
-                              aria-label="زيادة قطعة"
-                              onClick={() => add(p)}
+                              aria-label={weighted ? "زيادة 0.25 كجم" : "زيادة قطعة"}
+                              onClick={() => add(p, step)}
                             >
                               <Plus />
                             </button>
@@ -1075,17 +1263,17 @@ export default function App() {
                               className="qty-val"
                               onClick={() => selectLine(p.id)}
                             >
-                              {p.qty}
+                              {weighted ? formatQty(p.qty, "weight", false) : p.qty}
                             </button>
                             <button
                               type="button"
-                              aria-label="إنقاص قطعة"
-                              onClick={() => add(p, -1)}
+                              aria-label={weighted ? "إنقاص 0.25 كجم" : "إنقاص قطعة"}
+                              onClick={() => add(p, -step)}
                             >
                               <Minus />
                             </button>
                           </div>
-                          <b>{money(p.price * p.qty)}</b>
+                          <b>{money(calcLineTotal(p.price, p.qty))}</b>
                           <button
                             type="button"
                             className="line-delete"
@@ -1285,15 +1473,22 @@ export default function App() {
                       disabled={!p.stock}
                       onClick={() => add(p)}
                     >
-                      {(p.quick || (p.boxSize && p.boxSize > 1)) && (
+                      {(p.quick || (p.boxSize && p.boxSize > 1) || isWeighted(p)) && (
                         <div className="card-badges">
                           {p.quick && (
                             <span className="badge-star" title="صنف سريع">
                               <Star size={12} fill="currentColor" />
                             </span>
                           )}
-                          {p.boxSize && p.boxSize > 1 && (
-                            <span className="badge-box">×{p.boxSize}</span>
+                          {isWeighted(p) ? (
+                            <span className="badge-weight" title="صنف بالوزن (كجم)">
+                              كجم
+                            </span>
+                          ) : (
+                            p.boxSize &&
+                            p.boxSize > 1 && (
+                              <span className="badge-box">×{p.boxSize}</span>
+                            )
                           )}
                         </div>
                       )}
@@ -1325,7 +1520,8 @@ export default function App() {
                         <b>
                           {p.stock ? (
                             <>
-                              {p.price.toFixed(2)} <small>د.ل</small>
+                              {p.price.toFixed(2)}{" "}
+                              <small>{isWeighted(p) ? "د.ل/كجم" : "د.ل"}</small>
                             </>
                           ) : (
                             "نفد المخزون"
@@ -1792,7 +1988,10 @@ export default function App() {
                     <div className="return-results">
                       <div className="return-selected-bar">
                         <strong>{selectedProd.name}</strong>
-                        <small>الرصيد الحالي: {selectedProd.stock} قطعة</small>
+                        <small>
+                          الرصيد الحالي:{" "}
+                          {formatQty(selectedProd.stock, selectedProd.unit)}
+                        </small>
                         <button
                           type="button"
                           className="mini-btn"
@@ -1822,7 +2021,11 @@ export default function App() {
                               }
                               onClick={() => {
                                 setReturnSaleId(m.sale.id);
-                                setReturnQty(1);
+                                setReturnQty(
+                                  isWeighted(selectedProd)
+                                    ? Math.min(0.25, m.qtyInSale)
+                                    : 1,
+                                );
                               }}
                             >
                               <div>
@@ -1832,7 +2035,10 @@ export default function App() {
                                 <small dir="ltr">{dateText(m.sale.date)}</small>
                               </div>
                               <div>
-                                <small>الكمية بالفاتورة: {m.qtyInSale}</small>
+                                <small>
+                                  الكمية بالفاتورة:{" "}
+                                  {formatQty(m.qtyInSale, selectedProd.unit)}
+                                </small>
                                 <small>
                                   {formatPaymentLabel(m.sale)}
                                 </small>
@@ -1846,32 +2052,78 @@ export default function App() {
                       {selectedMatch && refundPreview && (
                         <div className="return-confirm-box">
                           <div className="return-qty-row">
-                            <span>الكمية المرجعة:</span>
-                            <div className="quantity">
-                              <button
-                                type="button"
-                                disabled={returnQty >= selectedMatch.qtyInSale}
-                                onClick={() =>
-                                  setReturnQty((v) =>
-                                    Math.min(selectedMatch.qtyInSale, v + 1),
-                                  )
-                                }
-                              >
-                                <Plus />
-                              </button>
-                              <span className="qty-val-static">
-                                {returnQty}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={returnQty <= 1}
-                                onClick={() =>
-                                  setReturnQty((v) => Math.max(1, v - 1))
-                                }
-                              >
-                                <Minus />
-                              </button>
-                            </div>
+                            <span>
+                              {isWeighted(selectedProd)
+                                ? "الوزن المرجع (كجم):"
+                                : "الكمية المرجعة:"}
+                            </span>
+                            {isWeighted(selectedProd) ? (
+                              <div className="return-weight-ctrl">
+                                <input
+                                  type="number"
+                                  min="0.001"
+                                  max={selectedMatch.qtyInSale}
+                                  step="0.001"
+                                  value={returnQty}
+                                  onChange={(e) => {
+                                    const val = roundQty(Number(e.target.value));
+                                    setReturnQty(
+                                      Math.min(
+                                        selectedMatch.qtyInSale,
+                                        Math.max(0, val),
+                                      ),
+                                    );
+                                  }}
+                                />
+                                {[0.25, 0.5, 1]
+                                  .filter((w) => w <= selectedMatch.qtyInSale)
+                                  .map((w) => (
+                                    <button
+                                      key={w}
+                                      type="button"
+                                      className="mini-btn"
+                                      onClick={() => setReturnQty(w)}
+                                    >
+                                      {w}
+                                    </button>
+                                  ))}
+                                <button
+                                  type="button"
+                                  className="mini-btn"
+                                  onClick={() =>
+                                    setReturnQty(selectedMatch.qtyInSale)
+                                  }
+                                >
+                                  الكل
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="quantity">
+                                <button
+                                  type="button"
+                                  disabled={returnQty >= selectedMatch.qtyInSale}
+                                  onClick={() =>
+                                    setReturnQty((v) =>
+                                      Math.min(selectedMatch.qtyInSale, v + 1),
+                                    )
+                                  }
+                                >
+                                  <Plus />
+                                </button>
+                                <span className="qty-val-static">
+                                  {returnQty}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={returnQty <= 1}
+                                  onClick={() =>
+                                    setReturnQty((v) => Math.max(1, v - 1))
+                                  }
+                                >
+                                  <Minus />
+                                </button>
+                              </div>
+                            )}
                             <select
                               value={returnReason}
                               onChange={(e) => setReturnReason(e.target.value)}
@@ -1901,17 +2153,26 @@ export default function App() {
                             </div>
                             <div>
                               <small>الرصيد بعد الإرجاع</small>
-                              <b>{selectedProd.stock + returnQty} قطعة</b>
+                              <b>
+                                {formatQty(
+                                  milliToQty(
+                                    qtyToMilli(selectedProd.stock) +
+                                      qtyToMilli(returnQty),
+                                  ),
+                                  selectedProd.unit,
+                                )}
+                              </b>
                             </div>
                           </div>
                           <button
                             type="button"
                             className="primary danger"
-                            disabled={busy}
+                            disabled={busy || qtyToMilli(returnQty) <= 0}
                             onClick={confirmReturn}
                           >
                             <RotateCcw size={18} />
-                            تأكيد الترجيع وإرجاع {returnQty} قطعة للمخزون
+                            تأكيد الترجيع وإرجاع{" "}
+                            {formatQty(returnQty, selectedProd.unit)} للمخزون
                           </button>
                         </div>
                       )}
@@ -1935,9 +2196,12 @@ export default function App() {
                     {receipt.items.map((p) => (
                       <div key={p.id}>
                         <span>
-                          {p.name} × {p.qty}
+                          {p.name} ×{" "}
+                          {isWeighted(p)
+                            ? formatQty(p.qty, "weight")
+                            : p.qty}
                         </span>
-                        {money(p.price * p.qty)}
+                        {money(calcLineTotal(p.price, p.qty))}
                       </div>
                     ))}
                     <hr />
@@ -1970,14 +2234,22 @@ export default function App() {
                         <p>
                           <strong>المرتجعات</strong>
                         </p>
-                        {receipt.returns.map((r, i) => (
-                          <div key={i}>
-                            <span>
-                              {r.name} × {r.qty}
-                            </span>
-                            <span>−{money(r.refund)}</span>
-                          </div>
-                        ))}
+                        {receipt.returns.map((r, i) => {
+                          const rProd = db.products.find(
+                            (p) => p.id === r.productId,
+                          );
+                          return (
+                            <div key={i}>
+                              <span>
+                                {r.name} ×{" "}
+                                {isWeighted(rProd)
+                                  ? formatQty(r.qty, "weight")
+                                  : r.qty}
+                              </span>
+                              <span>−{money(r.refund)}</span>
+                            </div>
+                          );
+                        })}
                       </>
                     )}
                     <p>شكرًا لزيارتكم</p>
