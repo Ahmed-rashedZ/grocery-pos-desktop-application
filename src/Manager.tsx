@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Store,
+  STORE_STORAGE_KEY,
   Product,
   Sale,
   Expense,
@@ -678,7 +679,7 @@ export default function Manager({
         const now = new Date();
         const pad = (n: number) => String(n).padStart(2, "0");
         const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-        const fileName = `Zad-${stamp}.json`;
+        const fileName = `NIVO-${stamp}.json`;
         const blob = new Blob([JSON.stringify(db, null, 2)], {
           type: "application/json",
         });
@@ -779,9 +780,9 @@ export default function Manager({
         notify("تمت استعادة قاعدة البيانات وإعادة تحميل البيانات بنجاح");
         setRestorePreview(null);
       } else if (restorePreview.demoStore) {
-        localStorage.setItem("zad-pre-restore-backup", JSON.stringify(db));
+        localStorage.setItem("nivo-pre-restore-backup", JSON.stringify(db));
         localStorage.setItem(
-          "zad-store",
+          STORE_STORAGE_KEY,
           JSON.stringify(restorePreview.demoStore),
         );
         onRestore(restorePreview.demoStore);
@@ -1590,7 +1591,7 @@ export default function Manager({
             {!desktop && (
               <a
                 className="secondary flex items-center justify-center min-h-12"
-                href="./ZadPOS.zip"
+                href="./NIVO.zip"
                 download
               >
                 تنزيل مشروع ويندوز (ZIP)

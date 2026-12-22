@@ -147,6 +147,46 @@ header {
   flex: none;
 }
 
+.brand span.brand-logo {
+  background: transparent;
+  box-shadow: 0 3px 10px rgba(0, 137, 97, 0.22);
+}
+
+.nivo-wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.nivo-wordmark-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1;
+}
+
+.nivo-wordmark-text strong {
+  font-size: 26px;
+  font-weight: 850;
+  letter-spacing: 0.08em;
+  color: var(--green);
+}
+
+.nivo-wordmark-text span {
+  margin-top: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  color: var(--muted);
+}
+
+.login-brand {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 12px;
+  border-bottom: 1px solid var(--edge);
+  margin-bottom: 4px;
+}
+
 nav {
   gap: 0.45vw;
   color: #586473;

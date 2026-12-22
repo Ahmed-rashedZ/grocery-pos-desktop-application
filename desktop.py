@@ -438,7 +438,7 @@ class StoreAPI:
         except (sqlite3.DatabaseError, json.JSONDecodeError, OSError, ValueError):
             return {'ok': False, 'error': 'الملف المختار ليس نسخة احتياطية صالحة لقاعدة البيانات'}
 
-    def _create_auto_backup(self, prefix='Zad'):
+    def _create_auto_backup(self, prefix='NIVO'):
         folder = Path.home() / 'Documents'
         folder.mkdir(exist_ok=True)
         stamp = time.strftime('%Y%m%d-%H%M%S')
@@ -454,7 +454,7 @@ class StoreAPI:
             try:
                 folder = Path.home() / 'Documents'
                 folder.mkdir(exist_ok=True)
-                default_name = time.strftime('Zad-%Y%m%d-%H%M%S.sqlite')
+                default_name = time.strftime('NIVO-%Y%m%d-%H%M%S.sqlite')
                 dest_path = None
                 if target_path:
                     dest_path = Path(target_path)
@@ -533,7 +533,7 @@ class StoreAPI:
             if source_path.resolve() == Path(self._path).resolve():
                 return {'ok': False, 'error': 'لا يمكن استعادة نفس ملف قاعدة البيانات النشط'}
             try:
-                safety = self._create_auto_backup(prefix='Zad-pre-restore')
+                safety = self._create_auto_backup(prefix='NIVO-pre-restore')
             except Exception as exc:
                 return {'ok': False, 'error': 'فشل أخذ النسخة الاحتياطية التلقائية قبل الاستبدال: ' + str(exc)}
             try:
@@ -559,12 +559,23 @@ class StoreAPI:
 
 
 if __name__ == '__main__':
+    import shutil
     import webview
-    folder = Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'ZadPOS'
+    base_dir = Path(os.environ.get('LOCALAPPDATA', Path.home()))
+    folder = base_dir / 'NIVO'
+    legacy_folder = base_dir / 'ZadPOS'
     folder.mkdir(parents=True, exist_ok=True)
-    app = StoreAPI(folder / 'store.sqlite')
+    db_path = folder / 'store.sqlite'
+    legacy_db = legacy_folder / 'store.sqlite'
+    if not db_path.exists() and legacy_db.exists():
+        try:
+            with closing(sqlite3.connect(str(legacy_db))) as src, closing(sqlite3.connect(str(db_path))) as dest:
+                src.backup(dest)
+        except Exception:
+            shutil.copy2(legacy_db, db_path)
+    app = StoreAPI(db_path)
     markup = (Path(__file__).parent / 'dist' / 'index.html').read_text(encoding='utf8')
-    markup = markup.replace('<head>', '<head><script>window.__ZAD_DESKTOP__=true</script>', 1)
-    win = webview.create_window('codex | المبيعات والمخزون', html=markup, js_api=app, width=1440, height=900, min_size=(1000, 700), maximized=True)
+    markup = markup.replace('<head>', '<head><script>window.__NIVO_DESKTOP__=true</script>', 1)
+    win = webview.create_window('NIVO | منظومة المبيعات والمخزون', html=markup, js_api=app, width=1440, height=900, min_size=(1000, 700), maximized=True)
     app.set_window(win)
     webview.start(gui='edgechromium', private_mode=False, storage_path=str(folder / 'WebView'))

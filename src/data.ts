@@ -248,11 +248,19 @@ export const dateText = (s: string) =>
     timeStyle: "short",
   });
 export const invoice = (n: number) => "#" + String(n).padStart(5, "0");
-export const desktop = Boolean((window as any).__ZAD_DESKTOP__);
+export const desktop = Boolean((window as any).__NIVO_DESKTOP__);
 export const api = () => (window as any).pywebview.api;
+export const STORE_STORAGE_KEY = "nivo-store";
 export const initial = (): Store => {
   try {
-    const parsed = JSON.parse(localStorage.getItem("zad-store") || "null");
+    const raw =
+      localStorage.getItem(STORE_STORAGE_KEY) ||
+      localStorage.getItem("zad-store") ||
+      "null";
+    const parsed = JSON.parse(raw);
+    if (parsed && !localStorage.getItem(STORE_STORAGE_KEY)) {
+      localStorage.setItem(STORE_STORAGE_KEY, raw);
+    }
     return parsed ? migrateStore(parsed, demo) : demo;
   } catch {
     return demo;

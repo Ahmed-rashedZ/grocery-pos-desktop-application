@@ -25,7 +25,6 @@ import {
   Clock3,
   LayoutGrid,
   List,
-  ShoppingBag,
   UserRound,
   Star,
   Box,
@@ -42,6 +41,7 @@ import {
   Scale,
 } from "lucide-react";
 import {
+  STORE_STORAGE_KEY,
   demo,
   initial,
   api,
@@ -86,6 +86,7 @@ import {
   roundQty,
 } from "./utils/weight";
 import Manager from "./Manager";
+import { NivoMark, NivoWordmark } from "./NivoLogo";
 const tabs = [
   "نقطة البيع",
   "المبيعات",
@@ -103,10 +104,14 @@ const navItems: { index: number; Icon: typeof Monitor }[] = [
   { index: 6, Icon: Wallet },
   { index: 4, Icon: ChartColumn },
 ];
-const DEMO_PINS_KEY = "zad-demo-pins";
+const DEMO_PINS_KEY = "nivo-demo-pins";
 export function getDemoPins(): Record<string, string> {
   try {
-    const raw = JSON.parse(localStorage.getItem(DEMO_PINS_KEY) || "null");
+    const raw = JSON.parse(
+      localStorage.getItem(DEMO_PINS_KEY) ||
+        localStorage.getItem("zad-demo-pins") ||
+        "null",
+    );
     if (raw && typeof raw === "object") {
       return {
         أدمن: typeof raw["أدمن"] === "string" ? raw["أدمن"] : "1234",
@@ -142,10 +147,14 @@ function boxSummary(qty: number, price: number, boxSize?: number) {
     ? `${boxes} صندوق + ${rem} ق • الصندوق ${boxSize} ق (${boxPrice})`
     : `${boxes} صندوق • الصندوق ${boxSize} ق (${boxPrice})`;
 }
-const HELD_STORAGE_KEY = "zad-held-invoices";
+const HELD_STORAGE_KEY = "nivo-held-invoices";
 function loadHeld(): HeldInvoice[] {
   try {
-    const raw = JSON.parse(localStorage.getItem(HELD_STORAGE_KEY) || "[]");
+    const raw = JSON.parse(
+      localStorage.getItem(HELD_STORAGE_KEY) ||
+        localStorage.getItem("zad-held-invoices") ||
+        "[]",
+    );
     return Array.isArray(raw) ? raw : [];
   } catch {
     return [];
@@ -257,7 +266,10 @@ export default function App() {
     ),
     deltaUnits = padBuffer ? enteredNum : 1;
   useEffect(() => {
-    document.title = `${shopName} | منظومة المبيعات والمخزون`;
+    document.title =
+      shopName === "NIVO"
+        ? "NIVO | منظومة المبيعات والمخزون"
+        : `${shopName} | NIVO`;
   }, [shopName]);
   function notify(t: string) {
     say(t);
@@ -285,7 +297,7 @@ export default function App() {
     try {
       if (desktop) {
         if (!(await api().save(next))) throw Error();
-      } else localStorage.setItem("zad-store", JSON.stringify(next));
+      } else localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(next));
       setDb(next);
       return true;
     } catch {
@@ -644,7 +656,7 @@ export default function App() {
           reason: returnReason,
         });
         if (!res.ok) return notify(res.error);
-        localStorage.setItem("zad-store", JSON.stringify(res.store));
+        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
         notify(`تم ترجيع ${retLabel} • استرجاع ${money(res.refund)}`);
         show("");
@@ -840,9 +852,9 @@ export default function App() {
             <ChevronDown size={16} />
           </button>
         </div>
-        <div className="brand" title={shopName}>
-          <span>
-            <ShoppingBag size={24} strokeWidth={2.3} />
+        <div className="brand" title={`${shopName} — NIVO`}>
+          <span className="brand-logo">
+            <NivoMark size={40} />
           </span>
           <strong dir="auto">{shopName}</strong>
         </div>
@@ -1584,6 +1596,9 @@ export default function App() {
                   login(e.currentTarget);
                 }}
               >
+                <div className="login-brand">
+                  <NivoWordmark size={46} />
+                </div>
                 {modal === "إعداد الحسابات" ? (
                   <p>
                     أنشئ كلمة مرور مختلفة لكل حساب (4 خانات على الأقل — يمكنك
