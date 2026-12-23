@@ -258,12 +258,15 @@ class StoreAPI:
             rows = db.execute(
                 'SELECT id, name FROM cashiers WHERE enabled=1 ORDER BY id ASC'
             ).fetchall()
-            return [
-                {'type': 'admin', 'id': 'admin', 'name': ADMIN},
-                {'type': 'legacy_cashier', 'id': 'cashier', 'name': CASHIER},
-            ] + [
+            named = [
                 {'type': 'cashier', 'id': r[0], 'name': r[1]}
                 for r in rows
+            ]
+            legacy_label = f'{CASHIER} (عام)' if named else CASHIER
+            return [
+                {'type': 'admin', 'id': 'admin', 'name': ADMIN},
+                *named,
+                {'type': 'legacy_cashier', 'id': 'cashier', 'name': legacy_label},
             ]
 
     def _read_cashiers(self, db):
@@ -1958,6 +1961,8 @@ class StoreAPI:
             pay_method = str(payload.get('paymentMethod') or 'cash')
             record_expense = bool(payload.get('recordAsExpense', True))
             note = str(payload.get('note') or '').strip()
+            raw_sup_total = payload.get('supplierTotal')
+            sup_total = round(float(raw_sup_total) * 100) / 100 if (_is_num(raw_sup_total) and float(raw_sup_total) > 0) else None
             if not supplier_name:
                 return {'ok': False, 'error': 'أدخل اسم المورد أو محل الجملة'}
             if not isinstance(raw_items, list) or not raw_items:
@@ -2073,6 +2078,8 @@ class StoreAPI:
                 }
                 if supplier_phone:
                     inv['supplierPhone'] = supplier_phone
+                if sup_total is not None:
+                    inv['supplierTotal'] = sup_total
                 if note:
                     inv['note'] = note
                 state['purchases'] = [inv] + purchases
@@ -2137,6 +2144,8 @@ class StoreAPI:
             inv_date = str(payload.get('date') or '')
             raw_items = payload.get('items') or []
             note = str(payload.get('note') or '').strip()
+            raw_sup_total = payload.get('supplierTotal')
+            sup_total = round(float(raw_sup_total) * 100) / 100 if (_is_num(raw_sup_total) and float(raw_sup_total) > 0) else None
             if type(purchase_id) is not int:
                 return {'ok': False, 'error': 'معرّف الفاتورة غير صالح'}
             if not supplier_name:
@@ -2230,6 +2239,10 @@ class StoreAPI:
                     old_inv['supplierPhone'] = supplier_phone
                 else:
                     old_inv.pop('supplierPhone', None)
+                if sup_total is not None:
+                    old_inv['supplierTotal'] = sup_total
+                else:
+                    old_inv.pop('supplierTotal', None)
                 if note:
                     old_inv['note'] = note
                 else:

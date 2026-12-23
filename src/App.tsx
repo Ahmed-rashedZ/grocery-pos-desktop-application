@@ -58,7 +58,6 @@ import {
   Product,
   HeldInvoice,
   QUICK_CAT,
-  getCategoryIcon,
   getStoreCategories,
   money,
   round,
@@ -146,8 +145,8 @@ export function getDemoPins(): Record<string, string> {
   try {
     const raw = JSON.parse(
       localStorage.getItem(DEMO_PINS_KEY) ||
-        localStorage.getItem("zad-demo-pins") ||
-        "null",
+      localStorage.getItem("zad-demo-pins") ||
+      "null",
     );
     if (raw && typeof raw === "object") {
       return {
@@ -189,8 +188,8 @@ function loadHeld(): HeldInvoice[] {
   try {
     const raw = JSON.parse(
       localStorage.getItem(HELD_STORAGE_KEY) ||
-        localStorage.getItem("zad-held-invoices") ||
-        "[]",
+      localStorage.getItem("zad-held-invoices") ||
+      "[]",
     );
     return Array.isArray(raw) ? raw : [];
   } catch {
@@ -293,29 +292,29 @@ export default function App() {
     closingShift =
       (closingShiftId
         ? (db.shifts ?? []).find(
-            (s) => s.id === closingShiftId && s.status === "open",
-          ) ?? null
+          (s) => s.id === closingShiftId && s.status === "open",
+        ) ?? null
         : null) ??
       myOpenShift ??
       (admin ? anyOpenShift : null),
     isForceClosing = Boolean(
       closingShift &&
-        admin &&
-        closingShift.id !== myOpenShift?.id &&
-        (closingShift.user !== user ||
-          (closingShift.cashierName &&
-            closingShift.cashierName !== (actorName || user))),
+      admin &&
+      closingShift.id !== myOpenShift?.id &&
+      (closingShift.user !== user ||
+        (closingShift.cashierName &&
+          closingShift.cashierName !== (actorName || user))),
     ),
     shiftIsStale = isShiftFromPreviousDay(
       myOpenShift ?? (admin ? anyOpenShift : null),
     ),
     activeShiftMetrics = closingShift
       ? calcShiftMetrics(
-          closingShift,
-          db.sales,
-          db.expenses ?? [],
-          db.debtPayments ?? [],
-        )
+        closingShift,
+        db.sales,
+        db.expenses ?? [],
+        db.debtPayments ?? [],
+      )
       : null,
     debtSummaries = getCustomerDebtSummaries(
       db.customers,
@@ -369,15 +368,15 @@ export default function App() {
       : 0,
     overStock = Boolean(
       activeItem &&
-        padBuffer &&
-        modeReady &&
-        qtyToMilli(computedTarget) > qtyToMilli(activeItem.stock),
+      padBuffer &&
+      modeReady &&
+      qtyToMilli(computedTarget) > qtyToMilli(activeItem.stock),
     ),
     canRemoveDelta = Boolean(
       activeItem &&
-        modeReady &&
-        qtyToMilli(computedDelta) > 0 &&
-        qtyToMilli(activeItem.qty) >= qtyToMilli(computedDelta),
+      modeReady &&
+      qtyToMilli(computedDelta) > 0 &&
+      qtyToMilli(activeItem.qty) >= qtyToMilli(computedDelta),
     ),
     deltaUnits = padBuffer ? enteredNum : 1;
   useEffect(() => {
@@ -422,12 +421,51 @@ export default function App() {
     if (extras.length) {
       setLoginAccounts([
         { type: "admin", id: "admin", name: "أدمن" },
-        { type: "legacy_cashier", id: "cashier", name: "كاشير" },
         ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
+        { type: "legacy_cashier", id: "cashier", name: "كاشير (عام)" },
       ]);
     }
     return () => clearInterval(id);
   }, []);
+  async function refreshLoginAccounts(keepSelection = false) {
+    if (desktop) {
+      try {
+        const list = await api().list_login_accounts();
+        if (Array.isArray(list) && list.length) {
+          setLoginAccounts(list);
+          if (!keepSelection) {
+            setSelectedAccountKey(`${list[0].type}:${list[0].id}`);
+          } else {
+            const exists = list.some(
+              (a: { type: string; id: string | number }) =>
+                `${a.type}:${a.id}` === selectedAccountKey,
+            );
+            if (!exists) setSelectedAccountKey(`${list[0].type}:${list[0].id}`);
+          }
+        }
+      } catch (err) {
+        console.error("list_login_accounts failed:", err);
+      }
+      return;
+    }
+    const extras = loadDemoCashiers().filter((c) => c.enabled);
+    const list = [
+      { type: "admin", id: "admin", name: "أدمن" },
+      ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
+      {
+        type: "legacy_cashier",
+        id: "cashier",
+        name: extras.length ? "كاشير (عام)" : "كاشير",
+      },
+    ];
+    setLoginAccounts(list);
+    if (!keepSelection) setSelectedAccountKey(`${list[0].type}:${list[0].id}`);
+  }
+  useEffect(() => {
+    if (!user && modal === "تسجيل الدخول") {
+      refreshLoginAccounts(true);
+    }
+  }, [user, modal]);
   async function save(next: Store) {
     if (lock.current) return false;
     lock.current = true;
@@ -1174,12 +1212,10 @@ export default function App() {
         customerId: cust.id,
         customerName: cust.name,
         creditPaid: 0,
-        ...(activeShift
-          ? {
-              shiftId: activeShift.id,
-              cashierName: getShiftCashierLabel(activeShift),
-            }
-          : {}),
+        cashierName: activeShift
+          ? getShiftCashierLabel(activeShift)
+          : actorName || user,
+        ...(activeShift ? { shiftId: activeShift.id } : {}),
       };
       if (lock.current) return;
       lock.current = true;
@@ -1252,12 +1288,10 @@ export default function App() {
       cashPaid,
       cardPaid,
       cashReceived,
-      ...(activeShift
-        ? {
-            shiftId: activeShift.id,
-            cashierName: getShiftCashierLabel(activeShift),
-          }
-        : {}),
+      cashierName: activeShift
+        ? getShiftCashierLabel(activeShift)
+        : actorName || user,
+      ...(activeShift ? { shiftId: activeShift.id } : {}),
     };
     if (method !== "آجل" && s.paid < total) return;
     if (
@@ -1515,7 +1549,7 @@ export default function App() {
             <i>
               <UserRound />
             </i>
-            {user}
+            {actorName || user}
             <ChevronDown size={16} />
           </button>
         </div>
@@ -2104,43 +2138,29 @@ export default function App() {
                     search("");
                   }}
                 >
-                  <Star
-                    size={18}
-                    fill={cat === QUICK_CAT ? "currentColor" : "none"}
-                  />
                   سريع
                 </button>
-                {(() => {
-                  const AllIcon = getCategoryIcon(0);
-                  return (
-                    <button
-                      className={cat === 0 ? "active" : ""}
-                      onClick={() => {
-                        filter(0);
-                        search("");
-                      }}
-                    >
-                      <AllIcon />
-                      الكل
-                    </button>
-                  );
-                })()}
-                {getStoreCategories(db).map((c) => {
-                  const Icon = getCategoryIcon(c.id);
-                  return (
-                    <button
-                      key={c.id}
-                      className={cat === c.id ? "active" : ""}
-                      onClick={() => {
-                        filter(c.id);
-                        search("");
-                      }}
-                    >
-                      <Icon />
-                      {c.name}
-                    </button>
-                  );
-                })}
+                <button
+                  className={cat === 0 ? "active" : ""}
+                  onClick={() => {
+                    filter(0);
+                    search("");
+                  }}
+                >
+                  الكل
+                </button>
+                {getStoreCategories(db).map((c) => (
+                  <button
+                    key={c.id}
+                    className={cat === c.id ? "active" : ""}
+                    onClick={() => {
+                      filter(c.id);
+                      search("");
+                    }}
+                  >
+                    {c.name}
+                  </button>
+                ))}
               </div>
               <div className={"products " + (list ? "rows" : "")} key={cat + q}>
                 {visible.map((p) => {
@@ -2257,7 +2277,8 @@ export default function App() {
         ) : (
           <Manager
             key={page}
-            {...{ db, page, admin, user, save, notify, openReceipt }}
+            {...{ db, page, admin, save, notify, openReceipt }}
+            user={actorName || user}
             onRequestCloseShift={(sh) => openCloseShiftModal(sh)}
             onRestore={(next) => {
               setDb(migrateStore(next, demo));
@@ -2366,13 +2387,14 @@ export default function App() {
                 {modal === "تسجيل الدخول" && (
                   <button
                     type="button"
-                    className="inline-link-btn"
+                    className="forgot-pin-btn"
                     onClick={() => {
                       setRecoveryErr("");
                       show("استعادة رمز الأدمن");
                     }}
                   >
-                    <KeyRound size={14} /> نسيت رمز الأدمن؟ الاستعادة بمفتاح الأمان
+                    <KeyRound size={18} />
+                    <span>نسيت رمز الأدمن؟ الاستعادة بمفتاح الأمان</span>
                   </button>
                 )}
               </form>
@@ -2459,7 +2481,7 @@ export default function App() {
             {modal === "الحساب" && (
               <>
                 <p>
-                  {shopName} • {user}
+                  {shopName} • {actorName || user}
                 </p>
                 <button
                   className="secondary"
@@ -2467,7 +2489,9 @@ export default function App() {
                     if (desktop) await api().logout();
                     clear();
                     setUser("");
+                    setActorName("");
                     go(0);
+                    await refreshLoginAccounts(false);
                     show("تسجيل الدخول");
                   }}
                 >
@@ -2684,7 +2708,14 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div className="shift-expected-box">
+                      <div
+                        className={
+                          "shift-expected-box" +
+                          (activeShiftMetrics.expectedCash < -0.004
+                            ? " is-negative"
+                            : "")
+                        }
+                      >
                         <span>النقد المتوقع في الدرج</span>
                         <b>{money(activeShiftMetrics.expectedCash)}</b>
                         <small>
@@ -2796,7 +2827,14 @@ export default function App() {
                         handleCloseShift();
                       }}
                     >
-                      <div className="shift-expected-compact">
+                      <div
+                        className={
+                          "shift-expected-compact" +
+                          (activeShiftMetrics.expectedCash < -0.004
+                            ? " is-negative"
+                            : "")
+                        }
+                      >
                         <div>
                           <small>
                             وردية #{closingShift.id} •{" "}
@@ -3293,7 +3331,7 @@ export default function App() {
                               !Number.isFinite(Number(creditInitialPaid)) ||
                               Number(creditInitialPaid) < 0 ||
                               Math.round(Number(creditInitialPaid) * 100) >
-                                Math.round(total * 100)))
+                              Math.round(total * 100)))
                         }
                         className="primary"
                       >
@@ -3389,10 +3427,10 @@ export default function App() {
               const rTerm = returnQuery.trim();
               const searchMatches = rTerm
                 ? db.products.filter(
-                    (p) =>
-                      p.name.includes(rTerm) ||
-                      (p.code && p.code.includes(rTerm)),
-                  )
+                  (p) =>
+                    p.name.includes(rTerm) ||
+                    (p.code && p.code.includes(rTerm)),
+                )
                 : [];
               const selectedProd = returnProductId
                 ? db.products.find((p) => p.id === returnProductId) || null
@@ -3405,10 +3443,10 @@ export default function App() {
               const refundPreview =
                 selectedMatch && returnProductId
                   ? computeRefundBreakdown(
-                      selectedMatch.sale,
-                      returnProductId,
-                      Math.min(returnQty, selectedMatch.qtyInSale),
-                    )
+                    selectedMatch.sale,
+                    returnProductId,
+                    Math.min(returnQty, selectedMatch.qtyInSale),
+                  )
                   : null;
               return (
                 <div className="return-modal">
@@ -3665,7 +3703,7 @@ export default function App() {
                                 {formatQty(
                                   milliToQty(
                                     qtyToMilli(selectedProd.stock) +
-                                      qtyToMilli(returnQty),
+                                    qtyToMilli(returnQty),
                                   ),
                                   selectedProd.unit,
                                 )}
@@ -3699,7 +3737,7 @@ export default function App() {
                       {receipt.voided ? "فاتورة ملغاة" : "فاتورة بيع"}{" "}
                       <bdi>{invoice(receipt.id)}</bdi>
                     </p>
-                    <bdi>{dateText(receipt.date)}</bdi> • {receipt.user}
+                    <bdi>{dateText(receipt.date)}</bdi> • {receipt.cashierName || receipt.user}
                     <hr />
                     {receipt.items.map((p) => (
                       <div key={p.id}>

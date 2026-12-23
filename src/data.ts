@@ -1,15 +1,5 @@
 /// <reference types="vite/client" />
 import {
-  LayoutGrid,
-  CupSoda,
-  Milk,
-  Croissant,
-  Wheat,
-  Candy,
-  Apple,
-  Tag,
-} from "lucide-react";
-import {
   DEFAULT_EXPIRY_ALERT_DAYS,
   DEFAULT_LOW_STOCK_THRESHOLD,
   migrateStore,
@@ -29,16 +19,6 @@ export const DEFAULT_CATEGORIES: Category[] = [
   { id: 5, name: "تسالي" },
   { id: 6, name: "فواكه" },
 ];
-const CATEGORY_ICON_MAP: Record<number, typeof LayoutGrid> = {
-  0: LayoutGrid,
-  1: CupSoda,
-  2: Milk,
-  3: Croissant,
-  4: Wheat,
-  5: Candy,
-  6: Apple,
-};
-export const getCategoryIcon = (id: number) => CATEGORY_ICON_MAP[id] || Tag;
 export const getStoreCategories = (store: Pick<Store, "categories">): Category[] =>
   Array.isArray(store.categories) ? store.categories : DEFAULT_CATEGORIES;
 export const getCategoryName = (
@@ -213,6 +193,7 @@ export type PurchaseInvoice = {
   date: string;
   items: PurchaseItem[];
   total: number;
+  supplierTotal?: number;
   paid: number;
   cashPaid?: number;
   cardPaid?: number;

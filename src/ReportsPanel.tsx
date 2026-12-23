@@ -18,7 +18,10 @@ import {
   localDayISO,
 } from "./utils/expenses";
 import { getCustomerDebtSummaries, getTotalDebtTotals } from "./utils/debts";
-import { summarizePurchasesInRange } from "./utils/purchases";
+import {
+  getPurchaseReconciliation,
+  summarizePurchasesInRange,
+} from "./utils/purchases";
 import { formatPaymentLabel } from "./utils/sales";
 import {
   calcShiftMetrics,
@@ -811,35 +814,53 @@ export default function ReportsPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {purchaseSummary.items.map((inv) => (
-                      <tr key={inv.id}>
-                        <td dir="ltr">{inv.invoiceNo}</td>
-                        <td>{inv.supplierName}</td>
-                        <td dir="ltr">{inv.date}</td>
-                        <td>
-                          <b>{money(inv.total)}</b>
-                        </td>
-                        <td className="green">{money(inv.paid)}</td>
-                        <td>
-                          <span
-                            className={
-                              "status-pill " +
-                              (inv.paymentStatus === "paid"
-                                ? "is-ok"
+                    {purchaseSummary.items.map((inv) => {
+                      const rec = getPurchaseReconciliation(inv);
+                      return (
+                        <tr
+                          key={inv.id}
+                          className={rec.status === "short" ? "purchase-row-short" : undefined}
+                        >
+                          <td>
+                            <span dir="ltr">{inv.invoiceNo}</span>
+                            {rec.status === "short" && (
+                              <small className="pv2-short-pill">
+                                ناقصة (<bdi dir="ltr">-{Math.abs(rec.diff).toFixed(2)}</bdi> د.ل)
+                              </small>
+                            )}
+                            {rec.status === "over" && (
+                              <small className="pv2-over-pill">
+                                زيادة (<bdi dir="ltr">+{rec.diff.toFixed(2)}</bdi> د.ل)
+                              </small>
+                            )}
+                          </td>
+                          <td>{inv.supplierName}</td>
+                          <td dir="ltr">{inv.date}</td>
+                          <td>
+                            <b>{money(inv.total)}</b>
+                          </td>
+                          <td className="green">{money(inv.paid)}</td>
+                          <td>
+                            <span
+                              className={
+                                "status-pill " +
+                                (inv.paymentStatus === "paid"
+                                  ? "is-ok"
+                                  : inv.paymentStatus === "partial"
+                                    ? "is-soon"
+                                    : "is-expired")
+                              }
+                            >
+                              {inv.paymentStatus === "paid"
+                                ? "مدفوعة"
                                 : inv.paymentStatus === "partial"
-                                  ? "is-soon"
-                                  : "is-expired")
-                            }
-                          >
-                            {inv.paymentStatus === "paid"
-                              ? "مدفوعة"
-                              : inv.paymentStatus === "partial"
-                                ? "جزئية"
-                                : "آجلة"}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                                  ? "جزئية"
+                                  : "آجلة"}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}

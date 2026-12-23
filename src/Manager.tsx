@@ -1772,631 +1772,631 @@ export default function Manager({
             />
           ) : (
             <>
-          <div className="filters">
-            {!report && (
-              <label className="search">
-                <Search />
-                <input
-                  placeholder={
-                    page === 1
-                      ? "رقم الفاتورة"
-                      : expensesPage
-                        ? "بحث في البيان أو التصنيف أو الملاحظات"
-                        : "اسم المنتج أو الباركود"
-                  }
-                  value={q}
-                  onChange={(e) => search(e.target.value)}
-                />
-              </label>
-            )}
-            {expensesPage && (
-              <select
-                className="filter-select"
-                value={expenseCat}
-                onChange={(e) => setExpenseCat(e.target.value)}
-              >
-                <option value="الكل">كل التصنيفات</option>
-                {EXPENSE_CATEGORIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            )}
-            {(report || page === 1 || expensesPage) && (
-              <>
-                من
-                <input
-                  type="date"
-                  value={from}
-                  onChange={(e) => start(e.target.value)}
-                />
-                إلى
-                <input
-                  type="date"
-                  value={to}
-                  onChange={(e) => end(e.target.value)}
-                />
-                <button
-                  className="secondary"
-                  onClick={() => {
-                    const r = getPeriodRange("today");
-                    start(r.from);
-                    end(r.to);
-                  }}
-                >
-                  اليوم
-                </button>
-                <button
-                  className="secondary"
-                  onClick={() => {
-                    const r = getPeriodRange("month");
-                    start(r.from);
-                    end(r.to);
-                  }}
-                >
-                  هذا الشهر
-                </button>
-                <button
-                  className="secondary"
-                  onClick={() => {
-                    start("");
-                    end("");
-                  }}
-                >
-                  كل الفترات
-                </button>
-              </>
-            )}
-            {inventory &&
-              [
-                ["الكل", allActiveProducts.length],
-                ["مخزون منخفض", alerts.lowStock + alerts.outOfStock],
-                ["الصلاحية", alerts.expiringSoon + alerts.expired],
-                ["منتهي الصلاحية", alerts.expired],
-                ["سجل الجرد", db.moves.length],
-              ].map(([a, count]) => (
-                <button
-                  key={a as string}
-                  className={mode === a ? "primary" : "secondary"}
-                  onClick={() => choose(a as string)}
-                >
-                  {a}
-                  {typeof count === "number" && count > 0 && a !== "الكل" && a !== "سجل الجرد" && (
-                    <em className="filter-count">{count}</em>
-                  )}
-                </button>
-              ))}
-          </div>
-
-          {report && (
-            <>
-              <div className="metrics">
-                <div>
-                  عدد الفواتير
-                  <h2>{reportSummary.salesCount}</h2>
-                </div>
-                <div>
-                  إجمالي المبيعات
-                  <h2>{money(reportSummary.revenue)}</h2>
-                </div>
-                <div>
-                  إجمالي الربح
-                  <h2>{money(reportSummary.grossProfit)}</h2>
-                </div>
-                <div>
-                  المصروفات
-                  <h2 className="red">{money(reportSummary.expensesTotal)}</h2>
-                </div>
-                <div
-                  className={
-                    reportSummary.netProfit < 0
-                      ? "metric-net-loss"
-                      : "metric-net-gain"
-                  }
-                >
-                  صافي الربح
-                  <h2 className={reportSummary.netProfit < 0 ? "red" : "green"}>
-                    {money(reportSummary.netProfit)}
-                  </h2>
-                </div>
-                <div>
-                  مبيعات نقدية (الصندوق)
-                  <h2>{money(reportSummary.cashTotal)}</h2>
-                </div>
-                <div>
-                  مبيعات البطاقة
-                  <h2>{money(reportSummary.cardTotal)}</h2>
-                </div>
-                <div>
-                  المبيعات المحصلة فعلياً
-                  <h2 className="green">{money(reportSummary.directCollectedTotal)}</h2>
-                  {reportSummary.debtCollectedTotal > 0 && (
-                    <small>
-                      + تحصيل ديون سابقة: {money(reportSummary.debtCollectedTotal)}
-                    </small>
-                  )}
-                </div>
-                <div>
-                  مبيعات آجلة (ديون)
-                  <h2 className={reportSummary.creditOutstandingTotal > 0 ? "red" : ""}>
-                    {money(reportSummary.creditSalesTotal)}
-                  </h2>
-                  <small>
-                    متبقي غير محصّل: {money(reportSummary.creditOutstandingTotal)}
-                  </small>
-                </div>
-                {returnedSum > 0 && (
-                  <div>
-                    إجمالي المرتجعات
-                    <h2 className="red">{money(returnedSum)}</h2>
-                  </div>
+              <div className="filters">
+                {!report && (
+                  <label className="search">
+                    <Search />
+                    <input
+                      placeholder={
+                        page === 1
+                          ? "رقم الفاتورة"
+                          : expensesPage
+                            ? "بحث في البيان أو التصنيف أو الملاحظات"
+                            : "اسم المنتج أو الباركود"
+                      }
+                      value={q}
+                      onChange={(e) => search(e.target.value)}
+                    />
+                  </label>
                 )}
-              </div>
-
-              <div className="period-compare">
-                <div className="period-card">
-                  <strong>ملخص اليوم ({todayRange.from})</strong>
-                  <div className="period-stats">
-                    <span>
-                      المبيعات <b>{money(todaySummary.revenue)}</b>
-                    </span>
-                    <span>
-                      إجمالي الربح <b>{money(todaySummary.grossProfit)}</b>
-                    </span>
-                    <span>
-                      المصروفات{" "}
-                      <b className="red">{money(todaySummary.expensesTotal)}</b>
-                    </span>
-                    <span>
-                      صافي الربح{" "}
-                      <b
-                        className={
-                          todaySummary.netProfit < 0 ? "red" : "green"
-                        }
-                      >
-                        {money(todaySummary.netProfit)}
-                      </b>
-                    </span>
-                  </div>
-                </div>
-                <div className="period-card">
-                  <strong>
-                    ملخص هذا الشهر ({monthRange.from} → {monthRange.to})
-                  </strong>
-                  <div className="period-stats">
-                    <span>
-                      المبيعات <b>{money(monthSummary.revenue)}</b>
-                    </span>
-                    <span>
-                      إجمالي الربح <b>{money(monthSummary.grossProfit)}</b>
-                    </span>
-                    <span>
-                      المصروفات{" "}
-                      <b className="red">{money(monthSummary.expensesTotal)}</b>
-                    </span>
-                    <span>
-                      صافي الربح{" "}
-                      <b
-                        className={
-                          monthSummary.netProfit < 0 ? "red" : "green"
-                        }
-                      >
-                        {money(monthSummary.netProfit)}
-                      </b>
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </>
-          )}
-
-          <div className="tablebox">
-            {expensesPage ? (
-              <table>
-                <thead>
-                  <tr>
-                    <th>التاريخ</th>
-                    <th>البيان / العنوان</th>
-                    <th>التصنيف</th>
-                    <th>الملاحظات</th>
-                    <th>المبلغ</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredExpenses.map((e) => (
-                    <tr key={e.id}>
-                      <td dir="ltr">{e.date}</td>
-                      <td>
-                        <strong>{e.title}</strong>
-                      </td>
-                      <td>
-                        <span className="status-pill is-none">{e.category}</span>
-                      </td>
-                      <td>
-                        <small>{e.note || "—"}</small>
-                      </td>
-                      <td>
-                        <strong className="red">{money(e.amount)}</strong>
-                      </td>
-                      <td>
-                        <div className="flex gap-4">
-                          <button
-                            className="green"
-                            onClick={() => openEditExpense(e)}
-                          >
-                            <Pencil />
-                            تعديل
-                          </button>
-                          <button
-                            className="red"
-                            title="حذف"
-                            onClick={() => ask(e)}
-                          >
-                            <Trash2 />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            ) : report || page === 1 ? (
-              <table>
-                <thead>
-                  <tr>
-                    {[
-                      "رقم الفاتورة",
-                      "التاريخ",
-                      "المستخدم",
-                      "طريقة الدفع",
-                      "الإجمالي",
-                      "",
-                    ].map((s) => (
-                      <th key={s}>{s}</th>
+                {expensesPage && (
+                  <select
+                    className="filter-select"
+                    value={expenseCat}
+                    onChange={(e) => setExpenseCat(e.target.value)}
+                  >
+                    <option value="الكل">كل التصنيفات</option>
+                    {EXPENSE_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
                     ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {sales.map((s) => (
-                    <tr key={s.id}>
-                      <td>
-                        <bdi>{invoice(s.id)}</bdi>
-                      </td>
-                      <td dir="ltr">{dateText(s.date)}</td>
-                      <td>{s.user}</td>
-                      <td>
-                        <div className="cell-stack">
-                          <span className={s.method === "مقسم" ? "split-badge" : ""}>
-                            {s.method === "مقسم" ? formatPaymentLabel(s) : s.method}
-                          </span>
-                          {(s.returnedTotal ?? 0) > 0 && (
-                            <small className="red">
-                              مرتجع: {money(s.returnedTotal || 0)}
-                            </small>
-                          )}
-                        </div>
-                      </td>
-                      <td>{s.voided ? "ملغاة" : money(s.total)}</td>
-                      <td>
-                        <div className="flex gap-5">
-                          <button
-                            className="green"
-                            onClick={() => openReceipt(s)}
-                          >
-                            عرض الفاتورة
-                          </button>
-                          {admin && !s.voided && !report && (
-                            <button className="red" onClick={() => ask(s)}>
-                              إلغاء البيع
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
+                  </select>
+                )}
+                {(report || page === 1 || expensesPage) && (
+                  <>
+                    من
+                    <input
+                      type="date"
+                      value={from}
+                      onChange={(e) => start(e.target.value)}
+                    />
+                    إلى
+                    <input
+                      type="date"
+                      value={to}
+                      onChange={(e) => end(e.target.value)}
+                    />
+                    <button
+                      className="secondary"
+                      onClick={() => {
+                        const r = getPeriodRange("today");
+                        start(r.from);
+                        end(r.to);
+                      }}
+                    >
+                      اليوم
+                    </button>
+                    <button
+                      className="secondary"
+                      onClick={() => {
+                        const r = getPeriodRange("month");
+                        start(r.from);
+                        end(r.to);
+                      }}
+                    >
+                      هذا الشهر
+                    </button>
+                    <button
+                      className="secondary"
+                      onClick={() => {
+                        start("");
+                        end("");
+                      }}
+                    >
+                      كل الفترات
+                    </button>
+                  </>
+                )}
+                {inventory &&
+                  [
+                    ["الكل", allActiveProducts.length],
+                    ["مخزون منخفض", alerts.lowStock + alerts.outOfStock],
+                    ["الصلاحية", alerts.expiringSoon + alerts.expired],
+                    ["منتهي الصلاحية", alerts.expired],
+                    ["سجل الجرد", db.moves.length],
+                  ].map(([a, count]) => (
+                    <button
+                      key={a as string}
+                      className={mode === a ? "primary" : "secondary"}
+                      onClick={() => choose(a as string)}
+                    >
+                      {a}
+                      {typeof count === "number" && count > 0 && a !== "الكل" && a !== "سجل الجرد" && (
+                        <em className="filter-count">{count}</em>
+                      )}
+                    </button>
                   ))}
-                </tbody>
-              </table>
-            ) : mode === "سجل الجرد" ? (
-              <table>
-                <thead>
-                  <tr>
-                    <th>الصنف</th>
-                    <th>التاريخ</th>
-                    <th>قبل</th>
-                    <th>بعد</th>
-                    <th>السبب</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {db.moves
-                    .filter((m) => m.name.includes(q))
-                    .map((m, i) => (
-                      <tr key={i}>
-                        <td>{m.name}</td>
-                        <td dir="ltr">{dateText(m.date)}</td>
-                        <td>{m.from}</td>
-                        <td>{m.to}</td>
-                        <td>{m.reason}</td>
+              </div>
+
+              {report && (
+                <>
+                  <div className="metrics">
+                    <div>
+                      عدد الفواتير
+                      <h2>{reportSummary.salesCount}</h2>
+                    </div>
+                    <div>
+                      إجمالي المبيعات
+                      <h2>{money(reportSummary.revenue)}</h2>
+                    </div>
+                    <div>
+                      إجمالي الربح
+                      <h2>{money(reportSummary.grossProfit)}</h2>
+                    </div>
+                    <div>
+                      المصروفات
+                      <h2 className="red">{money(reportSummary.expensesTotal)}</h2>
+                    </div>
+                    <div
+                      className={
+                        reportSummary.netProfit < 0
+                          ? "metric-net-loss"
+                          : "metric-net-gain"
+                      }
+                    >
+                      صافي الربح
+                      <h2 className={reportSummary.netProfit < 0 ? "red" : "green"}>
+                        {money(reportSummary.netProfit)}
+                      </h2>
+                    </div>
+                    <div>
+                      مبيعات نقدية (الصندوق)
+                      <h2>{money(reportSummary.cashTotal)}</h2>
+                    </div>
+                    <div>
+                      مبيعات البطاقة
+                      <h2>{money(reportSummary.cardTotal)}</h2>
+                    </div>
+                    <div>
+                      المبيعات المحصلة فعلياً
+                      <h2 className="green">{money(reportSummary.directCollectedTotal)}</h2>
+                      {reportSummary.debtCollectedTotal > 0 && (
+                        <small>
+                          + تحصيل ديون سابقة: {money(reportSummary.debtCollectedTotal)}
+                        </small>
+                      )}
+                    </div>
+                    <div>
+                      مبيعات آجلة (ديون)
+                      <h2 className={reportSummary.creditOutstandingTotal > 0 ? "red" : ""}>
+                        {money(reportSummary.creditSalesTotal)}
+                      </h2>
+                      <small>
+                        متبقي غير محصّل: {money(reportSummary.creditOutstandingTotal)}
+                      </small>
+                    </div>
+                    {returnedSum > 0 && (
+                      <div>
+                        إجمالي المرتجعات
+                        <h2 className="red">{money(returnedSum)}</h2>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="period-compare">
+                    <div className="period-card">
+                      <strong>ملخص اليوم ({todayRange.from})</strong>
+                      <div className="period-stats">
+                        <span>
+                          المبيعات <b>{money(todaySummary.revenue)}</b>
+                        </span>
+                        <span>
+                          إجمالي الربح <b>{money(todaySummary.grossProfit)}</b>
+                        </span>
+                        <span>
+                          المصروفات{" "}
+                          <b className="red">{money(todaySummary.expensesTotal)}</b>
+                        </span>
+                        <span>
+                          صافي الربح{" "}
+                          <b
+                            className={
+                              todaySummary.netProfit < 0 ? "red" : "green"
+                            }
+                          >
+                            {money(todaySummary.netProfit)}
+                          </b>
+                        </span>
+                      </div>
+                    </div>
+                    <div className="period-card">
+                      <strong>
+                        ملخص هذا الشهر ({monthRange.from} → {monthRange.to})
+                      </strong>
+                      <div className="period-stats">
+                        <span>
+                          المبيعات <b>{money(monthSummary.revenue)}</b>
+                        </span>
+                        <span>
+                          إجمالي الربح <b>{money(monthSummary.grossProfit)}</b>
+                        </span>
+                        <span>
+                          المصروفات{" "}
+                          <b className="red">{money(monthSummary.expensesTotal)}</b>
+                        </span>
+                        <span>
+                          صافي الربح{" "}
+                          <b
+                            className={
+                              monthSummary.netProfit < 0 ? "red" : "green"
+                            }
+                          >
+                            {money(monthSummary.netProfit)}
+                          </b>
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              <div className="tablebox">
+                {expensesPage ? (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>التاريخ</th>
+                        <th>البيان / العنوان</th>
+                        <th>التصنيف</th>
+                        <th>الملاحظات</th>
+                        <th>المبلغ</th>
+                        <th></th>
                       </tr>
-                    ))}
-                </tbody>
-              </table>
-            ) : inventory ? (
-              <table>
-                <thead>
-                  <tr>
-                    <th>المنتج</th>
-                    <th>التصنيف</th>
-                    <th>الرصيد (قطع / صناديق)</th>
-                    <th>حد تنبيه الرصيد</th>
-                    <th>الصلاحية</th>
-                    <th>تنبيه الصلاحية</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {products.map((p) => {
-                    const split = splitStock(p.stock, p.boxSize);
-                    const sAlert = getStockAlert(p, db);
-                    const eAlert = getExpiryAlert(p, db);
-                    return (
-                      <tr
-                        key={p.id}
-                        className={
-                          eAlert.level === "expired" || sAlert.level === "out"
-                            ? "row-danger"
-                            : eAlert.level === "soon" || sAlert.level === "low"
-                              ? "row-warn"
-                              : ""
-                        }
-                      >
-                        <td>
-                          <div className="flex items-center gap-3">
-                            <Photo p={p} />
-                            <div className="cell-stack">
-                              <strong>{p.name}</strong>
-                              <small>{p.code || "بدون باركود"}</small>
-                            </div>
-                          </div>
-                        </td>
-                        <td>{getCategoryName(db, p.cat)}</td>
-                        <td>
-                          <div className="cell-stack">
-                            <div className="flex items-center gap-2">
-                              <strong
-                                className={sAlert.level !== "ok" ? "red" : ""}
+                    </thead>
+                    <tbody>
+                      {filteredExpenses.map((e) => (
+                        <tr key={e.id}>
+                          <td dir="ltr">{e.date}</td>
+                          <td>
+                            <strong>{e.title}</strong>
+                          </td>
+                          <td>
+                            <span className="status-pill is-none">{e.category}</span>
+                          </td>
+                          <td>
+                            <small>{e.note || "—"}</small>
+                          </td>
+                          <td>
+                            <strong className="red">{money(e.amount)}</strong>
+                          </td>
+                          <td>
+                            <div className="flex gap-4">
+                              <button
+                                className="green"
+                                onClick={() => openEditExpense(e)}
                               >
-                                {formatQty(p.stock, p.unit)}
-                              </strong>
-                              {isWeighted(p) && (
-                                <span className="weight-chip">وزن</span>
-                              )}
-                              {sAlert.level !== "ok" && (
-                                <span className={"status-pill is-" + sAlert.level}>
-                                  {sAlert.label}
-                                </span>
+                                <Pencil />
+                                تعديل
+                              </button>
+                              <button
+                                className="red"
+                                title="حذف"
+                                onClick={() => ask(e)}
+                              >
+                                <Trash2 />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : report || page === 1 ? (
+                  <table>
+                    <thead>
+                      <tr>
+                        {[
+                          "رقم الفاتورة",
+                          "التاريخ",
+                          "المستخدم",
+                          "طريقة الدفع",
+                          "الإجمالي",
+                          "",
+                        ].map((s) => (
+                          <th key={s}>{s}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sales.map((s) => (
+                        <tr key={s.id}>
+                          <td>
+                            <bdi>{invoice(s.id)}</bdi>
+                          </td>
+                          <td dir="ltr">{dateText(s.date)}</td>
+                          <td>{s.cashierName || s.user}</td>
+                          <td>
+                            <div className="cell-stack">
+                              <span className={s.method === "مقسم" ? "split-badge" : ""}>
+                                {s.method === "مقسم" ? formatPaymentLabel(s) : s.method}
+                              </span>
+                              {(s.returnedTotal ?? 0) > 0 && (
+                                <small className="red">
+                                  مرتجع: {money(s.returnedTotal || 0)}
+                                </small>
                               )}
                             </div>
-                            {!isWeighted(p) && split.boxSize > 1 && (
-                              <small>
-                                {split.boxes} صندوق
-                                {split.loose ? ` + ${split.loose} ق` : ""} (×
-                                {split.boxSize})
-                              </small>
-                            )}
-                          </div>
-                        </td>
-                        <td>
-                          <div className="cell-stack">
-                            <strong>
-                              {formatQty(getEffectiveMinStock(p, db), p.unit)}
-                            </strong>
-                            <small>
-                              {p.minStock !== undefined ? "مخصص" : "عام"}
-                            </small>
-                          </div>
-                        </td>
-                        <td>
-                          <div className="cell-stack">
-                            {p.expiryDate ? (
-                              <span dir="ltr">{p.expiryDate}</span>
-                            ) : (
-                              <small>—</small>
-                            )}
-                            {eAlert.level === "expired" && (
-                              <span className="status-pill is-expired">
-                                {eAlert.label}
-                              </span>
-                            )}
-                            {eAlert.level === "soon" && (
-                              <span className="status-pill is-soon">
-                                {eAlert.label}
-                              </span>
-                            )}
-                            {eAlert.level === "ok" && (
-                              <span className="status-pill is-ok">صالح</span>
-                            )}
-                          </div>
-                        </td>
-                        <td>
-                          <div className="cell-stack">
-                            <strong>
-                              {getEffectiveExpiryAlertDays(p, db)} يوم
-                            </strong>
-                            <small>
-                              {p.expiryAlertDays !== undefined ? "مخصص" : "عام"}
-                            </small>
-                          </div>
-                        </td>
-                        <td>
-                          <button className="green" onClick={() => openEdit(p)}>
-                            <Pencil />
-                            جرد / تعديل
-                          </button>
-                        </td>
+                          </td>
+                          <td>{s.voided ? "ملغاة" : money(s.total)}</td>
+                          <td>
+                            <div className="flex gap-5">
+                              <button
+                                className="green"
+                                onClick={() => openReceipt(s)}
+                              >
+                                عرض الفاتورة
+                              </button>
+                              {admin && !s.voided && !report && (
+                                <button className="red" onClick={() => ask(s)}>
+                                  إلغاء البيع
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : mode === "سجل الجرد" ? (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>الصنف</th>
+                        <th>التاريخ</th>
+                        <th>قبل</th>
+                        <th>بعد</th>
+                        <th>السبب</th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            ) : (
-              <table>
-                <thead>
-                  <tr>
-                    <th>المنتج</th>
-                    <th>التصنيف</th>
-                    <th>سعر البيع</th>
-                    <th>المخزون</th>
-                    <th>سريع</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {products.map((p) => {
-                    const weighted = isWeighted(p);
-                    const sAlert = getStockAlert(p, db);
-                    const eAlert = getExpiryAlert(p, db);
-                    const hasIssue =
-                      sAlert.level !== "ok" ||
-                      eAlert.level === "expired" ||
-                      eAlert.level === "soon";
-                    return (
-                      <tr
-                        key={p.id}
-                        className={
-                          eAlert.level === "expired" || sAlert.level === "out"
-                            ? "row-danger"
-                            : eAlert.level === "soon" || sAlert.level === "low"
-                              ? "row-warn"
-                              : ""
-                        }
-                      >
-                        <td>
-                          <button
-                            type="button"
-                            className="product-row-btn"
-                            onClick={() => setDetailProduct(p)}
-                            title="عرض تفاصيل المنتج"
+                    </thead>
+                    <tbody>
+                      {db.moves
+                        .filter((m) => m.name.includes(q))
+                        .map((m, i) => (
+                          <tr key={i}>
+                            <td>{m.name}</td>
+                            <td dir="ltr">{dateText(m.date)}</td>
+                            <td>{m.from}</td>
+                            <td>{m.to}</td>
+                            <td>{m.reason}</td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                ) : inventory ? (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>المنتج</th>
+                        <th>التصنيف</th>
+                        <th>الرصيد (قطع / صناديق)</th>
+                        <th>حد تنبيه الرصيد</th>
+                        <th>الصلاحية</th>
+                        <th>تنبيه الصلاحية</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {products.map((p) => {
+                        const split = splitStock(p.stock, p.boxSize);
+                        const sAlert = getStockAlert(p, db);
+                        const eAlert = getExpiryAlert(p, db);
+                        return (
+                          <tr
+                            key={p.id}
+                            className={
+                              eAlert.level === "expired" || sAlert.level === "out"
+                                ? "row-danger"
+                                : eAlert.level === "soon" || sAlert.level === "low"
+                                  ? "row-warn"
+                                  : ""
+                            }
                           >
-                            <Photo p={p} />
-                            <div className="cell-stack">
-                              <div className="flex items-center gap-2">
-                                <strong>{p.name}</strong>
-                                {weighted && (
-                                  <span className="weight-chip">كجم</span>
-                                )}
-                                {!weighted && p.boxSize && p.boxSize > 1 && (
-                                  <span className="mini-box-pill">
-                                    صندوق ×{p.boxSize}
-                                  </span>
+                            <td>
+                              <div className="flex items-center gap-3">
+                                <Photo p={p} />
+                                <div className="cell-stack">
+                                  <strong>{p.name}</strong>
+                                  <small>{p.code || "بدون باركود"}</small>
+                                </div>
+                              </div>
+                            </td>
+                            <td>{getCategoryName(db, p.cat)}</td>
+                            <td>
+                              <div className="cell-stack">
+                                <div className="flex items-center gap-2">
+                                  <strong
+                                    className={sAlert.level !== "ok" ? "red" : ""}
+                                  >
+                                    {formatQty(p.stock, p.unit)}
+                                  </strong>
+                                  {isWeighted(p) && (
+                                    <span className="weight-chip">وزن</span>
+                                  )}
+                                  {sAlert.level !== "ok" && (
+                                    <span className={"status-pill is-" + sAlert.level}>
+                                      {sAlert.label}
+                                    </span>
+                                  )}
+                                </div>
+                                {!isWeighted(p) && split.boxSize > 1 && (
+                                  <small>
+                                    {split.boxes} صندوق
+                                    {split.loose ? ` + ${split.loose} ق` : ""} (×
+                                    {split.boxSize})
+                                  </small>
                                 )}
                               </div>
-                            </div>
-                          </button>
-                        </td>
-                        <td>{getCategoryName(db, p.cat)}</td>
-                        <td>
-                          <strong className="green">
-                            {money(p.price)}
-                            {weighted && <small> /كجم</small>}
-                          </strong>
-                        </td>
-                        <td>
-                          <div className="cell-stack">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <strong
-                                className={sAlert.level !== "ok" ? "red" : ""}
-                              >
-                                {weighted
-                                  ? formatQty(p.stock, "weight")
-                                  : `${p.stock} ق`}
-                              </strong>
-                              {sAlert.level !== "ok" && (
-                                <span
-                                  className={"status-pill is-" + sAlert.level}
-                                >
-                                  {sAlert.level === "out" ? "نافد" : "منخفض"}
-                                </span>
-                              )}
-                              {eAlert.level === "expired" && (
-                                <span className="status-pill is-expired">
-                                  منتهي
-                                </span>
-                              )}
-                              {eAlert.level === "soon" && (
-                                <span className="status-pill is-soon">
-                                  {eAlert.label}
-                                </span>
-                              )}
-                            </div>
-                            {!hasIssue && p.expiryDate && (
-                              <small dir="ltr">{p.expiryDate}</small>
-                            )}
-                          </div>
-                        </td>
-                        <td>
-                          <button
-                            type="button"
-                            className={
-                              "quick-toggle" + (p.quick ? " starred" : "")
-                            }
-                            title={
-                              p.quick
-                                ? "إزالة من القائمة السريعة"
-                                : "إضافة إلى القائمة السريعة"
-                            }
-                            aria-label={
-                              p.quick
-                                ? "إزالة من القائمة السريعة"
-                                : "إضافة إلى القائمة السريعة"
-                            }
-                            aria-pressed={Boolean(p.quick)}
-                            onClick={() => toggleQuick(p)}
-                          >
-                            <Star
-                              size={19}
-                              fill={p.quick ? "currentColor" : "none"}
-                            />
-                          </button>
-                        </td>
-                        <td>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              className="row-action-btn"
-                              onClick={() => setDetailProduct(p)}
-                            >
-                              <Eye size={16} />
-                              تفاصيل
-                            </button>
-                            <button
-                              type="button"
-                              className="row-action-btn is-edit"
-                              title="تعديل"
-                              onClick={() => openEdit(p)}
-                            >
-                              <Pencil size={15} />
-                              تعديل
-                            </button>
-                            <button
-                              type="button"
-                              className="mini-icon-btn red"
-                              title="حذف"
-                              onClick={() => ask(p)}
-                            >
-                              <Trash2 size={16} />
-                            </button>
-                          </div>
-                        </td>
+                            </td>
+                            <td>
+                              <div className="cell-stack">
+                                <strong>
+                                  {formatQty(getEffectiveMinStock(p, db), p.unit)}
+                                </strong>
+                                <small>
+                                  {p.minStock !== undefined ? "مخصص" : "عام"}
+                                </small>
+                              </div>
+                            </td>
+                            <td>
+                              <div className="cell-stack">
+                                {p.expiryDate ? (
+                                  <span dir="ltr">{p.expiryDate}</span>
+                                ) : (
+                                  <small>—</small>
+                                )}
+                                {eAlert.level === "expired" && (
+                                  <span className="status-pill is-expired">
+                                    {eAlert.label}
+                                  </span>
+                                )}
+                                {eAlert.level === "soon" && (
+                                  <span className="status-pill is-soon">
+                                    {eAlert.label}
+                                  </span>
+                                )}
+                                {eAlert.level === "ok" && (
+                                  <span className="status-pill is-ok">صالح</span>
+                                )}
+                              </div>
+                            </td>
+                            <td>
+                              <div className="cell-stack">
+                                <strong>
+                                  {getEffectiveExpiryAlertDays(p, db)} يوم
+                                </strong>
+                                <small>
+                                  {p.expiryAlertDays !== undefined ? "مخصص" : "عام"}
+                                </small>
+                              </div>
+                            </td>
+                            <td>
+                              <button className="green" onClick={() => openEdit(p)}>
+                                <Pencil />
+                                جرد / تعديل
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                ) : (
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>المنتج</th>
+                        <th>التصنيف</th>
+                        <th>سعر البيع</th>
+                        <th>المخزون</th>
+                        <th>سريع</th>
+                        <th></th>
                       </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
+                    </thead>
+                    <tbody>
+                      {products.map((p) => {
+                        const weighted = isWeighted(p);
+                        const sAlert = getStockAlert(p, db);
+                        const eAlert = getExpiryAlert(p, db);
+                        const hasIssue =
+                          sAlert.level !== "ok" ||
+                          eAlert.level === "expired" ||
+                          eAlert.level === "soon";
+                        return (
+                          <tr
+                            key={p.id}
+                            className={
+                              eAlert.level === "expired" || sAlert.level === "out"
+                                ? "row-danger"
+                                : eAlert.level === "soon" || sAlert.level === "low"
+                                  ? "row-warn"
+                                  : ""
+                            }
+                          >
+                            <td>
+                              <button
+                                type="button"
+                                className="product-row-btn"
+                                onClick={() => setDetailProduct(p)}
+                                title="عرض تفاصيل المنتج"
+                              >
+                                <Photo p={p} />
+                                <div className="cell-stack">
+                                  <div className="flex items-center gap-2">
+                                    <strong>{p.name}</strong>
+                                    {weighted && (
+                                      <span className="weight-chip">كجم</span>
+                                    )}
+                                    {!weighted && p.boxSize && p.boxSize > 1 && (
+                                      <span className="mini-box-pill">
+                                        صندوق ×{p.boxSize}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </button>
+                            </td>
+                            <td>{getCategoryName(db, p.cat)}</td>
+                            <td>
+                              <strong className="green">
+                                {money(p.price)}
+                                {weighted && <small> /كجم</small>}
+                              </strong>
+                            </td>
+                            <td>
+                              <div className="cell-stack">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <strong
+                                    className={sAlert.level !== "ok" ? "red" : ""}
+                                  >
+                                    {weighted
+                                      ? formatQty(p.stock, "weight")
+                                      : `${p.stock} ق`}
+                                  </strong>
+                                  {sAlert.level !== "ok" && (
+                                    <span
+                                      className={"status-pill is-" + sAlert.level}
+                                    >
+                                      {sAlert.level === "out" ? "نافد" : "منخفض"}
+                                    </span>
+                                  )}
+                                  {eAlert.level === "expired" && (
+                                    <span className="status-pill is-expired">
+                                      منتهي
+                                    </span>
+                                  )}
+                                  {eAlert.level === "soon" && (
+                                    <span className="status-pill is-soon">
+                                      {eAlert.label}
+                                    </span>
+                                  )}
+                                </div>
+                                {!hasIssue && p.expiryDate && (
+                                  <small dir="ltr">{p.expiryDate}</small>
+                                )}
+                              </div>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className={
+                                  "quick-toggle" + (p.quick ? " starred" : "")
+                                }
+                                title={
+                                  p.quick
+                                    ? "إزالة من القائمة السريعة"
+                                    : "إضافة إلى القائمة السريعة"
+                                }
+                                aria-label={
+                                  p.quick
+                                    ? "إزالة من القائمة السريعة"
+                                    : "إضافة إلى القائمة السريعة"
+                                }
+                                aria-pressed={Boolean(p.quick)}
+                                onClick={() => toggleQuick(p)}
+                              >
+                                <Star
+                                  size={19}
+                                  fill={p.quick ? "currentColor" : "none"}
+                                />
+                              </button>
+                            </td>
+                            <td>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  className="row-action-btn"
+                                  onClick={() => setDetailProduct(p)}
+                                >
+                                  <Eye size={16} />
+                                  تفاصيل
+                                </button>
+                                <button
+                                  type="button"
+                                  className="row-action-btn is-edit"
+                                  title="تعديل"
+                                  onClick={() => openEdit(p)}
+                                >
+                                  <Pencil size={15} />
+                                  تعديل
+                                </button>
+                                <button
+                                  type="button"
+                                  className="mini-icon-btn red"
+                                  title="حذف"
+                                  onClick={() => ask(p)}
+                                >
+                                  <Trash2 size={16} />
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             </>
           )}
         </>

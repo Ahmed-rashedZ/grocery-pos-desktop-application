@@ -104,6 +104,24 @@ export function getPurchaseRemaining(inv: Pick<PurchaseInvoice, "total" | "paid"
   return Math.max(0, round2(inv.total - (inv.paid ?? 0)));
 }
 
+/** Compares actual invoice line total against optional supplierTotal entered on step 1. */
+export function getPurchaseReconciliation(
+  inv: Pick<PurchaseInvoice, "total" | "supplierTotal">,
+): {
+  status: "none" | "match" | "short" | "over";
+  expected: number | null;
+  diff: number;
+} {
+  const sup = inv.supplierTotal;
+  if (typeof sup !== "number" || !Number.isFinite(sup) || sup <= 0) {
+    return { status: "none", expected: null, diff: 0 };
+  }
+  const expected = round2(sup);
+  const diff = round2(inv.total - expected);
+  if (Math.abs(diff) <= 0.004) return { status: "match", expected, diff: 0 };
+  return { status: diff < 0 ? "short" : "over", expected, diff };
+}
+
 export function getPurchaseStatus(
   total: number,
   paid: number,
@@ -268,6 +286,7 @@ export function createPurchaseInStore(
     supplierPhone?: string;
     date: string;
     items: PurchaseItem[];
+    supplierTotal?: number;
     paidNow: number;
     cashPaid?: number;
     cardPaid?: number;
@@ -345,6 +364,11 @@ export function createPurchaseInStore(
     date: payload.date || todayISO(now),
     items: payload.items,
     total,
+    ...(payload.supplierTotal !== undefined &&
+    Number.isFinite(payload.supplierTotal) &&
+    payload.supplierTotal > 0
+      ? { supplierTotal: round2(payload.supplierTotal) }
+      : {}),
     paid,
     cashPaid,
     cardPaid,
@@ -448,6 +472,7 @@ export function updatePurchaseInStore(
     supplierPhone?: string;
     date: string;
     items: PurchaseItem[];
+    supplierTotal?: number;
     note?: string;
     user: string;
     now?: Date;
@@ -525,6 +550,11 @@ export function updatePurchaseInStore(
     date: payload.date || target.date,
     items: payload.items,
     total,
+    ...(payload.supplierTotal !== undefined &&
+    Number.isFinite(payload.supplierTotal) &&
+    payload.supplierTotal > 0
+      ? { supplierTotal: round2(payload.supplierTotal) }
+      : { supplierTotal: undefined }),
     expectedProfit,
     paymentStatus: getPurchaseStatus(total, target.paid ?? 0),
     ...(payload.note?.trim() ? { note: payload.note.trim() } : { note: undefined }),
