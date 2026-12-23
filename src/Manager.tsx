@@ -39,11 +39,13 @@ import {
   Check,
   ScanBarcode,
   Scale,
-  Sparkles,
-  Clock3,
+  Users,
+  ChevronDown,
+  FileSpreadsheet,
 } from "lucide-react";
-import AnalyticsPanel from "./AnalyticsPanel";
-import ShiftsPanel from "./ShiftsPanel";
+import ReportsPanel from "./ReportsPanel";
+import CashiersSettings from "./CashiersSettings";
+import ImportWizard from "./ImportWizard";
 import {
   calcMargin,
   cleanNonNegativeInt,
@@ -281,7 +283,6 @@ export default function Manager({
     [scanFlash, setScanFlash] = useState(false),
     [scaleDraft, setScaleDraft] = useState(() => getScaleConfig(db)),
     [sampleScaleCode, setSampleScaleCode] = useState("2010018002509"),
-    [reportTab, setReportTab] = useState<"summary" | "analytics" | "shifts">("summary"),
     [working, setWorking] = useState(false);
   const demoRestoreInput = useRef<HTMLInputElement>(null);
   const barcodeInputRef = useRef<HTMLInputElement>(null);
@@ -1275,41 +1276,172 @@ export default function Manager({
               فتح نافذة الطباعة بعد البيع
             </label>
 
-            <div className="settings-section">
-              <h3>إعدادات تنبيهات المخزون والصلاحية العامة</h3>
-              <div className="grid-2">
-                <label>
-                  الحد الأدنى الافتراضي للرصيد (قطعة)
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    required
-                    name="lowStockThreshold"
-                    defaultValue={thresholds.lowStockThreshold}
-                  />
+            <details className="settings-accordion">
+              <summary>
+                <span>
+                  <SlidersHorizontal size={17} />
+                  إعدادات تنبيهات المخزون والصلاحية العامة
+                </span>
+                <small>
+                  الحد: {thresholds.lowStockThreshold} قطعة • الصلاحية:{" "}
+                  {thresholds.expiryAlertDays} يوم
+                </small>
+                <ChevronDown size={17} className="acc-chevron" />
+              </summary>
+              <div className="settings-accordion-body">
+                <div className="grid-2">
+                  <label>
+                    الحد الأدنى الافتراضي للرصيد (قطعة)
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      required
+                      name="lowStockThreshold"
+                      defaultValue={thresholds.lowStockThreshold}
+                    />
+                  </label>
+                  <label>
+                    أيام التنبيه قبل انتهاء الصلاحية
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      required
+                      name="expiryAlertDays"
+                      defaultValue={thresholds.expiryAlertDays}
+                    />
+                  </label>
+                </div>
+                <label className="check-row">
+                  <input type="checkbox" name="applyAllThresholds" />
+                  تطبيق جماعي على جميع الأصناف (إزالة الحدود الفردية المخصصة)
                 </label>
-                <label>
-                  أيام التنبيه قبل انتهاء الصلاحية
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    required
-                    name="expiryAlertDays"
-                    defaultValue={thresholds.expiryAlertDays}
-                  />
-                </label>
+                <small>
+                  تُطبّق هذه القيم افتراضياً على كل صنف لم يُحدد له حد مخصص.
+                  ويمكنك تخصيص حد مستقل لكل صنف من نافذة تعديل الصنف أو المخزون.
+                </small>
               </div>
-              <label className="check-row">
-                <input type="checkbox" name="applyAllThresholds" />
-                تطبيق جماعي على جميع الأصناف (إزالة الحدود الفردية المخصصة)
-              </label>
-              <small>
-                تُطبّق هذه القيم افتراضياً على كل صنف لم يُحدد له حد مخصص. ويمكنك
-                تخصيص حد مستقل لكل صنف من نافذة تعديل الصنف أو المخزون.
-              </small>
-            </div>
+            </details>
+
+            <details className="settings-accordion">
+              <summary>
+                <span>
+                  <Scale size={17} />
+                  باركود الميزان (اختياري)
+                </span>
+                <small>{scaleDraft.enabled ? "مفعّل" : "معطّل"}</small>
+                <ChevronDown size={17} className="acc-chevron" />
+              </summary>
+              <div className="settings-accordion-body">
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={scaleDraft.enabled}
+                    onChange={(e) =>
+                      setScaleDraft({ ...scaleDraft, enabled: e.target.checked })
+                    }
+                  />
+                  تفعيل قراءة باركود الميزان في نقطة البيع
+                </label>
+                <div className="grid-2">
+                  <label>
+                    البادئة (مثال: 20,21)
+                    <input
+                      type="text"
+                      value={scaleDraft.prefix}
+                      onChange={(e) =>
+                        setScaleDraft({ ...scaleDraft, prefix: e.target.value })
+                      }
+                      placeholder="20,21"
+                    />
+                  </label>
+                  <label>
+                    طول كود الصنف (أرقام)
+                    <input
+                      type="number"
+                      min="1"
+                      max="12"
+                      value={scaleDraft.codeLength}
+                      onChange={(e) =>
+                        setScaleDraft({
+                          ...scaleDraft,
+                          codeLength: Math.max(1, Number(e.target.value) || 5),
+                        })
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="grid-3">
+                  <label>
+                    بداية الوزن (من 1)
+                    <input
+                      type="number"
+                      min="1"
+                      max="30"
+                      value={scaleDraft.weightStart}
+                      onChange={(e) =>
+                        setScaleDraft({
+                          ...scaleDraft,
+                          weightStart: Math.max(1, Number(e.target.value) || 8),
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    طول خانة الوزن
+                    <input
+                      type="number"
+                      min="1"
+                      max="8"
+                      value={scaleDraft.weightLength}
+                      onChange={(e) =>
+                        setScaleDraft({
+                          ...scaleDraft,
+                          weightLength: Math.max(1, Number(e.target.value) || 5),
+                        })
+                      }
+                    />
+                  </label>
+                  <label>
+                    وحدة الوزن
+                    <select
+                      value={scaleDraft.divisor}
+                      onChange={(e) =>
+                        setScaleDraft({
+                          ...scaleDraft,
+                          divisor: Number(e.target.value) || 1000,
+                        })
+                      }
+                    >
+                      <option value={1000}>جرام (÷ 1000)</option>
+                      <option value={100}>10 جم (÷ 100)</option>
+                      <option value={10}>100 جم (÷ 10)</option>
+                      <option value={1}>كجم (÷ 1)</option>
+                    </select>
+                  </label>
+                </div>
+                <label>
+                  تجربة باركود ميزان
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={sampleScaleCode}
+                    onChange={(e) => setSampleScaleCode(e.target.value)}
+                    placeholder="2010018002509"
+                  />
+                </label>
+                <div
+                  className={
+                    "status-banner " + (sampleScaleParsed ? "is-ok" : "is-error")
+                  }
+                >
+                  {sampleScaleParsed
+                    ? `تحليل الباركود: بادئة ${sampleScaleParsed.prefix} • كود الصنف: ${sampleScaleParsed.itemCode} • الوزن: ${formatQty(sampleScaleParsed.weightKg, "weight")}`
+                    : "الباركود التجريبي لا يطابق الإعدادات الحالية"}
+                </div>
+              </div>
+            </details>
 
             <small>
               اختر الطابعة ومقاس الورق من نافذة الطباعة، وأوقف الرؤوس والتذييلات.
@@ -1319,118 +1451,39 @@ export default function Manager({
           </div>
 
           <div className="settings-col">
-            <div className="settings-section">
-              <h3>
-                <Scale size={17} />
-                باركود الميزان (اختياري)
-              </h3>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={scaleDraft.enabled}
-                  onChange={(e) =>
-                    setScaleDraft({ ...scaleDraft, enabled: e.target.checked })
-                  }
+            <details className="settings-accordion">
+              <summary>
+                <span>
+                  <Users size={17} />
+                  حسابات الكاشير ومفتاح استعادة الأدمن
+                </span>
+                <ChevronDown size={17} className="acc-chevron" />
+              </summary>
+              <div className="settings-accordion-body">
+                <CashiersSettings
+                  db={db}
+                  onUpdateStore={onRestore}
+                  notify={notify}
                 />
-                تفعيل قراءة باركود الميزان في نقطة البيع
-              </label>
-              <div className="grid-2">
-                <label>
-                  البادئة (مثال: 20,21)
-                  <input
-                    type="text"
-                    value={scaleDraft.prefix}
-                    onChange={(e) =>
-                      setScaleDraft({ ...scaleDraft, prefix: e.target.value })
-                    }
-                    placeholder="20,21"
-                  />
-                </label>
-                <label>
-                  طول كود الصنف (أرقام)
-                  <input
-                    type="number"
-                    min="1"
-                    max="12"
-                    value={scaleDraft.codeLength}
-                    onChange={(e) =>
-                      setScaleDraft({
-                        ...scaleDraft,
-                        codeLength: Math.max(1, Number(e.target.value) || 5),
-                      })
-                    }
-                  />
-                </label>
               </div>
-              <div className="grid-3">
-                <label>
-                  بداية الوزن (من 1)
-                  <input
-                    type="number"
-                    min="1"
-                    max="30"
-                    value={scaleDraft.weightStart}
-                    onChange={(e) =>
-                      setScaleDraft({
-                        ...scaleDraft,
-                        weightStart: Math.max(1, Number(e.target.value) || 8),
-                      })
-                    }
-                  />
-                </label>
-                <label>
-                  طول خانة الوزن
-                  <input
-                    type="number"
-                    min="1"
-                    max="8"
-                    value={scaleDraft.weightLength}
-                    onChange={(e) =>
-                      setScaleDraft({
-                        ...scaleDraft,
-                        weightLength: Math.max(1, Number(e.target.value) || 5),
-                      })
-                    }
-                  />
-                </label>
-                <label>
-                  وحدة الوزن
-                  <select
-                    value={scaleDraft.divisor}
-                    onChange={(e) =>
-                      setScaleDraft({
-                        ...scaleDraft,
-                        divisor: Number(e.target.value) || 1000,
-                      })
-                    }
-                  >
-                    <option value={1000}>جرام (÷ 1000)</option>
-                    <option value={100}>10 جم (÷ 100)</option>
-                    <option value={10}>100 جم (÷ 10)</option>
-                    <option value={1}>كجم (÷ 1)</option>
-                  </select>
-                </label>
-              </div>
-              <label>
-                تجربة باركود ميزان
-                <input
-                  type="text"
-                  dir="ltr"
-                  value={sampleScaleCode}
-                  onChange={(e) => setSampleScaleCode(e.target.value)}
-                  placeholder="2010018002509"
+            </details>
+
+            <details className="settings-accordion">
+              <summary>
+                <span>
+                  <FileSpreadsheet size={17} />
+                  نقل وترحيل البيانات (Excel / CSV / SQLite)
+                </span>
+                <ChevronDown size={17} className="acc-chevron" />
+              </summary>
+              <div className="settings-accordion-body">
+                <ImportWizard
+                  db={db}
+                  onUpdateStore={onRestore}
+                  notify={notify}
                 />
-              </label>
-              <div
-                className={
-                  "status-banner " + (sampleScaleParsed ? "is-ok" : "is-error")
-                }
-              >
-                {sampleScaleParsed
-                  ? `تحليل الباركود: بادئة ${sampleScaleParsed.prefix} • كود الصنف: ${sampleScaleParsed.itemCode} • الوزن: ${formatQty(sampleScaleParsed.weightKg, "weight")}`
-                  : "الباركود التجريبي لا يطابق الإعدادات الحالية"}
               </div>
-            </div>
+            </details>
 
             <div className="settings-section">
               <h3>
@@ -1704,43 +1757,14 @@ export default function Manager({
             </div>
           )}
 
-          {report && (
-            <div className="report-subtabs">
-              <button
-                type="button"
-                className={reportTab === "summary" ? "is-active" : ""}
-                onClick={() => setReportTab("summary")}
-              >
-                الملخص المالي والفواتير
-              </button>
-              <button
-                type="button"
-                className={reportTab === "analytics" ? "is-active" : ""}
-                onClick={() => setReportTab("analytics")}
-              >
-                <Sparkles size={16} />
-                ذكاء المبيعات والشراء
-              </button>
-              <button
-                type="button"
-                className={reportTab === "shifts" ? "is-active" : ""}
-                onClick={() => setReportTab("shifts")}
-              >
-                <Clock3 size={16} />
-                الورديات وتصكير الصندوق
-              </button>
-            </div>
-          )}
-
-          {report && reportTab === "analytics" ? (
-            <AnalyticsPanel db={db} />
-          ) : report && reportTab === "shifts" ? (
-            <ShiftsPanel
+          {report ? (
+            <ReportsPanel
               db={db}
               admin={admin}
               user={user}
               onUpdateStore={onRestore}
               notify={notify}
+              openReceipt={openReceipt}
             />
           ) : (
             <>

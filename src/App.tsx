@@ -40,6 +40,9 @@ import {
   EyeOff,
   Scale,
   BookUser,
+  Truck,
+  KeyRound,
+  Copy,
 } from "lucide-react";
 import {
   STORE_STORAGE_KEY,
@@ -47,6 +50,7 @@ import {
   initial,
   api,
   desktop,
+  CashierPermissions,
   Store,
   Sale,
   Product,
@@ -89,14 +93,23 @@ import {
 import Manager from "./Manager";
 import { NivoMark, NivoWordmark } from "./NivoLogo";
 import {
+  SHIFT_TYPE_LABELS,
   addShiftExpenseInStore,
   calcShiftMetrics,
   calcVariance,
   closeShiftInStore,
   getOpenShift,
   getShiftCashierLabel,
+  isShiftFromPreviousDay,
   openShiftInStore,
 } from "./utils/shifts";
+import { ShiftType } from "./data";
+import {
+  DEFAULT_PERMISSIONS,
+  DEMO_RECOVERY_KEY,
+  loadDemoCashiers,
+} from "./CashiersSettings";
+import PurchasesPanel from "./PurchasesPanel";
 import { EXPENSE_CATEGORIES } from "./utils/expenses";
 import {
   addCustomerInStore,
@@ -113,12 +126,14 @@ const tabs = [
   "الإعدادات",
   "المصروفات",
   "الديون",
+  "المشتريات",
 ];
 const navItems: { index: number; Icon: typeof Monitor }[] = [
   { index: 0, Icon: Monitor },
   { index: 1, Icon: ReceiptText },
   { index: 2, Icon: Package },
   { index: 3, Icon: Warehouse },
+  { index: 8, Icon: Truck },
   { index: 6, Icon: Wallet },
   { index: 7, Icon: BookUser },
   { index: 4, Icon: ChartColumn },
@@ -221,6 +236,25 @@ export default function App() {
     [customBox, setCustomBox] = useState(""),
     [shiftOpeningCash, setShiftOpeningCash] = useState("0"),
     [shiftCashierName, setShiftCashierName] = useState(""),
+    [shiftType, setShiftType] = useState<ShiftType>("daily"),
+    [actorName, setActorName] = useState(desktop ? "" : "أدمن"),
+    [perms, setPerms] = useState<CashierPermissions>({
+      canReturn: true,
+      canDiscount: true,
+      canDebts: true,
+      canPurchases: true,
+      canReports: true,
+      canInventory: true,
+    }),
+    [loginAccounts, setLoginAccounts] = useState<{ type: string; id: string | number; name: string }[]>([
+      { type: "admin", id: "admin", name: "أدمن" },
+      { type: "legacy_cashier", id: "cashier", name: "كاشير" },
+    ]),
+    [selectedAccountKey, setSelectedAccountKey] = useState("admin:admin"),
+    [setupRecoveryKey, setSetupRecoveryKey] = useState(""),
+    [recoveryInput, setRecoveryInput] = useState(""),
+    [recoveryNewPin, setRecoveryNewPin] = useState(""),
+    [recoveryErr, setRecoveryErr] = useState(""),
     [shiftActualCash, setShiftActualCash] = useState(""),
     [shiftCloseNote, setShiftCloseNote] = useState(""),
     [shiftExpOpen, setShiftExpOpen] = useState(false),
@@ -246,6 +280,7 @@ export default function App() {
     products = db.products.filter((p) => !p.hidden),
     storeAlerts = countStoreAlerts(products, db),
     activeShift = user ? getOpenShift(db.shifts, user) : null,
+    shiftIsStale = isShiftFromPreviousDay(activeShift),
     activeShiftMetrics = activeShift
       ? calcShiftMetrics(
           activeShift,
@@ -331,14 +366,37 @@ export default function App() {
   useEffect(() => {
     let id = setInterval(() => tick(new Date()), 1000);
     if (desktop) {
-      const init = async () =>
-        show((await api().configured()) ? "تسجيل الدخول" : "إعداد الحسابات");
+      const init = async () => {
+        const isCfg = await api().configured();
+        if (isCfg) {
+          try {
+            const list = await api().list_login_accounts();
+            if (Array.isArray(list) && list.length) {
+              setLoginAccounts(list);
+              setSelectedAccountKey(`${list[0].type}:${list[0].id}`);
+            }
+          } catch (err) {
+            console.error("list_login_accounts failed:", err);
+          }
+          show("تسجيل الدخول");
+        } else {
+          show("إعداد الحسابات");
+        }
+      };
       if ((window as any).pywebview?.api) init();
       else window.addEventListener("pywebviewready", init, { once: true });
       return () => {
         clearInterval(id);
         window.removeEventListener("pywebviewready", init);
       };
+    }
+    const extras = loadDemoCashiers().filter((c) => c.enabled);
+    if (extras.length) {
+      setLoginAccounts([
+        { type: "admin", id: "admin", name: "أدمن" },
+        { type: "legacy_cashier", id: "cashier", name: "كاشير" },
+        ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
+      ]);
     }
     return () => clearInterval(id);
   }, []);
@@ -671,7 +729,8 @@ export default function App() {
     try {
       if (desktop) {
         const res = await api().open_shift({
-          cashierName: shiftCashierName.trim() || user,
+          cashierName: shiftCashierName.trim() || actorName || user,
+          shiftType,
           openingCash: val,
         });
         if (!res?.ok) return notify(res?.error || "تعذّر فتح الوردية");
@@ -679,7 +738,8 @@ export default function App() {
       } else {
         const res = openShiftInStore(db, {
           user,
-          cashierName: shiftCashierName.trim() || user,
+          cashierName: shiftCashierName.trim() || actorName || user,
+          shiftType,
           openingCash: val,
         });
         if (!res.ok) return notify(res.error);
@@ -1109,37 +1169,129 @@ export default function App() {
   }
   async function login(form: HTMLFormElement) {
     let f = new FormData(form),
-      role = String(f.get("role") || "أدمن"),
       pin = String(f.get("pin"));
     try {
       let nextShifts = db.shifts;
+      let role = "أدمن";
+      let displayName = "أدمن";
+      let nextPerms: CashierPermissions = {
+        canReturn: true,
+        canDiscount: true,
+        canDebts: true,
+        canPurchases: true,
+        canReports: true,
+        canInventory: true,
+      };
       if (desktop) {
-        if (
-          modal === "إعداد الحسابات" &&
-          !(await api().setup(pin, String(f.get("cashier"))))
-        )
-          return notify("اختر كلمتي مرور مختلفتين (4 خانات على الأقل)");
-        const data = await api().login(role, pin);
-        if (!data) return notify("كلمة المرور غير صحيحة");
-        const migrated = migrateStore(data, demo);
+        if (modal === "إعداد الحسابات") {
+          const setupRes = await api().setup_with_recovery(
+            pin,
+            String(f.get("cashier")),
+          );
+          if (!setupRes?.ok) {
+            return notify(
+              setupRes?.error || "اختر كلمتي مرور مختلفتين (4 خانات على الأقل)",
+            );
+          }
+          const loginRes = await api().login_account("admin", "admin", pin);
+          if (!loginRes?.ok) return notify(loginRes?.error || "تعذّر تسجيل الدخول");
+          const migrated = migrateStore(loginRes.state, demo);
+          nextShifts = migrated.shifts;
+          setDb(migrated);
+          setActorName("أدمن");
+          setPerms(nextPerms);
+          setShowPin(false);
+          setUser("أدمن");
+          setSetupRecoveryKey(setupRes.recoveryKey || "");
+          show("مفتاح الاستعادة");
+          return;
+        }
+        const [accType, accId] = selectedAccountKey.split(":");
+        const res = await api().login_account(
+          accType || "admin",
+          accType === "cashier" ? Number(accId) : accId || "admin",
+          pin,
+        );
+        if (!res?.ok) return notify(res?.error || "كلمة المرور غير صحيحة");
+        const migrated = migrateStore(res.state, demo);
         nextShifts = migrated.shifts;
+        role = res.role;
+        displayName = res.actorName || res.role;
+        nextPerms = res.permissions || DEFAULT_PERMISSIONS;
         setDb(migrated);
       } else {
-        const pins = getDemoPins();
-        if (pin !== pins[role]) return notify("كلمة المرور غير صحيحة");
+        const [accType, accId] = selectedAccountKey.split(":");
+        if (accType === "cashier") {
+          const found = loadDemoCashiers().find((c) => c.id === Number(accId));
+          if (!found || !found.enabled || found.pin !== pin) {
+            return notify("كلمة المرور غير صحيحة أو الحساب معطّل");
+          }
+          role = "كاشير";
+          displayName = found.name;
+          nextPerms = { ...DEFAULT_PERMISSIONS, ...found.permissions };
+        } else {
+          role = accType === "admin" ? "أدمن" : "كاشير";
+          displayName = role;
+          const pins = getDemoPins();
+          if (pin !== pins[role]) return notify("كلمة المرور غير صحيحة");
+          nextPerms = role === "أدمن" ? nextPerms : DEFAULT_PERMISSIONS;
+        }
       }
       setShowPin(false);
       setUser(role);
+      setActorName(displayName);
+      setPerms(nextPerms);
       const openFound = getOpenShift(nextShifts, role);
       if (role !== "أدمن" && !openFound) {
-        setShiftCashierName(role);
+        setShiftCashierName(displayName);
         setShiftOpeningCash("0");
+        setShiftType("daily");
         show("فتح وردية");
+      } else if (isShiftFromPreviousDay(openFound)) {
+        show("تصكير الوردية");
+        notify("تنبيه: توجد وردية مفتوحة من يوم سابق — يُنصح بتصكيرها أولاً");
       } else {
         show("");
       }
-    } catch {
+    } catch (err) {
+      console.error("login failed:", err);
       notify("تعذّر فتح قاعدة البيانات");
+    }
+  }
+  async function handleRecoverAdmin() {
+    setRecoveryErr("");
+    if (recoveryNewPin.trim().length < 4) {
+      return setRecoveryErr("كلمة المرور الجديدة يجب أن تكون 4 خانات على الأقل");
+    }
+    wait(true);
+    try {
+      if (desktop) {
+        const res = await api().reset_admin_with_recovery(
+          recoveryInput.trim(),
+          recoveryNewPin,
+        );
+        if (!res?.ok) {
+          return setRecoveryErr(res?.error || "فشلت إعادة تعيين رمز الأدمن");
+        }
+      } else {
+        const saved = localStorage.getItem(DEMO_RECOVERY_KEY) || "";
+        const normIn = recoveryInput.toUpperCase().replace(/[^A-Z0-9]/g, "");
+        const normSaved = saved.toUpperCase().replace(/[^A-Z0-9]/g, "");
+        if (!saved || normIn !== normSaved) {
+          return setRecoveryErr("مفتاح الاستعادة غير صحيح");
+        }
+        const cur = getDemoPins();
+        setDemoPins({ ...cur, أدمن: recoveryNewPin });
+      }
+      setRecoveryInput("");
+      setRecoveryNewPin("");
+      show("تسجيل الدخول");
+      notify("تمت إعادة تعيين رمز الأدمن بنجاح وتوثيقها في سجل التدقيق");
+    } catch (err) {
+      console.error("reset_admin_with_recovery failed:", err);
+      setRecoveryErr("حدث خطأ أثناء إعادة تعيين رمز الأدمن");
+    } finally {
+      wait(false);
     }
   }
   const changePage = (i: number) => {
@@ -1154,7 +1306,12 @@ export default function App() {
         <nav>
           {navItems.map(
             ({ index: i, Icon }) =>
-              (admin || i < 2 || i === 7) && (
+              (admin ||
+                i < 2 ||
+                (i === 3 && perms.canInventory) ||
+                (i === 4 && perms.canReports) ||
+                (i === 7 && perms.canDebts) ||
+                (i === 8 && perms.canPurchases)) && (
                 <button
                   key={i}
                   className={page === i ? "selected" : ""}
@@ -1183,8 +1340,17 @@ export default function App() {
           {user && (
             <button
               type="button"
-              className={"shift-pill-btn" + (activeShift ? " is-open" : "")}
-              title={activeShift ? "متابعة وتصكير الوردية الحالية" : "فتح وردية عمل جديدة"}
+              className={
+                "shift-pill-btn" +
+                (shiftIsStale ? " is-stale" : activeShift ? " is-open" : "")
+              }
+              title={
+                shiftIsStale
+                  ? "تنبيه: توجد وردية مفتوحة من يوم سابق!"
+                  : activeShift
+                    ? "متابعة وتصكير الوردية الحالية"
+                    : "فتح وردية عمل جديدة"
+              }
               onClick={() => {
                 if (activeShift) {
                   setShiftActualCash("");
@@ -1192,14 +1358,21 @@ export default function App() {
                   setShiftExpOpen(false);
                   show("تصكير الوردية");
                 } else {
-                  setShiftCashierName(user);
+                  setShiftCashierName(actorName || user);
                   setShiftOpeningCash("0");
+                  setShiftType("daily");
                   show("فتح وردية");
                 }
               }}
             >
               <span className="shift-dot" />
-              <span>{activeShift ? "تصكير الوردية" : "فتح وردية"}</span>
+              <span>
+                {shiftIsStale
+                  ? "وردية قديمة!"
+                  : activeShift
+                    ? "تصكير الوردية"
+                    : "فتح وردية"}
+              </span>
             </button>
           )}
           <span className="time">
@@ -1686,8 +1859,13 @@ export default function App() {
                   <span className="discount-pair">
                     <button
                       className="green"
-                      onClick={() => show("خصم على الفاتورة")}
-                      disabled={!items.length}
+                      onClick={() => {
+                        if (!admin && !perms.canDiscount) {
+                          return notify("ليس لديك صلاحية عمل خصم");
+                        }
+                        show("خصم على الفاتورة");
+                      }}
+                      disabled={!items.length || (!admin && !perms.canDiscount)}
                     >
                       <Tag size={16} />
                       {discount ? "تعديل الخصم" : "خصم"}
@@ -1769,7 +1947,13 @@ export default function App() {
                   type="button"
                   className="return-trigger"
                   title="ترجيع بضاعة من فواتير آخر 24 ساعة"
-                  onClick={openReturnModal}
+                  disabled={!admin && !perms.canReturn}
+                  onClick={() => {
+                    if (!admin && !perms.canReturn) {
+                      return notify("ليس لديك صلاحية ترجيع البضاعة");
+                    }
+                    openReturnModal();
+                  }}
                 >
                   <RotateCcw size={18} />
                   <span>ترجيع</span>
@@ -1933,12 +2117,19 @@ export default function App() {
         ) : page === 7 ? (
           <DebtsPanel
             db={db}
-            user={user}
+            user={actorName || user}
             admin={admin}
             activeShift={activeShift}
             onUpdateStore={(next) => setDb(migrateStore(next, demo))}
             notify={notify}
             openReceipt={openReceipt}
+          />
+        ) : page === 8 ? (
+          <PurchasesPanel
+            db={db}
+            user={actorName || user}
+            onUpdateStore={(next) => setDb(migrateStore(next, demo))}
+            notify={notify}
           />
         ) : (
           <Manager
@@ -1976,7 +2167,7 @@ export default function App() {
                 </button>
               )}
             </div>
-            {!user && modal !== "تحميل" && (
+            {!user && modal !== "تحميل" && modal !== "استعادة رمز الأدمن" && modal !== "مفتاح الاستعادة" && (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -1992,9 +2183,16 @@ export default function App() {
                     استخدام 6 أو 8 أرقام أو أكثر)
                   </p>
                 ) : (
-                  <select name="role">
-                    <option>أدمن</option>
-                    <option>كاشير</option>
+                  <select
+                    value={selectedAccountKey}
+                    onChange={(e) => setSelectedAccountKey(e.target.value)}
+                  >
+                    {loginAccounts.map((a) => (
+                      <option key={`${a.type}:${a.id}`} value={`${a.type}:${a.id}`}>
+                        {a.name}
+                        {a.type === "cashier" ? " (كاشير)" : ""}
+                      </option>
+                    ))}
                   </select>
                 )}
                 <div className="password-field">
@@ -2041,6 +2239,97 @@ export default function App() {
                   </small>
                 )}
                 <button className="primary">دخول</button>
+                {modal === "تسجيل الدخول" && (
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    onClick={() => {
+                      setRecoveryErr("");
+                      show("استعادة رمز الأدمن");
+                    }}
+                  >
+                    <KeyRound size={14} /> نسيت رمز الأدمن؟ الاستعادة بمفتاح الأمان
+                  </button>
+                )}
+              </form>
+            )}
+            {modal === "مفتاح الاستعادة" && (
+              <div className="credit-panel">
+                <div className="status-banner is-ok">
+                  تم إنشاء حساباتك بنجاح! احتفظ بمفتاح الاستعادة التالي في مكان
+                  آمن لاسترجاع حساب الأدمن عند نسيان الرمز (يعمل Offline).
+                </div>
+                <div className="recovery-key-display">
+                  <code dir="ltr">{setupRecoveryKey}</code>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(setupRecoveryKey);
+                      notify("تم نسخ مفتاح الاستعادة");
+                    }}
+                  >
+                    <Copy size={13} /> نسخ
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => {
+                    setSetupRecoveryKey("");
+                    show("");
+                  }}
+                >
+                  حفظت المفتاح — دخول للنظام
+                </button>
+              </div>
+            )}
+            {modal === "استعادة رمز الأدمن" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleRecoverAdmin();
+                }}
+              >
+                <small>
+                  أدخل مفتاح الاستعادة الذي حصلت عليه عند أول تشغيل لإعادة تعيين
+                  كلمة مرور الأدمن محلياً. سيتم توثيق العملية في سجل التدقيق.
+                </small>
+                <label>
+                  مفتاح الاستعادة (Recovery Key)
+                  <input
+                    autoFocus
+                    dir="ltr"
+                    required
+                    placeholder="NIVO-XXXX-XXXX-XXXX"
+                    value={recoveryInput}
+                    onChange={(e) => setRecoveryInput(e.target.value)}
+                  />
+                </label>
+                <label>
+                  كلمة مرور الأدمن الجديدة (4–128 خانة)
+                  <input
+                    type="password"
+                    required
+                    minLength={4}
+                    maxLength={128}
+                    value={recoveryNewPin}
+                    onChange={(e) => setRecoveryNewPin(e.target.value)}
+                  />
+                </label>
+                {recoveryErr && (
+                  <div className="status-banner is-error">{recoveryErr}</div>
+                )}
+                <button type="submit" className="primary" disabled={busy}>
+                  إعادة تعيين رمز الأدمن
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => show("تسجيل الدخول")}
+                >
+                  رجوع لتسجيل الدخول
+                </button>
               </form>
             )}
             {modal === "الحساب" && (
@@ -2071,17 +2360,36 @@ export default function App() {
                   handleOpenShift();
                 }}
               >
-                <p>سجّل اسم الكاشير والرصيد الافتتاحي الموجود في الدرج لبدء متابعة الوردية.</p>
+                <div className="status-banner is-ok">
+                  الرصيد الافتتاحي هنا هو <b>الفكة الموجودة في الدرج فقط</b> (لإرجاع
+                  الباقي للزبائن)، وليس رأس مال المحل.
+                </div>
+                <div className="shift-type-field">
+                  <span>نوع الوردية</span>
+                  <div className="seg-group" style={{ display: "flex", width: "100%" }}>
+                    {(["morning", "evening", "daily"] as ShiftType[]).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        style={{ flex: 1 }}
+                        className={shiftType === st ? "is-active" : ""}
+                        onClick={() => setShiftType(st)}
+                      >
+                        {SHIFT_TYPE_LABELS[st]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <label>
                   اسم الكاشير
                   <input
                     value={shiftCashierName}
                     onChange={(e) => setShiftCashierName(e.target.value)}
-                    placeholder={user}
+                    placeholder={actorName || user}
                   />
                 </label>
                 <label>
-                  الرصيد الافتتاحي للكاش (د.ل)
+                  الرصيد الافتتاحي / الفكة بالدرج (د.ل)
                   <input
                     autoFocus
                     type="number"
@@ -2108,11 +2416,22 @@ export default function App() {
                 <div className="shift-close-stack">
                   <div className="shift-meta-bar">
                     <span>
-                      وردية <b>#{activeShift.id}</b> •{" "}
-                      <b>{getShiftCashierLabel(activeShift)}</b>
+                      وردية <b>#{activeShift.id}</b>{" "}
+                      {activeShift.shiftType && (
+                        <span className="status-pill is-none">
+                          {SHIFT_TYPE_LABELS[activeShift.shiftType]}
+                        </span>
+                      )}{" "}
+                      • <b>{getShiftCashierLabel(activeShift)}</b>
                     </span>
                     <small dir="ltr">فُتحت: {dateText(activeShift.openedAt)}</small>
                   </div>
+                  {isShiftFromPreviousDay(activeShift) && (
+                    <div className="status-banner is-error">
+                      تنبيه: هذه الوردية مفتوحة منذ يوم سابق! يُنصح بتصكيرها الآن وفتح
+                      وردية جديدة لليوم لضمان دقة تقارير الصندوق.
+                    </div>
+                  )}
 
                   <div className="shift-metrics-grid">
                     <div className="detail-card">

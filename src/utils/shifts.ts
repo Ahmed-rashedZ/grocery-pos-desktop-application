@@ -1,7 +1,23 @@
-import type { DebtPayment, Expense, Sale, Shift, ShiftEditLog, Store } from "../data";
+import type { DebtPayment, Expense, Sale, Shift, ShiftEditLog, ShiftType, Store } from "../data";
 import { round2 } from "./inventory";
 import { getSalePaymentSplit } from "./sales";
 import { localDayISO, monthStartISO, todayISO } from "./expenses";
+
+export const SHIFT_TYPE_LABELS: Record<ShiftType, string> = {
+  morning: "صباحية",
+  evening: "مسائية",
+  daily: "يومية",
+};
+
+export function isShiftFromPreviousDay(
+  shift: Pick<Shift, "status" | "openedAt"> | null | undefined,
+  now = new Date(),
+): boolean {
+  if (!shift || shift.status !== "open") return false;
+  const openDay = localDayISO(shift.openedAt);
+  const currentDay = todayISO(now);
+  return Boolean(openDay && openDay < currentDay);
+}
 
 export type ShiftMetrics = {
   salesCount: number;
@@ -286,7 +302,13 @@ export function summarizeCashierVariances(
 /** Browser-demo mirror of desktop.py open_shift() */
 export function openShiftInStore(
   store: Store,
-  payload: { user: string; cashierName?: string; openingCash: number; now?: Date },
+  payload: {
+    user: string;
+    cashierName?: string;
+    shiftType?: ShiftType;
+    openingCash: number;
+    now?: Date;
+  },
 ): { ok: true; store: Store; shift: Shift } | { ok: false; error: string } {
   const shifts = Array.isArray(store.shifts) ? store.shifts : [];
   if (getOpenShift(shifts, payload.user)) {
@@ -299,6 +321,7 @@ export function openShiftInStore(
     id: nextShiftId(shifts),
     user: payload.user,
     cashierName: (payload.cashierName ?? "").trim() || payload.user,
+    shiftType: payload.shiftType ?? "daily",
     openedAt: (payload.now ?? new Date()).toISOString(),
     openingCash: round2(payload.openingCash),
     status: "open",

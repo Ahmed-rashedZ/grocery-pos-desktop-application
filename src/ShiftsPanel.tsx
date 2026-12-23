@@ -3,11 +3,13 @@ import { Clock3, Pencil, ShieldAlert, X, Search } from "lucide-react";
 import { Shift, Store, dateText, desktop, api, money } from "./data";
 import { getPeriodRange, todayISO } from "./utils/expenses";
 import {
+  SHIFT_TYPE_LABELS,
   calcShiftMetrics,
   calcVariance,
   editClosedShiftInStore,
   filterShifts,
   getShiftCashierLabel,
+  isShiftFromPreviousDay,
   summarizeCashierVariances,
 } from "./utils/shifts";
 import { migrateStore } from "./utils/inventory";
@@ -19,6 +21,9 @@ type Props = {
   user: string;
   onUpdateStore: (next: Store) => void;
   notify: (t: string) => void;
+  externalFrom?: string;
+  externalTo?: string;
+  hideDateFilters?: boolean;
 };
 
 export default function ShiftsPanel({
@@ -27,10 +32,17 @@ export default function ShiftsPanel({
   user,
   onUpdateStore,
   notify,
+  externalFrom,
+  externalTo,
+  hideDateFilters,
 }: Props) {
   const [cashierFilter, setCashierFilter] = useState("");
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
+  const [localFrom, setLocalFrom] = useState("");
+  const [localTo, setLocalTo] = useState("");
+  const from = externalFrom !== undefined ? externalFrom : localFrom;
+  const to = externalTo !== undefined ? externalTo : localTo;
+  const setFrom = setLocalFrom;
+  const setTo = setLocalTo;
   const [editing, setEditing] = useState<Shift | null>(null);
   const [editActual, setEditActual] = useState("");
   const [editReason, setEditReason] = useState("");
@@ -142,51 +154,55 @@ export default function ShiftsPanel({
             ))}
           </datalist>
         </label>
-        من
-        <input
-          type="date"
-          value={from}
-          onChange={(e) => setFrom(e.target.value)}
-        />
-        إلى
-        <input
-          type="date"
-          value={to}
-          onChange={(e) => setTo(e.target.value)}
-        />
-        <button
-          type="button"
-          className="secondary"
-          onClick={() => {
-            const r = getPeriodRange("today");
-            setFrom(r.from);
-            setTo(r.to);
-          }}
-        >
-          اليوم
-        </button>
-        <button
-          type="button"
-          className="secondary"
-          onClick={() => {
-            const r = getPeriodRange("month");
-            setFrom(r.from);
-            setTo(r.to);
-          }}
-        >
-          هذا الشهر
-        </button>
-        <button
-          type="button"
-          className="secondary"
-          onClick={() => {
-            setFrom("");
-            setTo("");
-            setCashierFilter("");
-          }}
-        >
-          كل الفترات
-        </button>
+        {!hideDateFilters && (
+          <>
+            من
+            <input
+              type="date"
+              value={from}
+              onChange={(e) => setFrom(e.target.value)}
+            />
+            إلى
+            <input
+              type="date"
+              value={to}
+              onChange={(e) => setTo(e.target.value)}
+            />
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                const r = getPeriodRange("today");
+                setFrom(r.from);
+                setTo(r.to);
+              }}
+            >
+              اليوم
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                const r = getPeriodRange("month");
+                setFrom(r.from);
+                setTo(r.to);
+              }}
+            >
+              هذا الشهر
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                setFrom("");
+                setTo("");
+                setCashierFilter("");
+              }}
+            >
+              كل الفترات
+            </button>
+          </>
+        )}
       </div>
 
       {/* Cumulative Variance Summary per Cashier */}
@@ -338,11 +354,20 @@ export default function ShiftsPanel({
                           <span
                             className={
                               "status-pill " +
-                              (isClosed ? "is-none" : "is-ok")
+                              (isClosed ? "is-none" : isShiftFromPreviousDay(sh) ? "is-expired" : "is-ok")
                             }
                           >
-                            {isClosed ? "مغلقة" : "مفتوحة الآن"}
-                          </span>
+                            {isClosed
+                              ? "مغلقة"
+                              : isShiftFromPreviousDay(sh)
+                                ? "مفتوحة من يوم سابق!"
+                                : "مفتوحة الآن"}
+                          </span>{" "}
+                          {sh.shiftType && (
+                            <span className="status-pill is-none">
+                              {SHIFT_TYPE_LABELS[sh.shiftType]}
+                            </span>
+                          )}
                         </small>
                         {sh.editLog && sh.editLog.length > 0 && (
                           <small className="block-note shift-edited-flag">

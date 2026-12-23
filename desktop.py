@@ -1,16 +1,95 @@
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
+import re
+import secrets
 import sqlite3
 import threading
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import closing
 
 ADMIN = 'أدمن'
 CASHIER = 'كاشير'
+DEFAULT_CASHIER_PERMS = {
+    'canReturn': True,
+    'canDiscount': True,
+    'canDebts': True,
+    'canPurchases': False,
+    'canReports': False,
+    'canInventory': False,
+}
+
+
+def _gen_recovery_key():
+    raw = secrets.token_hex(6).upper()
+    return f'NIVO-{raw[0:4]}-{raw[4:8]}-{raw[8:12]}'
+
+
+def _normalize_recovery_key(key):
+    return re.sub(r'[^A-Z0-9]', '', str(key or '').upper())
+
+
+def _parse_xlsx_rows(file_path):
+    ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+    with zipfile.ZipFile(str(file_path), 'r') as zf:
+        shared = []
+        if 'xl/sharedStrings.xml' in zf.namelist():
+            root = ET.fromstring(zf.read('xl/sharedStrings.xml'))
+            for si in root.findall('s:si', ns):
+                parts = [t.text or '' for t in si.iter('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t')]
+                shared.append(''.join(parts))
+        sheet_names = sorted(
+            n for n in zf.namelist()
+            if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')
+        )
+        if not sheet_names:
+            return [], []
+        sheet_root = ET.fromstring(zf.read(sheet_names[0]))
+        def col_index(cell_ref):
+            letters = ''.join(ch for ch in cell_ref if ch.isalpha()).upper()
+            idx = 0
+            for ch in letters:
+                idx = idx * 26 + (ord(ch) - ord('A') + 1)
+            return max(0, idx - 1)
+        matrix = []
+        for row_el in sheet_root.findall('.//s:sheetData/s:row', ns):
+            vals = {}
+            max_col = -1
+            for c_el in row_el.findall('s:c', ns):
+                ref = c_el.attrib.get('r', 'A1')
+                ci = col_index(ref)
+                max_col = max(max_col, ci)
+                t = c_el.attrib.get('t', '')
+                v_el = c_el.find('s:v', ns)
+                is_el = c_el.find('s:is', ns)
+                val = ''
+                if t == 's' and v_el is not None and v_el.text is not None:
+                    si_idx = int(v_el.text)
+                    val = shared[si_idx] if 0 <= si_idx < len(shared) else ''
+                elif t == 'inlineStr' and is_el is not None:
+                    val = ''.join(x.text or '' for x in is_el.iter('{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t'))
+                elif v_el is not None and v_el.text is not None:
+                    val = v_el.text
+                vals[ci] = str(val).strip()
+            if max_col >= 0:
+                arr = [vals.get(i, '') for i in range(max_col + 1)]
+                if any(arr):
+                    matrix.append(arr)
+        if not matrix:
+            return [], []
+        width = max(len(r) for r in matrix)
+        headers = [(matrix[0][i] if i < len(matrix[0]) and matrix[0][i] else f'col_{i+1}') for i in range(width)]
+        rows = []
+        for r in matrix[1:]:
+            rows.append({headers[i]: (r[i] if i < len(r) else '') for i in range(width)})
+        return headers, rows
 
 
 def digest(pin, salt):
@@ -40,6 +119,9 @@ class StoreAPI:
     def __init__(self, path):
         self._path = path
         self._role = None
+        self._actor_name = ''
+        self._actor_id = None
+        self._permissions = dict(DEFAULT_CASHIER_PERMS)
         self._lock = threading.RLock()
         self._rev = -1
         self._retry = 0
@@ -50,6 +132,16 @@ class StoreAPI:
                 CREATE TABLE IF NOT EXISTS users(role TEXT PRIMARY KEY, salt BLOB, token BLOB);
                 CREATE TABLE IF NOT EXISTS store(id INTEGER PRIMARY KEY, revision INTEGER, data TEXT);
                 CREATE TABLE IF NOT EXISTS sales(id INTEGER PRIMARY KEY, data TEXT);
+                CREATE TABLE IF NOT EXISTS cashiers(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT UNIQUE NOT NULL,
+                    salt BLOB NOT NULL,
+                    token BLOB NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    permissions TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
             ''')
             empty = dict(
                 products=[],
@@ -70,7 +162,34 @@ class StoreAPI:
         with closing(sqlite3.connect(self._path)) as db:
             return bool(db.execute('SELECT 1 FROM users').fetchone())
 
+    def _save_recovery_key(self, db, recovery_key):
+        norm = _normalize_recovery_key(recovery_key)
+        salt = os.urandom(16)
+        tok = digest(norm, salt)
+        db.execute(
+            'INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)',
+            ('admin_recovery', json.dumps({'salt': salt.hex(), 'token': tok.hex()})),
+        )
+
+    def _append_auth_audit(self, db, action, details, user_label=None):
+        rev, state = self._read(db)
+        entry = {
+            'date': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+            'user': user_label or self._actor_name or self._role or 'نظام',
+            'action': action,
+            'details': details,
+        }
+        state['authAuditLog'] = [entry] + list(state.get('authAuditLog', []))[:199]
+        data = {k: v for k, v in state.items() if k != 'sales'}
+        db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+        if self._rev == rev:
+            self._rev += 1
+
     def setup(self, admin_pin, cashier_pin):
+        res = self.setup_with_recovery(admin_pin, cashier_pin)
+        return bool(res.get('ok'))
+
+    def setup_with_recovery(self, admin_pin, cashier_pin):
         with self._lock:
             admin_pin = str(admin_pin or '')
             cashier_pin = str(cashier_pin or '')
@@ -82,12 +201,169 @@ class StoreAPI:
                 or min(len(admin_pin), len(cashier_pin)) < 4
                 or max(len(admin_pin), len(cashier_pin)) > 128
             ):
-                return False
+                return {'ok': False, 'error': 'اختر كلمتي مرور مختلفتين (4 خانات على الأقل)'}
+            recovery_key = _gen_recovery_key()
             with closing(sqlite3.connect(self._path)) as db, db:
                 for role, pin in [(ADMIN, admin_pin), (CASHIER, cashier_pin)]:
                     salt = os.urandom(16)
                     db.execute('INSERT INTO users VALUES(?,?,?)', (role, salt, digest(pin, salt)))
-            return True
+                self._save_recovery_key(db, recovery_key)
+                self._append_auth_audit(db, 'recovery_key_regenerated', 'توليد مفتاح استعادة الأدمن عند الإعداد الأول', 'نظام')
+            return {'ok': True, 'recoveryKey': recovery_key}
+
+    def has_recovery_key(self):
+        with closing(sqlite3.connect(self._path)) as db:
+            row = db.execute("SELECT 1 FROM meta WHERE key='admin_recovery'").fetchone()
+            return bool(row)
+
+    def regenerate_recovery_key(self):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه العملية للأدمن فقط'}
+            recovery_key = _gen_recovery_key()
+            with closing(sqlite3.connect(self._path)) as db, db:
+                self._save_recovery_key(db, recovery_key)
+                self._append_auth_audit(db, 'recovery_key_regenerated', 'توليد مفتاح استعادة جديد للأدمن')
+            return {'ok': True, 'recoveryKey': recovery_key}
+
+    def reset_admin_with_recovery(self, recovery_key, new_admin_pin):
+        with self._lock:
+            if time.monotonic() < self._retry:
+                return {'ok': False, 'error': 'انتظر ثانية ثم أعد المحاولة'}
+            norm = _normalize_recovery_key(recovery_key)
+            new_pin = str(new_admin_pin or '')
+            if not norm or len(norm) < 8:
+                return {'ok': False, 'error': 'مفتاح الاستعادة غير صالح'}
+            if not new_pin.strip() or len(new_pin) < 4 or len(new_pin) > 128:
+                return {'ok': False, 'error': 'كلمة مرور الأدمن الجديدة يجب أن تكون 4 خانات على الأقل'}
+            with closing(sqlite3.connect(self._path)) as db, db:
+                row = db.execute("SELECT value FROM meta WHERE key='admin_recovery'").fetchone()
+                if not row:
+                    return {'ok': False, 'error': 'لا يوجد مفتاح استعادة مفعّل في قاعدة البيانات'}
+                saved = json.loads(row[0])
+                salt = bytes.fromhex(saved['salt'])
+                token = bytes.fromhex(saved['token'])
+                if not hmac.compare_digest(token, digest(norm, salt)):
+                    self._retry = time.monotonic() + 1.5
+                    return {'ok': False, 'error': 'مفتاح الاستعادة غير صحيح'}
+                new_salt = os.urandom(16)
+                db.execute('INSERT OR REPLACE INTO users VALUES(?,?,?)', (ADMIN, new_salt, digest(new_pin, new_salt)))
+                self._append_auth_audit(db, 'admin_pin_reset', 'إعادة تعيين كلمة مرور الأدمن محلياً باستخدام مفتاح الاستعادة', 'استعادة الأدمن')
+            return {'ok': True}
+
+    def list_login_accounts(self):
+        with closing(sqlite3.connect(self._path)) as db:
+            rows = db.execute(
+                'SELECT id, name FROM cashiers WHERE enabled=1 ORDER BY id ASC'
+            ).fetchall()
+            return [
+                {'type': 'admin', 'id': 'admin', 'name': ADMIN},
+                {'type': 'legacy_cashier', 'id': 'cashier', 'name': CASHIER},
+            ] + [
+                {'type': 'cashier', 'id': r[0], 'name': r[1]}
+                for r in rows
+            ]
+
+    def _read_cashiers(self, db):
+        rows = db.execute(
+            'SELECT id, name, enabled, permissions, created_at FROM cashiers ORDER BY id ASC'
+        ).fetchall()
+        items = []
+        for r in rows:
+            try:
+                perms = dict(DEFAULT_CASHIER_PERMS, **json.loads(r[3] or '{}'))
+            except Exception:
+                perms = dict(DEFAULT_CASHIER_PERMS)
+            items.append({
+                'id': r[0],
+                'name': r[1],
+                'enabled': bool(r[2]),
+                'permissions': perms,
+                'createdAt': r[4],
+            })
+        return items
+
+    def get_cashiers(self):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه القائمة متاحة للأدمن فقط'}
+            return {'ok': True, 'cashiers': self._read_cashiers(db)}
+
+    def save_cashier(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db, db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه العملية للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الكاشير غير صالحة'}
+            cid = payload.get('id')
+            name = str(payload.get('name') or '').strip()
+            pin = str(payload.get('pin') or '')
+            enabled = 1 if payload.get('enabled', True) else 0
+            raw_perms = payload.get('permissions') or {}
+            perms = {k: bool(raw_perms.get(k, DEFAULT_CASHIER_PERMS[k])) for k in DEFAULT_CASHIER_PERMS}
+            if not name or name == ADMIN:
+                return {'ok': False, 'error': 'أدخل اسماً صالحاً للكاشير'}
+            try:
+                if cid:
+                    row = db.execute('SELECT id FROM cashiers WHERE id=?', (int(cid),)).fetchone()
+                    if not row:
+                        return {'ok': False, 'error': 'حساب الكاشير غير موجود'}
+                    if pin:
+                        if not pin.strip() or len(pin) < 4 or len(pin) > 128:
+                            return {'ok': False, 'error': 'كلمة المرور يجب أن تكون 4 خانات على الأقل'}
+                        salt = os.urandom(16)
+                        db.execute(
+                            'UPDATE cashiers SET name=?, salt=?, token=?, enabled=?, permissions=? WHERE id=?',
+                            (name, salt, digest(pin, salt), enabled, json.dumps(perms), int(cid)),
+                        )
+                    else:
+                        db.execute(
+                            'UPDATE cashiers SET name=?, enabled=?, permissions=? WHERE id=?',
+                            (name, enabled, json.dumps(perms), int(cid)),
+                        )
+                    self._append_auth_audit(db, 'cashier_updated', f'تحديث حساب الكاشير: {name}')
+                else:
+                    if not pin.strip() or len(pin) < 4 or len(pin) > 128:
+                        return {'ok': False, 'error': 'كلمة مرور الكاشير يجب أن تكون 4 خانات على الأقل'}
+                    salt = os.urandom(16)
+                    now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                    db.execute(
+                        'INSERT INTO cashiers(name, salt, token, enabled, permissions, created_at) VALUES(?,?,?,?,?,?)',
+                        (name, salt, digest(pin, salt), enabled, json.dumps(perms), now_iso),
+                    )
+                    self._append_auth_audit(db, 'cashier_created', f'إنشاء حساب كاشير جديد: {name}')
+                items = self._read_cashiers(db)
+                _, st = self._read(db)
+                return {'ok': True, 'cashiers': items, 'state': st}
+            except sqlite3.IntegrityError:
+                return {'ok': False, 'error': 'يوجد كاشير آخر بنفس الاسم'}
+
+    def toggle_cashier(self, cashier_id, enabled):
+        with self._lock, closing(sqlite3.connect(self._path)) as db, db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه العملية للأدمن فقط'}
+            row = db.execute('SELECT name FROM cashiers WHERE id=?', (int(cashier_id),)).fetchone()
+            if not row:
+                return {'ok': False, 'error': 'الحساب غير موجود'}
+            db.execute('UPDATE cashiers SET enabled=? WHERE id=?', (1 if enabled else 0, int(cashier_id)))
+            state_lbl = 'تفعيل' if enabled else 'تعطيل'
+            self._append_auth_audit(db, 'cashier_toggled', f'{state_lbl} حساب الكاشير: {row[0]}')
+            items = self._read_cashiers(db)
+            _, st = self._read(db)
+            return {'ok': True, 'cashiers': items, 'state': st}
+
+    def delete_cashier(self, cashier_id):
+        with self._lock, closing(sqlite3.connect(self._path)) as db, db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه العملية للأدمن فقط'}
+            row = db.execute('SELECT name FROM cashiers WHERE id=?', (int(cashier_id),)).fetchone()
+            if not row:
+                return {'ok': False, 'error': 'الحساب غير موجود'}
+            db.execute('DELETE FROM cashiers WHERE id=?', (int(cashier_id),))
+            self._append_auth_audit(db, 'cashier_deleted', f'حذف حساب الكاشير: {row[0]}')
+            items = self._read_cashiers(db)
+            _, st = self._read(db)
+            return {'ok': True, 'cashiers': items, 'state': st}
 
     def change_pins(self, admin_pin='', cashier_pin=''):
         with self._lock:
@@ -139,12 +415,55 @@ class StoreAPI:
                 self._retry = time.monotonic() + 1
                 return None
             self._role = role
+            self._actor_name = role
+            self._actor_id = None
+            self._permissions = (
+                {k: True for k in DEFAULT_CASHIER_PERMS}
+                if role == ADMIN
+                else dict(DEFAULT_CASHIER_PERMS)
+            )
             self._rev, state = self._read(db)
             return state
+
+    def login_account(self, account_type, identifier, pin):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if time.monotonic() < self._retry:
+                return {'ok': False, 'error': 'انتظر ثانية ثم أعد المحاولة'}
+            pin = str(pin or '')
+            if account_type == 'cashier':
+                row = db.execute(
+                    'SELECT id, name, salt, token, enabled, permissions FROM cashiers WHERE id=?',
+                    (int(identifier),),
+                ).fetchone()
+                if not row:
+                    return {'ok': False, 'error': 'الحساب غير موجود'}
+                if not row[4]:
+                    return {'ok': False, 'error': 'هذا الحساب معطّل حالياً من قبل الأدمن'}
+                if not hmac.compare_digest(row[3], digest(pin, row[2])):
+                    self._retry = time.monotonic() + 1
+                    return {'ok': False, 'error': 'كلمة المرور غير صحيحة'}
+                try:
+                    perms = dict(DEFAULT_CASHIER_PERMS, **json.loads(row[5] or '{}'))
+                except Exception:
+                    perms = dict(DEFAULT_CASHIER_PERMS)
+                self._role = CASHIER
+                self._actor_id = row[0]
+                self._actor_name = row[1]
+                self._permissions = perms
+                self._rev, state = self._read(db)
+                return {'ok': True, 'role': CASHIER, 'actorName': row[1], 'permissions': perms, 'state': state}
+            role = ADMIN if account_type == 'admin' else CASHIER
+            st = self.login(role, pin)
+            if st is None:
+                return {'ok': False, 'error': 'كلمة المرور غير صحيحة'}
+            return {'ok': True, 'role': role, 'actorName': role, 'permissions': self._permissions, 'state': st}
 
     def logout(self):
         with self._lock:
             self._role = None
+            self._actor_name = ''
+            self._actor_id = None
+            self._permissions = dict(DEFAULT_CASHIER_PERMS)
             self._rev = -1
 
     def _sale(self, old, sale):
@@ -339,10 +658,14 @@ class StoreAPI:
                     return {'ok': False, 'error': 'توجد وردية مفتوحة بالفعل لهذا الحساب'}
                 new_id = max((int(s.get('id', 0)) for s in shifts), default=0) + 1
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                shift_type = str(payload.get('shiftType') or 'daily')
+                if shift_type not in ('morning', 'evening', 'daily'):
+                    shift_type = 'daily'
                 shift = {
                     'id': new_id,
                     'user': self._role,
                     'cashierName': cashier_name,
+                    'shiftType': shift_type,
                     'openedAt': now_iso,
                     'openingCash': round(float(opening) * 100) / 100,
                     'status': 'open',
@@ -1395,6 +1718,417 @@ class StoreAPI:
                 except Exception:
                     pass
                 return {'ok': False, 'error': 'فشلت الاستعادة وتم الإبقاء على بياناتك: ' + str(exc)}
+
+    # --- Wholesale Purchases (الجملة / التوريد) ---
+    def create_purchase_invoice(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if self._role != ADMIN and not self._permissions.get('canPurchases'):
+                return {'ok': False, 'error': 'ليس لديك صلاحية تسجيل فواتير المشتريات'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الفاتورة غير صالحة'}
+            supplier_name = str(payload.get('supplierName') or '').strip()
+            supplier_phone = str(payload.get('supplierPhone') or '').strip()
+            invoice_no = str(payload.get('invoiceNo') or '').strip()
+            inv_date = str(payload.get('date') or datetime.now().strftime('%Y-%m-%d'))
+            raw_items = payload.get('items') or []
+            paid_now = payload.get('paidNow', 0)
+            pay_method = str(payload.get('paymentMethod') or 'cash')
+            record_expense = bool(payload.get('recordAsExpense', True))
+            note = str(payload.get('note') or '').strip()
+            if not supplier_name:
+                return {'ok': False, 'error': 'أدخل اسم المورد أو محل الجملة'}
+            if not isinstance(raw_items, list) or not raw_items:
+                return {'ok': False, 'error': 'أضف صنفاً واحداً على الأقل'}
+            if pay_method not in ('cash', 'card'):
+                return {'ok': False, 'error': 'وسيلة الدفع غير صالحة'}
+            if not _is_num(paid_now) or paid_now < 0 or paid_now != paid_now:
+                return {'ok': False, 'error': 'المبلغ المدفوع غير صالح'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                prod_map = {p['id']: p for p in state['products']}
+                clean_items = []
+                total_c = 0
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                purchases = list(state.get('purchases', []))
+                new_id = max((int(x.get('id', 0)) for x in purchases), default=0) + 1
+                inv_no_final = invoice_no or f'PUR-{str(new_id).zfill(4)}'
+
+                for it in raw_items:
+                    pid = it.get('productId')
+                    p = prod_map.get(pid)
+                    if not p:
+                        db.rollback()
+                        return {'ok': False, 'error': f'الصنف غير موجود (ID: {pid})'}
+                    total_units = it.get('totalUnits', 0)
+                    unit_cost = it.get('unitCost', 0)
+                    line_total = it.get('lineTotal', 0)
+                    if not _is_num(total_units) or total_units <= 0 or not _is_num(unit_cost) or unit_cost < 0:
+                        db.rollback()
+                        return {'ok': False, 'error': f'كمية أو تكلفة غير صالحة للصنف {p.get("name")}'}
+                    lt_c = round(float(line_total) * 100)
+                    total_c += lt_c
+                    old_stock = p['stock']
+                    if p.get('unit') == 'weight':
+                        new_stock = _round_qty((_qty_milli(old_stock) + _qty_milli(total_units)) / 1000)
+                    else:
+                        new_stock = int(round(old_stock)) + int(round(total_units))
+                    p['stock'] = new_stock
+                    if unit_cost > 0:
+                        p['cost'] = round(float(unit_cost) * 100) / 100
+                        bs = p.get('boxSize')
+                        if bs and int(bs) > 1:
+                            p['boxCost'] = round(float(unit_cost) * int(bs) * 100) / 100
+                    state['moves'].insert(0, {
+                        'date': now_iso,
+                        'name': p.get('name', ''),
+                        'from': old_stock,
+                        'to': new_stock,
+                        'reason': f'توريد فاتورة شراء {inv_no_final} ({supplier_name})',
+                    })
+                    clean_items.append({
+                        'productId': pid,
+                        'name': p.get('name', ''),
+                        'unit': p.get('unit', 'piece'),
+                        'mode': str(it.get('mode') or ('weight' if p.get('unit') == 'weight' else 'piece')),
+                        'boxSize': int(it.get('boxSize') or 0) or None,
+                        'qtyEntered': float(it.get('qtyEntered') or total_units),
+                        'totalUnits': _round_qty(total_units) if p.get('unit') == 'weight' else int(round(total_units)),
+                        'unitCost': round(float(unit_cost) * 100) / 100,
+                        'lineTotal': lt_c / 100,
+                    })
+
+                paid_c = round(float(paid_now) * 100)
+                if total_c <= 0:
+                    db.rollback()
+                    return {'ok': False, 'error': 'إجمالي الفاتورة يجب أن يكون أكبر من صفر'}
+                if paid_c > total_c:
+                    db.rollback()
+                    return {'ok': False, 'error': 'المبلغ المدفوع يتجاوز إجمالي الفاتورة'}
+                status = 'paid' if paid_c >= total_c else ('partial' if paid_c > 0 else 'unpaid')
+                inv = {
+                    'id': new_id,
+                    'invoiceNo': inv_no_final,
+                    'supplierName': supplier_name,
+                    'date': inv_date,
+                    'items': clean_items,
+                    'total': total_c / 100,
+                    'paid': paid_c / 100,
+                    'paymentStatus': status,
+                    'paymentMethod': pay_method,
+                    'linkedExpense': bool(record_expense and paid_c > 0),
+                    'user': self._actor_name or self._role,
+                    'createdAt': now_iso,
+                    'payments': ([{
+                        'date': now_iso,
+                        'user': self._actor_name or self._role,
+                        'amount': paid_c / 100,
+                        'method': pay_method,
+                        'note': 'دفعة عند تسجيل فاتورة الشراء',
+                    }] if paid_c > 0 else []),
+                }
+                if supplier_phone:
+                    inv['supplierPhone'] = supplier_phone
+                if note:
+                    inv['note'] = note
+                state['purchases'] = [inv] + purchases
+                if record_expense and paid_c > 0:
+                    exp = {
+                        'id': int(time.time() * 1000),
+                        'title': f'شراء جملة: {supplier_name} ({inv_no_final})',
+                        'amount': paid_c / 100,
+                        'category': 'مشتريات جملة',
+                        'date': inv_date,
+                        'user': self._actor_name or self._role,
+                        'createdAt': now_iso,
+                        'paymentMethod': pay_method,
+                        'purchaseId': new_id,
+                    }
+                    if note:
+                        exp['note'] = note
+                    state['expenses'] = [exp] + list(state.get('expenses', []))
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'invoice': inv}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر حفظ فاتورة المشتريات: ' + str(exc)}
+
+    def pay_supplier_invoice(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if self._role != ADMIN and not self._permissions.get('canPurchases'):
+                return {'ok': False, 'error': 'ليس لديك صلاحية سداد الموردين'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات السداد غير صالحة'}
+            purchase_id = payload.get('purchaseId')
+            amount = payload.get('amount')
+            method = str(payload.get('method') or 'cash')
+            record_expense = bool(payload.get('recordAsExpense', True))
+            note = str(payload.get('note') or '').strip()
+            if type(purchase_id) is not int or method not in ('cash', 'card') or not _is_num(amount) or amount <= 0:
+                return {'ok': False, 'error': 'تحقق من المبلغ ووسيلة الدفع'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                purchases = list(state.get('purchases', []))
+                idx = next((i for i, x in enumerate(purchases) if x.get('id') == purchase_id), None)
+                if idx is None:
+                    db.rollback()
+                    return {'ok': False, 'error': 'فاتورة المشتريات غير موجودة'}
+                inv = dict(purchases[idx])
+                tot_c = round(float(inv.get('total', 0) or 0) * 100)
+                paid_c = round(float(inv.get('paid', 0) or 0) * 100)
+                amt_c = round(float(amount) * 100)
+                rem_c = max(0, tot_c - paid_c)
+                if amt_c > rem_c:
+                    db.rollback()
+                    return {'ok': False, 'error': f'المبلغ يتجاوز المتبقي للمورد ({rem_c / 100:.2f} د.ل)'}
+                new_paid_c = paid_c + amt_c
+                inv['paid'] = new_paid_c / 100
+                inv['paymentStatus'] = 'paid' if new_paid_c >= tot_c else 'partial'
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                inv['payments'] = list(inv.get('payments', [])) + [{
+                    'date': now_iso,
+                    'user': self._actor_name or self._role,
+                    'amount': amt_c / 100,
+                    'method': method,
+                    'note': note or 'سداد للمورد',
+                }]
+                purchases[idx] = inv
+                state['purchases'] = purchases
+                if record_expense:
+                    state['expenses'] = [{
+                        'id': int(time.time() * 1000),
+                        'title': f"سداد مورد: {inv['supplierName']} ({inv['invoiceNo']})",
+                        'amount': amt_c / 100,
+                        'category': 'مشتريات جملة',
+                        'date': datetime.now().strftime('%Y-%m-%d'),
+                        'user': self._actor_name or self._role,
+                        'createdAt': now_iso,
+                        'paymentMethod': method,
+                        'purchaseId': purchase_id,
+                    }] + list(state.get('expenses', []))
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'invoice': inv}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر تسجيل سداد المورد: ' + str(exc)}
+
+    # --- Data Import & Migration Wizard ---
+    def pick_import_file(self):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'أداة الاستيراد متاحة للأدمن فقط'}
+            if self._window is None:
+                return {'ok': False, 'error': 'نافذة اختيار الملفات غير متاحة'}
+            try:
+                import webview
+                chosen = self._window.create_file_dialog(
+                    webview.FileDialog.OPEN,
+                    directory=str(Path.home() / 'Documents'),
+                    allow_multiple=False,
+                    file_types=('Data files (*.xlsx;*.csv;*.sqlite;*.db)', 'All files (*.*)'),
+                )
+                if not chosen:
+                    return {'ok': False, 'cancelled': True}
+                picked = chosen[0] if isinstance(chosen, (list, tuple)) else chosen
+                return self.parse_import_file(str(picked))
+            except Exception as exc:
+                return {'ok': False, 'error': 'تعذّر فتح نافذة الملفات: ' + str(exc)}
+
+    def parse_import_file(self, file_path, table_name=None):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'أداة الاستيراد متاحة للأدمن فقط'}
+            p = Path(str(file_path))
+            if not p.exists() or not p.is_file():
+                return {'ok': False, 'error': 'الملف غير موجود'}
+            ext = p.suffix.lower()
+            try:
+                if ext == '.xlsx':
+                    headers, rows = _parse_xlsx_rows(p)
+                    return {'ok': True, 'filePath': str(p), 'fileName': p.name, 'fileType': 'xlsx', 'headers': headers, 'rows': rows[:2000], 'totalRows': len(rows)}
+                if ext == '.csv':
+                    raw_bytes = p.read_bytes()
+                    text = None
+                    for enc in ('utf-8-sig', 'utf-8', 'cp1256', 'latin-1'):
+                        try:
+                            text = raw_bytes.decode(enc)
+                            break
+                        except Exception:
+                            continue
+                    if text is None:
+                        return {'ok': False, 'error': 'تعذّر قراءة ترميز ملف CSV'}
+                    sample = text[:2048]
+                    delim = ';' if sample.count(';') > sample.count(',') else ','
+                    reader = csv.DictReader(io.StringIO(text), delimiter=delim)
+                    headers = [str(h).strip() for h in (reader.fieldnames or []) if h]
+                    rows = [{k.strip(): str(v or '').strip() for k, v in r.items() if k} for r in reader]
+                    return {'ok': True, 'filePath': str(p), 'fileName': p.name, 'fileType': 'csv', 'headers': headers, 'rows': rows[:2000], 'totalRows': len(rows)}
+                if ext in ('.sqlite', '.db'):
+                    with closing(sqlite3.connect(str(p))) as src:
+                        tables = [r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()]
+                        if not tables:
+                            return {'ok': False, 'error': 'قاعدة البيانات لا تحتوي على جداول'}
+                        chosen_tbl = table_name if table_name in tables else tables[0]
+                        cur = src.execute(f'SELECT * FROM "{chosen_tbl.replace(chr(34), "")}" LIMIT 2000')
+                        headers = [d[0] for d in cur.description or []]
+                        rows = [{headers[i]: ('' if r[i] is None else str(r[i])) for i in range(len(headers))} for r in cur.fetchall()]
+                        return {'ok': True, 'filePath': str(p), 'fileName': p.name, 'fileType': 'sqlite', 'tables': tables, 'selectedTable': chosen_tbl, 'headers': headers, 'rows': rows, 'totalRows': len(rows)}
+                return {'ok': False, 'error': 'صيغة الملف غير مدعومة. استخدم xlsx أو csv أو sqlite/db'}
+            except Exception as exc:
+                return {'ok': False, 'error': 'تعذّر قراءة الملف: ' + str(exc)}
+
+    def commit_import(self, payload):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'الاستيراد متاح للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الاستيراد غير صالحة'}
+            entity = str(payload.get('entity') or 'products')
+            dup_mode = str(payload.get('duplicateMode') or 'skip')
+            items = payload.get('items') or []
+            if entity not in ('products', 'customers') or not isinstance(items, list) or not items:
+                return {'ok': False, 'error': 'لا توجد صفوف صالحة للاستيراد'}
+            try:
+                safety = self._create_auto_backup(prefix='NIVO-pre-import')
+            except Exception as exc:
+                return {'ok': False, 'error': 'فشل أخذ النسخة الاحتياطية التلقائية قبل الاستيراد: ' + str(exc)}
+            with closing(sqlite3.connect(self._path)) as db:
+                try:
+                    db.execute('BEGIN IMMEDIATE')
+                    rev, state = self._read(db)
+                    if self._rev != rev:
+                        db.rollback()
+                        return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                    added = 0
+                    updated = 0
+                    skipped = 0
+                    now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                    if entity == 'products':
+                        prods = list(state.get('products', []))
+                        next_id = max((int(p.get('id', 0)) for p in prods), default=0) + 1
+                        for it in items:
+                            name = str(it.get('name') or '').strip()
+                            if not name:
+                                skipped += 1
+                                continue
+                            code = str(it.get('code') or '').strip()
+                            price = float(it.get('price', 0) or 0)
+                            cost = float(it.get('cost', 0) or 0)
+                            stock = float(it.get('stock', 0) or 0)
+                            if price <= 0 or cost < 0 or stock < 0:
+                                skipped += 1
+                                continue
+                            is_w = it.get('unit') == 'weight'
+                            bs = int(it.get('boxSize') or 0)
+                            exp_d = str(it.get('expiryDate') or '').strip()
+                            match_idx = next((i for i, x in enumerate(prods) if code and not x.get('hidden') and x.get('code') == code), None)
+                            if match_idx is not None:
+                                if dup_mode == 'update':
+                                    cur_p = dict(prods[match_idx])
+                                    cur_p['name'] = name
+                                    cur_p['price'] = round(price * 100) / 100
+                                    cur_p['cost'] = round(cost * 100) / 100
+                                    cur_p['stock'] = _round_qty(stock) if is_w else int(stock)
+                                    if bs > 1:
+                                        cur_p['boxSize'] = bs
+                                    if exp_d:
+                                        cur_p['expiryDate'] = exp_d
+                                    prods[match_idx] = cur_p
+                                    updated += 1
+                                else:
+                                    skipped += 1
+                            else:
+                                new_p = {
+                                    'id': next_id,
+                                    'name': name,
+                                    'code': code,
+                                    'cat': 0,
+                                    'price': round(price * 100) / 100,
+                                    'cost': round(cost * 100) / 100,
+                                    'stock': _round_qty(stock) if is_w else int(stock),
+                                    'pic': '',
+                                }
+                                if is_w:
+                                    new_p['unit'] = 'weight'
+                                if bs > 1 and not is_w:
+                                    new_p['boxSize'] = bs
+                                if exp_d:
+                                    new_p['expiryDate'] = exp_d
+                                prods.insert(0, new_p)
+                                next_id += 1
+                                added += 1
+                        state['products'] = prods
+                    else:
+                        custs = list(state.get('customers', []))
+                        next_id = max((int(c.get('id', 0)) for c in custs), default=0) + 1
+                        for it in items:
+                            name = str(it.get('name') or '').strip()
+                            if not name:
+                                skipped += 1
+                                continue
+                            phone = str(it.get('phone') or '').strip()
+                            note = str(it.get('note') or '').strip()
+                            match_idx = next((i for i, x in enumerate(custs) if x.get('name', '').strip().lower() == name.lower()), None)
+                            if match_idx is not None:
+                                if dup_mode == 'update':
+                                    cur_c = dict(custs[match_idx])
+                                    if phone:
+                                        cur_c['phone'] = phone
+                                    if note:
+                                        cur_c['note'] = note
+                                    custs[match_idx] = cur_c
+                                    updated += 1
+                                else:
+                                    skipped += 1
+                            else:
+                                new_c = {'id': next_id, 'name': name, 'phone': phone, 'createdAt': now_iso}
+                                if note:
+                                    new_c['note'] = note
+                                custs.insert(0, new_c)
+                                next_id += 1
+                                added += 1
+                        state['customers'] = custs
+                    data = {k: v for k, v in state.items() if k != 'sales'}
+                    db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                    db.commit()
+                    self._rev += 1
+                    return {
+                        'ok': True,
+                        'state': state,
+                        'added': added,
+                        'updated': updated,
+                        'skipped': skipped,
+                        'safetyFileName': safety.name,
+                    }
+                except Exception as exc:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    return {'ok': False, 'error': 'تعذّر إتمام الاستيراد: ' + str(exc)}
 
 
 if __name__ == '__main__':

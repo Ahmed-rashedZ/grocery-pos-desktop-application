@@ -154,10 +154,68 @@ export type DebtPayment = {
   allocations: { saleId: number; amount: number }[];
   editLog?: DebtPaymentEditLog[];
 };
+export type ShiftType = "morning" | "evening" | "daily";
+export type CashierPermissions = {
+  canReturn: boolean;
+  canDiscount: boolean;
+  canDebts: boolean;
+  canPurchases: boolean;
+  canReports: boolean;
+  canInventory: boolean;
+};
+export type CashierAccount = {
+  id: number;
+  name: string;
+  enabled: boolean;
+  permissions: CashierPermissions;
+  createdAt: string;
+};
+export type AuthAuditEntry = {
+  date: string;
+  user: string;
+  action: "admin_pin_reset" | "recovery_key_regenerated" | "cashier_created" | "cashier_updated" | "cashier_toggled" | "cashier_deleted";
+  details: string;
+};
+export type PurchaseItem = {
+  productId: number;
+  name: string;
+  unit: "piece" | "weight";
+  mode: "piece" | "box" | "weight";
+  boxSize?: number;
+  qtyEntered: number;
+  totalUnits: number;
+  unitCost: number;
+  lineTotal: number;
+};
+export type PurchasePaymentRecord = {
+  date: string;
+  user: string;
+  amount: number;
+  method: "cash" | "card";
+  note?: string;
+};
+export type PurchaseInvoice = {
+  id: number;
+  invoiceNo: string;
+  supplierName: string;
+  supplierPhone?: string;
+  date: string;
+  items: PurchaseItem[];
+  total: number;
+  paid: number;
+  paymentStatus: "paid" | "partial" | "unpaid";
+  paymentMethod?: "cash" | "card";
+  linkedExpense?: boolean;
+  note?: string;
+  user: string;
+  createdAt: string;
+  payments?: PurchasePaymentRecord[];
+};
 export type Shift = {
   id: number;
   user: string;
   cashierName?: string;
+  shiftType?: ShiftType;
   openedAt: string;
   openingCash: number;
   closedAt?: string;
@@ -209,6 +267,7 @@ export type Expense = {
   createdAt?: string;
   shiftId?: number;
   paymentMethod?: "cash" | "card";
+  purchaseId?: number;
 };
 export type Store = {
   products: Product[];
@@ -225,6 +284,8 @@ export type Store = {
   customers?: Customer[];
   debtPayments?: DebtPayment[];
   debtAuditLog?: DebtAuditEntry[];
+  purchases?: PurchaseInvoice[];
+  authAuditLog?: AuthAuditEntry[];
   categories?: Category[];
   scaleConfig?: ScaleBarcodeConfig;
   name: string;
