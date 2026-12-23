@@ -4,6 +4,7 @@ import {
   STORE_STORAGE_KEY,
   Product,
   Sale,
+  Shift,
   Expense,
   Category,
   money,
@@ -95,6 +96,7 @@ type Props = {
   onRestore: (s: Store) => void;
   notify: (s: string) => void;
   openReceipt: (s: Sale) => void;
+  onRequestCloseShift?: (sh: Shift) => void;
 };
 
 type BackupPreview = {
@@ -253,6 +255,7 @@ export default function Manager({
   admin,
   user,
   openReceipt,
+  onRequestCloseShift,
 }: Props) {
   const [edit, set] = useState<Product | null>(null),
     [detailProduct, setDetailProduct] = useState<Product | null>(null),
@@ -1765,6 +1768,7 @@ export default function Manager({
               onUpdateStore={onRestore}
               notify={notify}
               openReceipt={openReceipt}
+              onRequestCloseShift={onRequestCloseShift}
             />
           ) : (
             <>

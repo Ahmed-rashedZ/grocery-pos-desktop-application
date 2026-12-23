@@ -127,6 +127,7 @@ class StoreAPI:
         self._retry = 0
         self._window = None
         self._pending_restore = None
+        self._last_error = ''
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS users(role TEXT PRIMARY KEY, salt BLOB, token BLOB);
@@ -224,7 +225,8 @@ class StoreAPI:
             with closing(sqlite3.connect(self._path)) as db, db:
                 self._save_recovery_key(db, recovery_key)
                 self._append_auth_audit(db, 'recovery_key_regenerated', 'توليد مفتاح استعادة جديد للأدمن')
-            return {'ok': True, 'recoveryKey': recovery_key}
+                _, st = self._read(db)
+            return {'ok': True, 'recoveryKey': recovery_key, 'state': st}
 
     def reset_admin_with_recovery(self, recovery_key, new_admin_pin):
         with self._lock:
@@ -466,41 +468,62 @@ class StoreAPI:
             self._permissions = dict(DEFAULT_CASHIER_PERMS)
             self._rev = -1
 
+    def last_save_error(self):
+        return self._last_error
+
     def _sale(self, old, sale):
-        if sale['id'] != len(old['sales']) + 1 or sale['user'] != self._role or not sale['items'] or sale.get('voided'):
+        if sale['id'] != len(old['sales']) + 1:
+            self._last_error = 'رقم الفاتورة غير متطابق مع السجل — أعد تحميل البيانات'
+            return False
+        if sale['user'] != self._role:
+            self._last_error = 'صلاحية المستخدم غير مطابقة للحساب المفتوح'
+            return False
+        if not sale['items'] or sale.get('voided'):
+            self._last_error = 'لا توجد أصناف صالحة في الفاتورة'
             return False
         products = {p['id']: p for p in old['products'] if not p.get('hidden')}
         subtotal = 0
         for line in sale['items']:
             p = products.pop(line['id'], None)
             qty = line['qty']
-            if p is None or line != dict(p, qty=qty):
+            if p is None:
+                self._last_error = f'الصنف "{line.get("name", line.get("id"))}" غير موجود أو مخفي'
+                return False
+            if line != dict(p, qty=qty):
+                self._last_error = f'بيانات الصنف "{p.get("name", p.get("id"))}" تغيّرت — أعد فتح الشاشة'
                 return False
             if p.get('unit') == 'weight':
                 if not _is_num(qty) or qty <= 0 or qty != qty:
+                    self._last_error = f'الوزن غير صالح للصنف "{p.get("name")}"'
                     return False
                 qty_m = _qty_milli(qty)
                 if abs(float(qty) * 1000 - qty_m) > 1e-5:
+                    self._last_error = f'الوزن للصنف "{p.get("name")}" يتجاوز 3 خانات عشرية'
                     return False
                 stock_m = _qty_milli(p['stock'])
                 if qty_m <= 0 or qty_m > stock_m:
+                    self._last_error = f'الكمية المطلوبة من "{p.get("name")}" أكبر من المتوفر ({p["stock"]})'
                     return False
                 p['stock'] = _round_qty((stock_m - qty_m) / 1000)
             else:
                 if type(qty) is not int or not 0 < qty <= p['stock']:
+                    self._last_error = f'الكمية المطلوبة من "{p.get("name")}" أكبر من المتوفر ({p["stock"]})'
                     return False
                 p['stock'] -= qty
             subtotal += _line_cents(p['price'], qty)
         if not (0 <= sale['discount'] <= subtotal/100 and sale['method'] in ('نقدي', 'بطاقة', 'مقسم', 'آجل')):
+            self._last_error = 'قيمة الخصم أو طريقة الدفع غير صالحة'
             return False
         total_cents = round(sale['total'] * 100)
         if subtotal - round(sale['discount'] * 100) != total_cents:
+            self._last_error = 'إجمالي الفاتورة غير مطابق لمجموع الأصناف والخصم'
             return False
         if sale['method'] == 'آجل':
             cid = sale.get('customerId')
             customers = old.get('customers', [])
             cust = next((c for c in customers if c.get('id') == cid), None)
             if not cust:
+                self._last_error = 'الزبون المحدد للفاتورة الآجلة غير موجود'
                 return False
             if (
                 round(float(sale.get('cashPaid', 0) or 0) * 100) != 0
@@ -508,25 +531,31 @@ class StoreAPI:
                 or round(float(sale.get('creditPaid', 0) or 0) * 100) != 0
                 or round(float(sale.get('paid', 0) or 0) * 100) != 0
             ):
+                self._last_error = 'بيانات الدفع للفاتورة الآجلة غير صالحة'
                 return False
         else:
             if sale['paid'] < sale['total']:
+                self._last_error = 'المبلغ المدفوع أقل من إجمالي الفاتورة'
                 return False
         if sale['method'] == 'مقسم':
             cash_paid = sale.get('cashPaid')
             card_paid = sale.get('cardPaid')
             if not isinstance(cash_paid, (int, float)) or not isinstance(card_paid, (int, float)):
+                self._last_error = 'تفاصيل الدفع المقسم غير صالحة'
                 return False
             if cash_paid < 0 or card_paid < 0 or round(cash_paid * 100) + round(card_paid * 100) != total_cents:
+                self._last_error = 'مجموع الكاش والبطاقة لا يساوي إجمالي الفاتورة'
                 return False
             cash_received = sale.get('cashReceived', cash_paid)
             if not isinstance(cash_received, (int, float)) or round(cash_received * 100) + round(card_paid * 100) != round(sale['paid'] * 100):
+                self._last_error = 'المبلغ المستلم لا يطابق تفاصيل الدفع المقسم'
                 return False
         shift_id = sale.get('shiftId')
         if shift_id is not None:
             shifts = old.get('shifts', [])
             sh = next((x for x in shifts if x.get('id') == shift_id), None)
             if not sh or sh.get('status') != 'open' or sh.get('user') != self._role:
+                self._last_error = 'الوردية المرتبطة بالفاتورة غير مفتوحة أو لا تخص حسابك'
                 return False
         old['sales'].insert(0, sale)
         return True
@@ -653,9 +682,18 @@ class StoreAPI:
                     db.rollback()
                     return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
                 shifts = list(state.get('shifts', []))
-                if any(s.get('status') == 'open' and s.get('user') == self._role for s in shifts):
+                existing_open = next((s for s in shifts if s.get('status') == 'open'), None)
+                if existing_open:
+                    owner = str(existing_open.get('cashierName') or existing_open.get('user') or 'كاشير').strip()
+                    sh_type_map = {'morning': 'صباحية', 'evening': 'مسائية', 'daily': 'يومية'}
+                    t_lbl = sh_type_map.get(existing_open.get('shiftType'), '')
+                    t_part = f' ({t_lbl})' if t_lbl else ''
                     db.rollback()
-                    return {'ok': False, 'error': 'توجد وردية مفتوحة بالفعل لهذا الحساب'}
+                    return {
+                        'ok': False,
+                        'error': f'لا يمكن فتح وردية جديدة حالياً: توجد وردية مفتوحة رقم #{existing_open.get("id")}{t_part} باسم "{owner}". يرجى إغلاقها أولاً أو التواصل مع الأدمن.',
+                        'openShift': existing_open,
+                    }
                 new_id = max((int(s.get('id', 0)) for s in shifts), default=0) + 1
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                 shift_type = str(payload.get('shiftType') or 'daily')
@@ -760,9 +798,15 @@ class StoreAPI:
                 if target.get('status') == 'closed':
                     db.rollback()
                     return {'ok': False, 'error': 'الوردية مغلقة بالفعل'}
-                if self._role != ADMIN and target.get('user') != self._role:
+                actor_label = str(self._actor_name or self._role or '').strip()
+                target_label = str(target.get('cashierName') or target.get('user') or '').strip()
+                is_other_owner = (
+                    target.get('user') != self._role
+                    or (target.get('user') != ADMIN and bool(actor_label) and target_label != actor_label)
+                )
+                if is_other_owner and self._role != ADMIN:
                     db.rollback()
-                    return {'ok': False, 'error': 'لا يمكنك إغلاق وردية مستخدم آخر'}
+                    return {'ok': False, 'error': f'لا يمكنك إغلاق وردية الكاشير "{target_label}" (#{target.get("id")}). يرجى التواصل مع الأدمن.'}
                 closed_at = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                 target['closedAt'] = closed_at
                 m = self._calc_shift_metrics(
@@ -773,12 +817,26 @@ class StoreAPI:
                 )
                 actual_val = round(float(actual) * 100) / 100
                 variance_val = round((actual_val - m['expectedCash']) * 100) / 100
+                force_closed = bool(self._role == ADMIN and is_other_owner)
                 target.update(m)
                 target['status'] = 'closed'
                 target['actualCash'] = actual_val
                 target['variance'] = variance_val
+                if actor_label:
+                    target['closedBy'] = actor_label
                 if note:
                     target['note'] = note
+                if force_closed:
+                    force_reason = note or 'تصكير إجباري بواسطة الأدمن'
+                    target['forceClosed'] = True
+                    target['forceCloseReason'] = force_reason
+                    audit_entry = {
+                        'date': closed_at,
+                        'user': actor_label or ADMIN,
+                        'action': 'shift_force_closed',
+                        'details': f'تصكير إجباري للوردية #{target.get("id")} (الكاشير: {target_label}) • المتوقع: {m["expectedCash"]:.2f} • الفعلي: {actual_val:.2f} • السبب: {force_reason}',
+                    }
+                    state['authAuditLog'] = [audit_entry] + list(state.get('authAuditLog', []))[:199]
                 shifts[idx] = target
                 state['shifts'] = shifts
                 data = {k: v for k, v in state.items() if k != 'sales'}
@@ -1520,36 +1578,64 @@ class StoreAPI:
 
     def save(self, state):
         with self._lock, closing(sqlite3.connect(self._path)) as db, db:
+            self._last_error = ''
             if not self._role:
+                self._last_error = 'انتهت جلسة الدخول — سجّل الدخول مجدداً'
                 return False
-            db.execute('BEGIN IMMEDIATE')
-            rev, old = self._read(db)
-            if self._rev != rev:
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, old = self._read(db)
+                if self._rev != rev:
+                    self._last_error = 'تغيّرت البيانات في قاعدة البيانات — أعد تسجيل الدخول أو حدّث الشاشة'
+                    return False
+                # Protect closed shifts from being altered or deleted via generic save()
+                old_closed = {s['id']: s for s in old.get('shifts', []) if s.get('status') == 'closed'}
+                new_shifts_map = {s['id']: s for s in state.get('shifts', []) if isinstance(s, dict) and 'id' in s}
+                for sid, closed_shift in old_closed.items():
+                    if new_shifts_map.get(sid) != closed_shift:
+                        self._last_error = 'لا يمكن تعديل وردية مغلقة إلا بصلاحية الأدمن من شاشة الورديات'
+                        return False
+                sales = state['sales']
+                persist_state = state
+                if len(sales) == len(old['sales']) + 1:
+                    if not self._sale(old, sales[0]):
+                        return False
+                    # Ignore client-injected default keys missing from SQLite (e.g. migrateStore
+                    # adding categories/scaleConfig) and server-managed authAuditLog so valid
+                    # sales never fail state != old while any real field tamper stays blocked.
+                    client_default_keys = {'categories', 'scaleConfig'}
+                    all_keys = set(old.keys()) | set(state.keys())
+                    bad_keys = []
+                    for k in all_keys:
+                        if k == 'authAuditLog':
+                            continue
+                        if k in client_default_keys and k not in old:
+                            continue
+                        if state.get(k) != old.get(k):
+                            bad_keys.append(k)
+                    if bad_keys:
+                        self._last_error = f'تعارض في البيانات أثناء حفظ الفاتورة ({", ".join(sorted(bad_keys))})'
+                        return False
+                    db.execute('INSERT INTO sales VALUES (?,?)', (sales[0]['id'], json.dumps(sales[0], ensure_ascii=False)))
+                    persist_state = old
+                elif self._role == ADMIN and len(sales) == len(old['sales']):
+                    changed = [(a,b) for a,b in zip(old['sales'], sales) if a != b]
+                    if any(a.get('voided') or b != dict(a, voided=True) for a,b in changed):
+                        self._last_error = 'لا يمكن تعديل محتوى فاتورة سابقة مباشرة'
+                        return False
+                    for _, s in changed:
+                        db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), s['id']))
+                else:
+                    self._last_error = 'ليس لديك صلاحية تنفيذ هذا التعديل'
+                    return False
+                data = {k:v for k,v in persist_state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return True
+            except Exception as exc:
+                self._last_error = f'تعذّر الحفظ في قاعدة البيانات: {exc}'
                 return False
-            # Protect closed shifts from being altered or deleted via generic save()
-            old_closed = {s['id']: s for s in old.get('shifts', []) if s.get('status') == 'closed'}
-            new_shifts_map = {s['id']: s for s in state.get('shifts', []) if isinstance(s, dict) and 'id' in s}
-            for sid, closed_shift in old_closed.items():
-                if new_shifts_map.get(sid) != closed_shift:
-                    return False
-            sales = state['sales']
-            if len(sales) == len(old['sales']) + 1:
-                if not self._sale(old, sales[0]) or state != old:
-                    return False
-                db.execute('INSERT INTO sales VALUES (?,?)', (sales[0]['id'], json.dumps(sales[0], ensure_ascii=False)))
-            elif self._role == ADMIN and len(sales) == len(old['sales']):
-                changed = [(a,b) for a,b in zip(old['sales'], sales) if a != b]
-                if any(a.get('voided') or b != dict(a, voided=True) for a,b in changed):
-                    return False
-                for _, s in changed:
-                    db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), s['id']))
-            else:
-                return False
-            data = {k:v for k,v in state.items() if k != 'sales'}
-            db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
-            db.commit()
-            self._rev += 1
-            return True
 
     def _validate_backup_file(self, file_path):
         p = Path(file_path)
@@ -1720,6 +1806,138 @@ class StoreAPI:
                 return {'ok': False, 'error': 'فشلت الاستعادة وتم الإبقاء على بياناتك: ' + str(exc)}
 
     # --- Wholesale Purchases (الجملة / التوريد) ---
+    def _apply_purchase_price_sync(self, p, it):
+        unit_cost = it.get('unitCost', 0)
+        line_total = it.get('lineTotal', 0)
+        qty_entered = float(it.get('qtyEntered') or 0)
+        mode = str(it.get('mode') or ('weight' if p.get('unit') == 'weight' else 'piece'))
+        bs = int(p.get('boxSize') or 0)
+        if _is_num(unit_cost) and float(unit_cost) > 0:
+            p['cost'] = round(float(unit_cost) * 100) / 100
+            if bs > 1:
+                if mode == 'box' and qty_entered > 0:
+                    p['boxCost'] = round((float(line_total) / qty_entered) * 100) / 100
+                else:
+                    p['boxCost'] = round(float(unit_cost) * bs * 100) / 100
+        unit_sale = it.get('unitSalePrice')
+        box_sale = it.get('boxSalePrice')
+        if _is_num(unit_sale) and float(unit_sale) > 0:
+            p['price'] = round(float(unit_sale) * 100) / 100
+        if bs > 1:
+            if _is_num(box_sale) and float(box_sale) > 0:
+                p['boxPrice'] = round(float(box_sale) * 100) / 100
+            elif _is_num(unit_sale) and float(unit_sale) > 0:
+                p['boxPrice'] = round(float(unit_sale) * bs * 100) / 100
+
+    def _clean_purchase_line(self, p, it):
+        pid = p['id']
+        total_units = it.get('totalUnits', 0)
+        unit_cost = it.get('unitCost', 0)
+        line_total = it.get('lineTotal', 0)
+        if not _is_num(total_units) or total_units <= 0 or not _is_num(unit_cost) or unit_cost < 0:
+            return None, f'كمية أو تكلفة غير صالحة للصنف {p.get("name")}'
+        lt_c = round(float(line_total) * 100)
+        mode = str(it.get('mode') or ('weight' if p.get('unit') == 'weight' else 'piece'))
+        box_size = int(it.get('boxSize') or 0) or None
+        qty_entered = float(it.get('qtyEntered') or total_units)
+        sale_entered = it.get('salePriceEntered')
+        unit_sale = it.get('unitSalePrice')
+        box_sale = it.get('boxSalePrice')
+        exp_profit = it.get('expectedProfit')
+        if _is_num(sale_entered) and float(sale_entered) < 0:
+            return None, f'سعر البيع غير صالح للصنف {p.get("name")}'
+        clean = {
+            'productId': pid,
+            'name': p.get('name', ''),
+            'unit': p.get('unit', 'piece'),
+            'mode': mode,
+            'boxSize': box_size,
+            'qtyEntered': qty_entered,
+            'totalUnits': _round_qty(total_units) if p.get('unit') == 'weight' else int(round(total_units)),
+            'unitCost': round(float(unit_cost) * 100) / 100,
+            'lineTotal': lt_c / 100,
+        }
+        if _is_num(sale_entered) and float(sale_entered) >= 0:
+            clean['salePriceEntered'] = round(float(sale_entered) * 100) / 100
+        if _is_num(unit_sale) and float(unit_sale) >= 0:
+            clean['unitSalePrice'] = round(float(unit_sale) * 100) / 100
+        if _is_num(box_sale) and float(box_sale) >= 0:
+            clean['boxSalePrice'] = round(float(box_sale) * 100) / 100
+        if _is_num(exp_profit):
+            clean['expectedProfit'] = round(float(exp_profit) * 100) / 100
+        return (clean, lt_c), None
+
+    def create_quick_product(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if self._role != ADMIN and not self._permissions.get('canPurchases') and not self._permissions.get('canInventory'):
+                return {'ok': False, 'error': 'ليس لديك صلاحية إنشاء صنف جديد'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الصنف غير صالحة'}
+            name = str(payload.get('name') or '').strip()
+            code = str(payload.get('code') or '').strip()
+            unit = 'weight' if payload.get('unit') == 'weight' else 'piece'
+            if not name:
+                return {'ok': False, 'error': 'أدخل اسم الصنف الجديد'}
+            raw_cat = payload.get('cat', 0)
+            cat = int(raw_cat) if _is_num(raw_cat) else 0
+            raw_box = payload.get('boxSize')
+            box_size = int(round(float(raw_box))) if (unit == 'piece' and _is_num(raw_box) and float(raw_box) >= 2) else 0
+            cost = round(max(0.0, float(payload.get('cost') or 0)) * 100) / 100
+            price = round(max(0.0, float(payload.get('price') or 0)) * 100) / 100
+            min_stock = payload.get('minStock')
+            expiry_date = str(payload.get('expiryDate') or '').strip()
+            expiry_days = payload.get('expiryAlertDays')
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                if code:
+                    dup = next(
+                        (p for p in state['products'] if not p.get('hidden') and str(p.get('code') or '').strip() == code),
+                        None,
+                    )
+                    if dup:
+                        db.rollback()
+                        return {'ok': False, 'error': f'الباركود "{code}" مستخدم مسبقاً للصنف "{dup.get("name")}"'}
+                new_id = max((int(p.get('id', 0)) for p in state['products']), default=0) + 1
+                prod = {
+                    'id': new_id,
+                    'name': name,
+                    'code': code,
+                    'cat': cat,
+                    'price': price,
+                    'cost': cost,
+                    'stock': 0,
+                    'pic': '',
+                    'unit': unit,
+                }
+                if box_size >= 2:
+                    prod['boxSize'] = box_size
+                    prod['boxCost'] = round(cost * box_size * 100) / 100
+                    prod['boxPrice'] = round(price * box_size * 100) / 100
+                if _is_num(min_stock) and float(min_stock) >= 0:
+                    prod['minStock'] = _round_qty(min_stock) if unit == 'weight' else int(round(float(min_stock)))
+                if expiry_date:
+                    prod['expiryDate'] = expiry_date
+                if _is_num(expiry_days) and float(expiry_days) >= 0:
+                    prod['expiryAlertDays'] = int(round(float(expiry_days)))
+                state['products'].insert(0, prod)
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'product': prod}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر إنشاء الصنف الجديد: ' + str(exc)}
+
     def create_purchase_invoice(self, payload):
         with self._lock, closing(sqlite3.connect(self._path)) as db:
             if not self._role:
@@ -1734,6 +1952,9 @@ class StoreAPI:
             inv_date = str(payload.get('date') or datetime.now().strftime('%Y-%m-%d'))
             raw_items = payload.get('items') or []
             paid_now = payload.get('paidNow', 0)
+            pay_mode_raw = str(payload.get('paymentMode') or '')
+            raw_cash = payload.get('cashPaid')
+            raw_card = payload.get('cardPaid')
             pay_method = str(payload.get('paymentMethod') or 'cash')
             record_expense = bool(payload.get('recordAsExpense', True))
             note = str(payload.get('note') or '').strip()
@@ -1743,8 +1964,23 @@ class StoreAPI:
                 return {'ok': False, 'error': 'أضف صنفاً واحداً على الأقل'}
             if pay_method not in ('cash', 'card'):
                 return {'ok': False, 'error': 'وسيلة الدفع غير صالحة'}
-            if not _is_num(paid_now) or paid_now < 0 or paid_now != paid_now:
-                return {'ok': False, 'error': 'المبلغ المدفوع غير صالح'}
+            try:
+                if raw_cash is not None or raw_card is not None or pay_mode_raw == 'split':
+                    if raw_cash is not None and (not _is_num(raw_cash) or float(raw_cash) < 0):
+                        return {'ok': False, 'error': 'قيمة الكاش غير صالحة'}
+                    if raw_card is not None and (not _is_num(raw_card) or float(raw_card) < 0):
+                        return {'ok': False, 'error': 'قيمة البطاقة غير صالحة'}
+                    cash_c = round(float(raw_cash or 0) * 100)
+                    card_c = round(float(raw_card or 0) * 100)
+                else:
+                    if not _is_num(paid_now) or float(paid_now) < 0 or float(paid_now) != float(paid_now):
+                        return {'ok': False, 'error': 'المبلغ المدفوع غير صالح'}
+                    p_c = round(float(paid_now) * 100)
+                    cash_c = 0 if pay_method == 'card' else p_c
+                    card_c = p_c if pay_method == 'card' else 0
+                paid_c = cash_c + card_c
+            except Exception:
+                return {'ok': False, 'error': 'بيانات الدفع غير صالحة'}
             try:
                 db.execute('BEGIN IMMEDIATE')
                 rev, state = self._read(db)
@@ -1754,6 +1990,7 @@ class StoreAPI:
                 prod_map = {p['id']: p for p in state['products']}
                 clean_items = []
                 total_c = 0
+                exp_profit_c = 0
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                 purchases = list(state.get('purchases', []))
                 new_id = max((int(x.get('id', 0)) for x in purchases), default=0) + 1
@@ -1765,25 +2002,20 @@ class StoreAPI:
                     if not p:
                         db.rollback()
                         return {'ok': False, 'error': f'الصنف غير موجود (ID: {pid})'}
-                    total_units = it.get('totalUnits', 0)
-                    unit_cost = it.get('unitCost', 0)
-                    line_total = it.get('lineTotal', 0)
-                    if not _is_num(total_units) or total_units <= 0 or not _is_num(unit_cost) or unit_cost < 0:
+                    pair, err = self._clean_purchase_line(p, it)
+                    if err:
                         db.rollback()
-                        return {'ok': False, 'error': f'كمية أو تكلفة غير صالحة للصنف {p.get("name")}'}
-                    lt_c = round(float(line_total) * 100)
+                        return {'ok': False, 'error': err}
+                    clean, lt_c = pair
                     total_c += lt_c
+                    exp_profit_c += round(float(clean.get('expectedProfit', 0)) * 100)
                     old_stock = p['stock']
                     if p.get('unit') == 'weight':
-                        new_stock = _round_qty((_qty_milli(old_stock) + _qty_milli(total_units)) / 1000)
+                        new_stock = _round_qty((_qty_milli(old_stock) + _qty_milli(clean['totalUnits'])) / 1000)
                     else:
-                        new_stock = int(round(old_stock)) + int(round(total_units))
+                        new_stock = int(round(old_stock)) + int(round(clean['totalUnits']))
                     p['stock'] = new_stock
-                    if unit_cost > 0:
-                        p['cost'] = round(float(unit_cost) * 100) / 100
-                        bs = p.get('boxSize')
-                        if bs and int(bs) > 1:
-                            p['boxCost'] = round(float(unit_cost) * int(bs) * 100) / 100
+                    self._apply_purchase_price_sync(p, clean)
                     state['moves'].insert(0, {
                         'date': now_iso,
                         'name': p.get('name', ''),
@@ -1791,26 +2023,35 @@ class StoreAPI:
                         'to': new_stock,
                         'reason': f'توريد فاتورة شراء {inv_no_final} ({supplier_name})',
                     })
-                    clean_items.append({
-                        'productId': pid,
-                        'name': p.get('name', ''),
-                        'unit': p.get('unit', 'piece'),
-                        'mode': str(it.get('mode') or ('weight' if p.get('unit') == 'weight' else 'piece')),
-                        'boxSize': int(it.get('boxSize') or 0) or None,
-                        'qtyEntered': float(it.get('qtyEntered') or total_units),
-                        'totalUnits': _round_qty(total_units) if p.get('unit') == 'weight' else int(round(total_units)),
-                        'unitCost': round(float(unit_cost) * 100) / 100,
-                        'lineTotal': lt_c / 100,
-                    })
+                    clean_items.append(clean)
 
-                paid_c = round(float(paid_now) * 100)
                 if total_c <= 0:
                     db.rollback()
                     return {'ok': False, 'error': 'إجمالي الفاتورة يجب أن يكون أكبر من صفر'}
                 if paid_c > total_c:
                     db.rollback()
-                    return {'ok': False, 'error': 'المبلغ المدفوع يتجاوز إجمالي الفاتورة'}
+                    return {'ok': False, 'error': 'مجموع المبلغ المدفوع يتجاوز إجمالي الفاتورة'}
                 status = 'paid' if paid_c >= total_c else ('partial' if paid_c > 0 else 'unpaid')
+                pay_mode = pay_mode_raw if pay_mode_raw in ('cash', 'credit', 'split') else (
+                    'credit' if paid_c == 0 else ('split' if (cash_c > 0 and card_c > 0) else 'cash')
+                )
+                payments = []
+                if cash_c > 0:
+                    payments.append({
+                        'date': now_iso,
+                        'user': self._actor_name or self._role,
+                        'amount': cash_c / 100,
+                        'method': 'cash',
+                        'note': 'دفعة كاش عند تسجيل فاتورة الشراء',
+                    })
+                if card_c > 0:
+                    payments.append({
+                        'date': now_iso,
+                        'user': self._actor_name or self._role,
+                        'amount': card_c / 100,
+                        'method': 'card',
+                        'note': 'دفعة بطاقة عند تسجيل فاتورة الشراء',
+                    })
                 inv = {
                     'id': new_id,
                     'invoiceNo': inv_no_final,
@@ -1819,18 +2060,16 @@ class StoreAPI:
                     'items': clean_items,
                     'total': total_c / 100,
                     'paid': paid_c / 100,
+                    'cashPaid': cash_c / 100,
+                    'cardPaid': card_c / 100,
+                    'expectedProfit': exp_profit_c / 100,
                     'paymentStatus': status,
-                    'paymentMethod': pay_method,
+                    'paymentMode': pay_mode,
+                    'paymentMethod': 'card' if (card_c > 0 and cash_c == 0) else 'cash',
                     'linkedExpense': bool(record_expense and paid_c > 0),
                     'user': self._actor_name or self._role,
                     'createdAt': now_iso,
-                    'payments': ([{
-                        'date': now_iso,
-                        'user': self._actor_name or self._role,
-                        'amount': paid_c / 100,
-                        'method': pay_method,
-                        'note': 'دفعة عند تسجيل فاتورة الشراء',
-                    }] if paid_c > 0 else []),
+                    'payments': payments,
                 }
                 if supplier_phone:
                     inv['supplierPhone'] = supplier_phone
@@ -1838,20 +2077,39 @@ class StoreAPI:
                     inv['note'] = note
                 state['purchases'] = [inv] + purchases
                 if record_expense and paid_c > 0:
-                    exp = {
-                        'id': int(time.time() * 1000),
-                        'title': f'شراء جملة: {supplier_name} ({inv_no_final})',
-                        'amount': paid_c / 100,
-                        'category': 'مشتريات جملة',
-                        'date': inv_date,
-                        'user': self._actor_name or self._role,
-                        'createdAt': now_iso,
-                        'paymentMethod': pay_method,
-                        'purchaseId': new_id,
-                    }
-                    if note:
-                        exp['note'] = note
-                    state['expenses'] = [exp] + list(state.get('expenses', []))
+                    base_id = int(time.time() * 1000)
+                    new_exps = []
+                    if cash_c > 0:
+                        exp_cash = {
+                            'id': base_id,
+                            'title': f'شراء جملة (كاش): {supplier_name} ({inv_no_final})',
+                            'amount': cash_c / 100,
+                            'category': 'مشتريات جملة',
+                            'date': inv_date,
+                            'user': self._actor_name or self._role,
+                            'createdAt': now_iso,
+                            'paymentMethod': 'cash',
+                            'purchaseId': new_id,
+                        }
+                        if note:
+                            exp_cash['note'] = note
+                        new_exps.append(exp_cash)
+                    if card_c > 0:
+                        exp_card = {
+                            'id': base_id + 1,
+                            'title': f'شراء جملة (بطاقة): {supplier_name} ({inv_no_final})',
+                            'amount': card_c / 100,
+                            'category': 'مشتريات جملة',
+                            'date': inv_date,
+                            'user': self._actor_name or self._role,
+                            'createdAt': now_iso,
+                            'paymentMethod': 'card',
+                            'purchaseId': new_id,
+                        }
+                        if note:
+                            exp_card['note'] = note
+                        new_exps.append(exp_card)
+                    state['expenses'] = new_exps + list(state.get('expenses', []))
                 data = {k: v for k, v in state.items() if k != 'sales'}
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
@@ -1863,6 +2121,132 @@ class StoreAPI:
                 except Exception:
                     pass
                 return {'ok': False, 'error': 'تعذّر حفظ فاتورة المشتريات: ' + str(exc)}
+
+    def update_purchase_invoice(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._role:
+                return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+            if self._role != ADMIN and not self._permissions.get('canPurchases'):
+                return {'ok': False, 'error': 'ليس لديك صلاحية تعديل فواتير المشتريات'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات التعديل غير صالحة'}
+            purchase_id = payload.get('purchaseId')
+            supplier_name = str(payload.get('supplierName') or '').strip()
+            supplier_phone = str(payload.get('supplierPhone') or '').strip()
+            invoice_no = str(payload.get('invoiceNo') or '').strip()
+            inv_date = str(payload.get('date') or '')
+            raw_items = payload.get('items') or []
+            note = str(payload.get('note') or '').strip()
+            if type(purchase_id) is not int:
+                return {'ok': False, 'error': 'معرّف الفاتورة غير صالح'}
+            if not supplier_name:
+                return {'ok': False, 'error': 'أدخل اسم المورد أو محل الجملة'}
+            if not isinstance(raw_items, list) or not raw_items:
+                return {'ok': False, 'error': 'يجب أن تحتوي الفاتورة على صنف واحد على الأقل'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات، أعد المحاولة'}
+                purchases = list(state.get('purchases', []))
+                idx = next((i for i, x in enumerate(purchases) if x.get('id') == purchase_id), None)
+                if idx is None:
+                    db.rollback()
+                    return {'ok': False, 'error': 'فاتورة المشتريات غير موجودة'}
+                old_inv = dict(purchases[idx])
+                prod_map = {p['id']: p for p in state['products']}
+
+                clean_items = []
+                total_c = 0
+                exp_profit_c = 0
+                delta_m = {}
+                for old_it in old_inv.get('items', []):
+                    pid = old_it.get('productId')
+                    delta_m[pid] = delta_m.get(pid, 0) - _qty_milli(old_it.get('totalUnits', 0))
+
+                for it in raw_items:
+                    pid = it.get('productId')
+                    p = prod_map.get(pid)
+                    if not p:
+                        db.rollback()
+                        return {'ok': False, 'error': f'الصنف غير موجود (ID: {pid})'}
+                    pair, err = self._clean_purchase_line(p, it)
+                    if err:
+                        db.rollback()
+                        return {'ok': False, 'error': err}
+                    clean, lt_c = pair
+                    total_c += lt_c
+                    exp_profit_c += round(float(clean.get('expectedProfit', 0)) * 100)
+                    delta_m[pid] = delta_m.get(pid, 0) + _qty_milli(clean['totalUnits'])
+                    clean_items.append(clean)
+
+                if total_c <= 0:
+                    db.rollback()
+                    return {'ok': False, 'error': 'إجمالي الفاتورة يجب أن يكون أكبر من صفر'}
+                paid_c = round(float(old_inv.get('paid', 0) or 0) * 100)
+                if total_c < paid_c:
+                    db.rollback()
+                    return {'ok': False, 'error': f'إجمالي الفاتورة الجديد ({total_c / 100:.2f} د.ل) أقل من المدفوع سابقاً ({paid_c / 100:.2f} د.ل)'}
+
+                for pid, dm in delta_m.items():
+                    p = prod_map.get(pid)
+                    if not p:
+                        db.rollback()
+                        return {'ok': False, 'error': f'الصنف غير موجود (ID: {pid})'}
+                    if _qty_milli(p['stock']) + dm < 0:
+                        db.rollback()
+                        return {'ok': False, 'error': f'لا يمكن إنقاص كمية "{p.get("name")}" لأن جزءاً منها بيع بالفعل (المتوفر: {p["stock"]})'}
+
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                inv_no_final = invoice_no or old_inv.get('invoiceNo', f'PUR-{str(purchase_id).zfill(4)}')
+                for pid, dm in delta_m.items():
+                    p = prod_map[pid]
+                    if dm != 0:
+                        old_stock = p['stock']
+                        new_stock = _round_qty((_qty_milli(old_stock) + dm) / 1000) if p.get('unit') == 'weight' else int(round((_qty_milli(old_stock) + dm) / 1000))
+                        p['stock'] = new_stock
+                        state['moves'].insert(0, {
+                            'date': now_iso,
+                            'name': p.get('name', ''),
+                            'from': old_stock,
+                            'to': new_stock,
+                            'reason': f'تعديل فاتورة شراء {inv_no_final} ({supplier_name})',
+                        })
+                for clean in clean_items:
+                    self._apply_purchase_price_sync(prod_map[clean['productId']], clean)
+
+                old_inv.update({
+                    'invoiceNo': inv_no_final,
+                    'supplierName': supplier_name,
+                    'date': inv_date or old_inv.get('date'),
+                    'items': clean_items,
+                    'total': total_c / 100,
+                    'expectedProfit': exp_profit_c / 100,
+                    'paymentStatus': 'paid' if paid_c >= total_c else ('partial' if paid_c > 0 else 'unpaid'),
+                    'updatedAt': now_iso,
+                })
+                if supplier_phone:
+                    old_inv['supplierPhone'] = supplier_phone
+                else:
+                    old_inv.pop('supplierPhone', None)
+                if note:
+                    old_inv['note'] = note
+                else:
+                    old_inv.pop('note', None)
+                purchases[idx] = old_inv
+                state['purchases'] = purchases
+                data = {k: v for k, v in state.items() if k != 'sales'}
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                return {'ok': True, 'state': state, 'invoice': old_inv}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر تعديل فاتورة المشتريات: ' + str(exc)}
 
     def pay_supplier_invoice(self, payload):
         with self._lock, closing(sqlite3.connect(self._path)) as db:
@@ -1900,6 +2284,10 @@ class StoreAPI:
                     return {'ok': False, 'error': f'المبلغ يتجاوز المتبقي للمورد ({rem_c / 100:.2f} د.ل)'}
                 new_paid_c = paid_c + amt_c
                 inv['paid'] = new_paid_c / 100
+                if method == 'card':
+                    inv['cardPaid'] = round(float(inv.get('cardPaid', 0) or 0) * 100 + amt_c) / 100
+                else:
+                    inv['cashPaid'] = round(float(inv.get('cashPaid', 0) or 0) * 100 + amt_c) / 100
                 inv['paymentStatus'] = 'paid' if new_paid_c >= tot_c else 'partial'
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                 inv['payments'] = list(inv.get('payments', [])) + [{

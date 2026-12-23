@@ -24,6 +24,7 @@ type Props = {
   externalFrom?: string;
   externalTo?: string;
   hideDateFilters?: boolean;
+  onRequestCloseShift?: (sh: Shift) => void;
 };
 
 export default function ShiftsPanel({
@@ -35,6 +36,7 @@ export default function ShiftsPanel({
   externalFrom,
   externalTo,
   hideDateFilters,
+  onRequestCloseShift,
 }: Props) {
   const [cashierFilter, setCashierFilter] = useState("");
   const [localFrom, setLocalFrom] = useState("");
@@ -288,7 +290,7 @@ export default function ShiftsPanel({
               لم يتم فتح أو إغلاق أي وردية بعد. يمكنك فتح وردية من الشريط العلوي.
             </div>
           ) : (
-            <table>
+            <table className="shifts-log-table">
               <thead>
                 <tr>
                   <th>#</th>
@@ -297,11 +299,10 @@ export default function ShiftsPanel({
                   <th>الافتتاحي</th>
                   <th>كاش صافي</th>
                   <th>بطاقة / مقسم</th>
-                  <th>مصروفات نقدية</th>
-                  <th>المتوقع</th>
-                  <th>الفعلي</th>
+                  <th>مصروفات</th>
+                  <th>المتوقع / الفعلي</th>
                   <th>العجز / الزيادة</th>
-                  <th></th>
+                  <th>إجراء</th>
                 </tr>
               </thead>
               <tbody>
@@ -369,6 +370,14 @@ export default function ShiftsPanel({
                             </span>
                           )}
                         </small>
+                        {sh.forceClosed && (
+                          <small
+                            className="block-note shift-override-badge"
+                            title={sh.forceCloseReason || "تصكير إجباري بواسطة الأدمن"}
+                          >
+                            تصكير إجباري ({sh.closedBy || "أدمن"})
+                          </small>
+                        )}
                         {sh.editLog && sh.editLog.length > 0 && (
                           <small className="block-note shift-edited-flag">
                             <ShieldAlert size={12} /> عُدّلت ({sh.editLog.length})
@@ -415,14 +424,25 @@ export default function ShiftsPanel({
                       </td>
                       <td>
                         <b>{money(expected)}</b>
+                        <small className="block-note">
+                          الفعلي: {isClosed ? money(sh.actualCash ?? 0) : "—"}
+                        </small>
                       </td>
-                      <td>{isClosed ? money(sh.actualCash ?? 0) : "—"}</td>
                       <td>
                         {isClosed && variance !== null
                           ? formatVariancePill(variance)
                           : "—"}
                       </td>
                       <td>
+                        {!isClosed && admin && onRequestCloseShift && (
+                          <button
+                            type="button"
+                            className="mini-btn force-close-btn"
+                            onClick={() => onRequestCloseShift(sh)}
+                          >
+                            تصكير إجباري
+                          </button>
+                        )}
                         {isClosed && admin && (
                           <button
                             type="button"

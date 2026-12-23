@@ -252,6 +252,7 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
         if (!res?.ok) return notify(res?.error || "تعذّر توليد مفتاح الاستعادة");
         setRevealedKey(res.recoveryKey);
         setHasRecovery(true);
+        if (res.state) onUpdateStore(migrateStore(res.state, demo));
       } else {
         const key = generateDemoRecoveryKey();
         localStorage.setItem(DEMO_RECOVERY_KEY, key);

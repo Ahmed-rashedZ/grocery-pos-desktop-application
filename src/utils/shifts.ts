@@ -51,12 +51,32 @@ export function getShiftCashierLabel(shift: Pick<Shift, "user" | "cashierName">)
   return name || shift.user;
 }
 
+export function getAnyOpenShift(shifts: Shift[] | undefined): Shift | null {
+  if (!Array.isArray(shifts)) return null;
+  return shifts.find((s) => s.status === "open") ?? null;
+}
+
 export function getOpenShift(
   shifts: Shift[] | undefined,
   user: string,
+  cashierName?: string,
 ): Shift | null {
   if (!Array.isArray(shifts)) return null;
-  return shifts.find((s) => s.status === "open" && s.user === user) ?? null;
+  const targetName = (cashierName ?? "").trim();
+  return (
+    shifts.find((s) => {
+      if (s.status !== "open" || s.user !== user) return false;
+      if (!targetName || user === "أدمن") return true;
+      const shName = (s.cashierName ?? "").trim() || s.user;
+      return shName === targetName;
+    }) ?? null
+  );
+}
+
+export function formatOpenShiftBlockMessage(shift: Shift): string {
+  const label = getShiftCashierLabel(shift);
+  const typeTxt = shift.shiftType ? ` (${SHIFT_TYPE_LABELS[shift.shiftType]})` : "";
+  return `لا يمكن فتح وردية جديدة حالياً: توجد وردية مفتوحة رقم #${shift.id}${typeTxt} باسم "${label}". يرجى إغلاقها أولاً أو التواصل مع الأدمن.`;
 }
 
 export function getShiftById(
@@ -309,10 +329,15 @@ export function openShiftInStore(
     openingCash: number;
     now?: Date;
   },
-): { ok: true; store: Store; shift: Shift } | { ok: false; error: string } {
+): { ok: true; store: Store; shift: Shift } | { ok: false; error: string; openShift?: Shift } {
   const shifts = Array.isArray(store.shifts) ? store.shifts : [];
-  if (getOpenShift(shifts, payload.user)) {
-    return { ok: false, error: "توجد وردية مفتوحة بالفعل لهذا الحساب" };
+  const existingOpen = getAnyOpenShift(shifts);
+  if (existingOpen) {
+    return {
+      ok: false,
+      error: formatOpenShiftBlockMessage(existingOpen),
+      openShift: existingOpen,
+    };
   }
   if (!Number.isFinite(payload.openingCash) || payload.openingCash < 0) {
     return { ok: false, error: "أدخل رصيداً افتتاحياً صحيحاً (0 أو أكثر)" };
@@ -390,6 +415,9 @@ export function closeShiftInStore(
     shiftId: number;
     actualCash: number;
     note?: string;
+    user?: string;
+    cashierName?: string;
+    isAdmin?: boolean;
     now?: Date;
   },
 ): { ok: true; store: Store; shift: Shift } | { ok: false; error: string } {
@@ -398,6 +426,20 @@ export function closeShiftInStore(
   if (!target) return { ok: false, error: "الوردية غير موجودة" };
   if (target.status === "closed") {
     return { ok: false, error: "الوردية مغلقة بالفعل" };
+  }
+  const actorLabel = (payload.cashierName ?? payload.user ?? "").trim();
+  const targetLabel = getShiftCashierLabel(target);
+  const isOtherOwner =
+    Boolean(payload.user) &&
+    (target.user !== payload.user ||
+      (target.user !== "أدمن" &&
+        Boolean(actorLabel) &&
+        targetLabel !== actorLabel));
+  if (isOtherOwner && !payload.isAdmin) {
+    return {
+      ok: false,
+      error: `لا يمكنك إغلاق وردية الكاشير "${targetLabel}" (#${target.id}). يرجى التواصل مع الأدمن.`,
+    };
   }
   if (!Number.isFinite(payload.actualCash) || payload.actualCash < 0) {
     return { ok: false, error: "أدخل النقد الفعلي المعدود (0 أو أكثر)" };
@@ -413,6 +455,11 @@ export function closeShiftInStore(
   );
   const actualCash = round2(payload.actualCash);
   const variance = calcVariance(actualCash, m.expectedCash);
+  const forceClosed = Boolean(payload.isAdmin && isOtherOwner);
+  const cleanNote = payload.note?.trim() || "";
+  const forceReason = forceClosed
+    ? cleanNote || "تصكير إجباري بواسطة الأدمن"
+    : "";
   const closedShift: Shift = {
     ...target,
     status: "closed",
@@ -429,14 +476,28 @@ export function closeShiftInStore(
     debtCashCollected: m.debtCashCollected,
     debtCardCollected: m.debtCardCollected,
     salesCount: m.salesCount,
-    note: payload.note?.trim() || undefined,
+    ...(cleanNote ? { note: cleanNote } : {}),
+    ...(actorLabel ? { closedBy: actorLabel } : {}),
+    ...(forceClosed ? { forceClosed: true, forceCloseReason: forceReason } : {}),
   };
+  const nextAudit = forceClosed
+    ? [
+        {
+          date: closedAt,
+          user: actorLabel || "أدمن",
+          action: "shift_force_closed" as const,
+          details: `تصكير إجباري للوردية #${target.id} (الكاشير: ${targetLabel}) • المتوقع: ${m.expectedCash.toFixed(2)} • الفعلي: ${actualCash.toFixed(2)} • السبب: ${forceReason}`,
+        },
+        ...(store.authAuditLog ?? []),
+      ].slice(0, 200)
+    : store.authAuditLog;
   return {
     ok: true,
     shift: closedShift,
     store: {
       ...store,
       shifts: shifts.map((s) => (s.id === closedShift.id ? closedShift : s)),
+      ...(nextAudit ? { authAuditLog: nextAudit } : {}),
     },
   };
 }

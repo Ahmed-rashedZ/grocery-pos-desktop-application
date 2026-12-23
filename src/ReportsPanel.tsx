@@ -7,8 +7,10 @@ import {
   BookUser,
   Truck,
   Sparkles,
+  ReceiptText,
+  ArrowLeftRight,
 } from "lucide-react";
-import { Sale, Store, dateText, invoice, money } from "./data";
+import { Sale, Shift, Store, dateText, invoice, money, round } from "./data";
 import {
   calcNetProfitSummary,
   filterExpenses,
@@ -18,7 +20,11 @@ import {
 import { getCustomerDebtSummaries, getTotalDebtTotals } from "./utils/debts";
 import { summarizePurchasesInRange } from "./utils/purchases";
 import { formatPaymentLabel } from "./utils/sales";
-import { getOpenShift, calcShiftMetrics, SHIFT_TYPE_LABELS } from "./utils/shifts";
+import {
+  calcShiftMetrics,
+  getShiftCashierLabel,
+  SHIFT_TYPE_LABELS,
+} from "./utils/shifts";
 import AnalyticsPanel from "./AnalyticsPanel";
 import ShiftsPanel from "./ShiftsPanel";
 
@@ -37,6 +43,7 @@ type Props = {
   onUpdateStore: (next: Store) => void;
   notify: (t: string) => void;
   openReceipt: (s: Sale) => void;
+  onRequestCloseShift?: (sh: Shift) => void;
 };
 
 export default function ReportsPanel({
@@ -46,19 +53,26 @@ export default function ReportsPanel({
   onUpdateStore,
   notify,
   openReceipt,
+  onRequestCloseShift,
 }: Props) {
   const [tab, setTab] = useState<ReportTab>("today");
-  const [showAnalytics, setShowAnalytics] = useState(false);
+  const [salesView, setSalesView] = useState<"table" | "analytics">("table");
+  const [purchaseView, setPurchaseView] = useState<"invoices" | "moves">("invoices");
   const [from, setFrom] = useState(() => getPeriodRange("month").from);
   const [to, setTo] = useState(() => getPeriodRange("month").to);
 
   const expenses = db.expenses ?? [];
   const debtPayments = db.debtPayments ?? [];
   const todayRange = getPeriodRange("today");
+  const monthRange = getPeriodRange("month");
 
   const todaySummary = useMemo(
     () => calcNetProfitSummary(db.sales, expenses, todayRange, debtPayments),
     [db.sales, expenses, todayRange.from, todayRange.to, debtPayments],
+  );
+  const monthSummary = useMemo(
+    () => calcNetProfitSummary(db.sales, expenses, monthRange, debtPayments),
+    [db.sales, expenses, monthRange.from, monthRange.to, debtPayments],
   );
   const periodSummary = useMemo(
     () => calcNetProfitSummary(db.sales, expenses, { from, to }, debtPayments),
@@ -99,6 +113,10 @@ export default function ReportsPanel({
     () => summarizePurchasesInRange(db.purchases, { from, to }),
     [db.purchases, from, to],
   );
+  const allPurchaseSummary = useMemo(
+    () => summarizePurchasesInRange(db.purchases, {}),
+    [db.purchases],
+  );
   const openShift = useMemo(
     () => (db.shifts ?? []).find((s) => s.status === "open") ?? null,
     [db.shifts],
@@ -121,279 +139,455 @@ export default function ReportsPanel({
     [db.moves, from, to],
   );
 
+  const todayCreditPaid = Math.max(
+    0,
+    round(todaySummary.creditSalesTotal - todaySummary.creditOutstandingTotal),
+  );
+  const periodCreditPaid = Math.max(
+    0,
+    round(periodSummary.creditSalesTotal - periodSummary.creditOutstandingTotal),
+  );
+
+  const isTodayPreset = from === todayRange.from && to === todayRange.to;
+  const isMonthPreset = from === monthRange.from && to === monthRange.to;
+  const isAllPreset = !from && !to;
+
   const tabs: { id: ReportTab; label: string; Icon: typeof CalendarClock }[] = [
-    { id: "today", label: "ملخص اليوم / الوردية", Icon: CalendarClock },
+    { id: "today", label: "ملخص اليوم", Icon: CalendarClock },
     { id: "sales", label: "المبيعات والأرباح", Icon: TrendingUp },
-    { id: "expenses", label: "المصروفات وصافي الربح", Icon: Wallet },
-    { id: "shifts", label: "الورديات والعجز", Icon: Clock3 },
+    { id: "expenses", label: "المصروفات", Icon: Wallet },
+    { id: "shifts", label: "الورديات", Icon: Clock3 },
     { id: "debts", label: "الديون", Icon: BookUser },
     { id: "purchases", label: "المشتريات والجرد", Icon: Truck },
   ];
 
-  const myOpen = getOpenShift(db.shifts, user);
-
   return (
-    <div className="analytics-stack">
-      <div className="report-subtabs report-tabs-6">
-        {tabs.map(({ id, label, Icon }) => (
-          <button
-            key={id}
-            type="button"
-            className={tab === id ? "is-active" : ""}
-            onClick={() => setTab(id)}
-          >
-            <Icon size={15} />
-            {label}
-          </button>
-        ))}
+    <div className="reports-shell">
+      {/* Unified Navigation + Date Filter Header Card */}
+      <div className="reports-toolbar">
+        <div className="reports-tabs">
+          {tabs.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className={tab === id ? "is-active" : ""}
+              onClick={() => setTab(id)}
+            >
+              <Icon size={16} />
+              <span>{label}</span>
+            </button>
+          ))}
+        </div>
+
+        {tab !== "today" && (
+          <div className="reports-filter-row">
+            <div className="reports-date-inputs">
+              <label>
+                <span>من</span>
+                <input
+                  type="date"
+                  value={from}
+                  onChange={(e) => setFrom(e.target.value)}
+                />
+              </label>
+              <label>
+                <span>إلى</span>
+                <input
+                  type="date"
+                  value={to}
+                  onChange={(e) => setTo(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="reports-presets">
+              <button
+                type="button"
+                className={isTodayPreset ? "is-active" : ""}
+                onClick={() => {
+                  const r = getPeriodRange("today");
+                  setFrom(r.from);
+                  setTo(r.to);
+                }}
+              >
+                اليوم
+              </button>
+              <button
+                type="button"
+                className={isMonthPreset ? "is-active" : ""}
+                onClick={() => {
+                  const r = getPeriodRange("month");
+                  setFrom(r.from);
+                  setTo(r.to);
+                }}
+              >
+                هذا الشهر
+              </button>
+              <button
+                type="button"
+                className={isAllPreset ? "is-active" : ""}
+                onClick={() => {
+                  setFrom("");
+                  setTo("");
+                }}
+              >
+                كل الفترات
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Unified Date Filter Bar */}
-      {tab !== "today" && (
-        <div className="filters">
-          <span>من</span>
-          <input
-            type="date"
-            value={from}
-            onChange={(e) => setFrom(e.target.value)}
-          />
-          <span>إلى</span>
-          <input
-            type="date"
-            value={to}
-            onChange={(e) => setTo(e.target.value)}
-          />
-          <button
-            type="button"
-            className={from === todayRange.from && to === todayRange.to ? "primary" : "secondary"}
-            onClick={() => {
-              const r = getPeriodRange("today");
-              setFrom(r.from);
-              setTo(r.to);
-            }}
-          >
-            اليوم
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => {
-              const r = getPeriodRange("month");
-              setFrom(r.from);
-              setTo(r.to);
-            }}
-          >
-            هذا الشهر
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => {
-              setFrom("");
-              setTo("");
-            }}
-          >
-            كل الفترات
-          </button>
-        </div>
-      )}
-
+      {/* TAB 1: Today Summary */}
       {tab === "today" && (
-        <div className="analytics-section">
-          <h2>ملخص اليوم ({todayRange.from})</h2>
-          <div className="metrics analytics-metrics">
-            <div className="metric-card">
-              <span>مبيعات اليوم</span>
-              <h2>{money(todaySummary.revenue)}</h2>
-              <small>{todaySummary.salesCount} فاتورة</small>
+        <div className="reports-body">
+          <div className="reports-section-head">
+            <h2>ملخص اليوم</h2>
+            <span className="status-pill is-none" dir="ltr">
+              {todayRange.from}
+            </span>
+          </div>
+
+          <div className="reports-kpi-grid">
+            <div className="report-kpi">
+              <span className="report-kpi-label">إجمالي مبيعات اليوم</span>
+              <strong className="report-kpi-value">{money(todaySummary.revenue)}</strong>
+              <small className="report-kpi-sub">
+                {todaySummary.salesCount === 1
+                  ? "فاتورة واحدة"
+                  : todaySummary.salesCount === 2
+                    ? "فاتورتان"
+                    : `${todaySummary.salesCount} ${todaySummary.salesCount >= 3 && todaySummary.salesCount <= 10 ? "فواتير" : "فاتورة"}`}
+              </small>
             </div>
-            <div className="metric-card">
-              <span>المحصل فعلياً اليوم</span>
-              <h2 className="green">{money(todaySummary.directCollectedTotal)}</h2>
-              <small>تحصيل ديون: {money(todaySummary.debtCollectedTotal)}</small>
+
+            <div className="report-kpi is-green">
+              <span className="report-kpi-label">المحصّل فعلياً اليوم</span>
+              <strong className="report-kpi-value green">
+                {money(todaySummary.totalCollected)}
+              </strong>
+              <small className="report-kpi-sub">
+                مباشر: {money(todaySummary.directCollectedTotal)} • تحصيل ديون:{" "}
+                {money(todaySummary.debtCollectedTotal)}
+              </small>
             </div>
-            <div className="metric-card">
-              <span>المبيعات الآجلة اليوم</span>
-              <h2 className={todaySummary.creditOutstandingTotal > 0 ? "red" : ""}>
+
+            <div
+              className={
+                "report-kpi" +
+                (todaySummary.creditOutstandingTotal > 0 ? " is-danger" : "")
+              }
+            >
+              <span className="report-kpi-label">المبيعات الآجلة اليوم</span>
+              <strong
+                className={
+                  "report-kpi-value" +
+                  (todaySummary.creditOutstandingTotal > 0 ? " red" : "")
+                }
+              >
                 {money(todaySummary.creditSalesTotal)}
-              </h2>
+              </strong>
+              <small className="report-kpi-sub">
+                {todaySummary.creditSalesTotal > 0 ? (
+                  <>
+                    المتبقي دين:{" "}
+                    <b className={todaySummary.creditOutstandingTotal > 0 ? "red" : "green"}>
+                      {money(todaySummary.creditOutstandingTotal)}
+                    </b>
+                    {todayCreditPaid > 0 && ` • مسدّد: ${money(todayCreditPaid)}`}
+                  </>
+                ) : (
+                  "لا توجد مبيعات آجلة اليوم"
+                )}
+              </small>
             </div>
-            <div className="metric-card">
-              <span>صافي ربح اليوم</span>
-              <h2 className={todaySummary.netProfit < 0 ? "red" : "green"}>
+
+            <div
+              className={
+                "report-kpi" + (todaySummary.netProfit < 0 ? " is-danger" : "")
+              }
+            >
+              <span className="report-kpi-label">صافي ربح اليوم</span>
+              <strong
+                className={
+                  "report-kpi-value " + (todaySummary.netProfit < 0 ? "red" : "green")
+                }
+              >
                 {money(todaySummary.netProfit)}
-              </h2>
-              <small>الربح {money(todaySummary.grossProfit)} − المصروفات {money(todaySummary.expensesTotal)}</small>
+              </strong>
+              <small className="report-kpi-sub">
+                الربح {money(todaySummary.grossProfit)} − المصروفات{" "}
+                {money(todaySummary.expensesTotal)}
+              </small>
             </div>
           </div>
 
-          <div className="period-compare">
-            <div className="period-card">
-              <strong>
-                حالة الوردية الحالية{" "}
-                {openShift?.shiftType
-                  ? `(${SHIFT_TYPE_LABELS[openShift.shiftType]})`
-                  : ""}
-              </strong>
+          <div className="reports-split-grid">
+            <div className="report-panel-card">
+              <div className="report-panel-head">
+                <strong>الوردية الحالية</strong>
+                {openShift ? (
+                  <span className="status-pill is-ok">
+                    #{openShift.id}{" "}
+                    {openShift.shiftType
+                      ? `• ${SHIFT_TYPE_LABELS[openShift.shiftType]}`
+                      : ""}
+                  </span>
+                ) : (
+                  <span className="status-pill is-none">لا توجد وردية مفتوحة</span>
+                )}
+              </div>
               {openShift && openShiftMetrics ? (
-                <div className="period-stats">
-                  <span>
-                    الرصيد الافتتاحي (الفكة): <b>{money(openShift.openingCash)}</b>
-                  </span>
-                  <span>
-                    مبيعات كاش صافية: <b>{money(openShiftMetrics.cashSales)}</b>
-                  </span>
-                  <span>
-                    تحصيل ديون كاش:{" "}
-                    <b className="green">{money(openShiftMetrics.debtCashCollected)}</b>
-                  </span>
-                  <span>
-                    المتوقع بالدرج: <b>{money(openShiftMetrics.expectedCash)}</b>
-                  </span>
+                <div className="report-kv-list">
+                  <div className="report-kv">
+                    <span>الكاشير</span>
+                    <b>{getShiftCashierLabel(openShift)}</b>
+                  </div>
+                  <div className="report-kv">
+                    <span>الرصيد الافتتاحي (الفكة)</span>
+                    <b>{money(openShift.openingCash)}</b>
+                  </div>
+                  <div className="report-kv">
+                    <span>مبيعات الكاش (صافي)</span>
+                    <b>{money(openShiftMetrics.cashSales)}</b>
+                  </div>
+                  <div className="report-kv">
+                    <span>تحصيل ديون كاش</span>
+                    <b className="green">
+                      {money(openShiftMetrics.debtCashCollected)}
+                    </b>
+                  </div>
+                  <div className="report-kv">
+                    <span>مصروفات نقدية بالوردية</span>
+                    <b className={openShiftMetrics.cashExpenses > 0 ? "red" : ""}>
+                      {money(openShiftMetrics.cashExpenses)}
+                    </b>
+                  </div>
+                  <div className="report-kv is-highlight">
+                    <span>النقد المتوقع في الدرج</span>
+                    <b className="green">{money(openShiftMetrics.expectedCash)}</b>
+                  </div>
+                  {admin && onRequestCloseShift && (
+                    <button
+                      type="button"
+                      className="secondary report-inline-action"
+                      onClick={() => onRequestCloseShift(openShift)}
+                    >
+                      تصكير الوردية #{openShift.id}
+                    </button>
+                  )}
                 </div>
               ) : (
-                <small>
-                  {myOpen ? "وردية نشطة" : "لا توجد وردية مفتوحة حالياً."}
-                </small>
+                <div className="report-empty-inline">
+                  يمكنك فتح وردية جديدة من الشريط العلوي للبدء بتتبع الصندوق.
+                </div>
               )}
             </div>
-            <div className="period-card">
-              <strong>الوضع المالي السريع</strong>
-              <div className="period-stats">
-                <span>
-                  ديون الزبائن المتبقية:{" "}
+
+            <div className="report-panel-card">
+              <div className="report-panel-head">
+                <strong>الوضع المالي العام</strong>
+                <span className="status-pill is-none">ملخص سريع</span>
+              </div>
+              <div className="report-kv-list">
+                <div className="report-kv">
+                  <span>ديون الزبائن المتبقية</span>
                   <b className={debtTotals.totalBalance > 0 ? "red" : "green"}>
                     {money(debtTotals.totalBalance)}
                   </b>
-                </span>
-                <span>
-                  مستحقات الموردين:{" "}
-                  <b className={purchaseSummary.totalPayable > 0 ? "red" : "green"}>
-                    {money(purchaseSummary.totalPayable)}
+                </div>
+                <div className="report-kv">
+                  <span>مستحقات الموردين (آجل)</span>
+                  <b className={allPurchaseSummary.totalPayable > 0 ? "red" : "green"}>
+                    {money(allPurchaseSummary.totalPayable)}
                   </b>
-                </span>
+                </div>
+                <div className="report-kv">
+                  <span>مبيعات هذا الشهر</span>
+                  <b>{money(monthSummary.revenue)}</b>
+                </div>
+                <div className="report-kv">
+                  <span>مصروفات هذا الشهر</span>
+                  <b className={monthSummary.expensesTotal > 0 ? "red" : ""}>
+                    {money(monthSummary.expensesTotal)}
+                  </b>
+                </div>
+                <div className="report-kv is-highlight">
+                  <span>صافي ربح هذا الشهر</span>
+                  <b className={monthSummary.netProfit < 0 ? "red" : "green"}>
+                    {money(monthSummary.netProfit)}
+                  </b>
+                </div>
               </div>
             </div>
           </div>
         </div>
       )}
 
+      {/* TAB 2: Sales & Profit */}
       {tab === "sales" && (
-        <>
-          <div className="metrics analytics-metrics">
-            <div className="metric-card">
-              <span>إجمالي المبيعات</span>
-              <h2>{money(periodSummary.revenue)}</h2>
-              <small>{periodSummary.salesCount} فاتورة</small>
+        <div className="reports-body">
+          <div className="reports-kpi-grid">
+            <div className="report-kpi">
+              <span className="report-kpi-label">إجمالي المبيعات</span>
+              <strong className="report-kpi-value">{money(periodSummary.revenue)}</strong>
+              <small className="report-kpi-sub">{periodSummary.salesCount} فاتورة</small>
             </div>
-            <div className="metric-card">
-              <span>إجمالي الربح</span>
-              <h2 className="green">{money(periodSummary.grossProfit)}</h2>
-              <small>مرتجعات: {money(periodSummary.returnedTotal)}</small>
+            <div className="report-kpi is-green">
+              <span className="report-kpi-label">إجمالي الربح</span>
+              <strong className="report-kpi-value green">
+                {money(periodSummary.grossProfit)}
+              </strong>
+              <small className="report-kpi-sub">
+                مرتجعات: {money(periodSummary.returnedTotal)}
+              </small>
             </div>
-            <div className="metric-card">
-              <span>محصّل فعلياً (كاش + بطاقة)</span>
-              <h2 className="green">{money(periodSummary.directCollectedTotal)}</h2>
-              <small>
+            <div className="report-kpi">
+              <span className="report-kpi-label">محصّل مباشر</span>
+              <strong className="report-kpi-value green">
+                {money(periodSummary.directCollectedTotal)}
+              </strong>
+              <small className="report-kpi-sub">
                 كاش {money(periodSummary.cashTotal)} • بطاقة{" "}
                 {money(periodSummary.cardTotal)}
               </small>
             </div>
-            <div className="metric-card">
-              <span>مبيعات آجلة (ديون)</span>
-              <h2 className={periodSummary.creditOutstandingTotal > 0 ? "red" : ""}>
+            <div
+              className={
+                "report-kpi" +
+                (periodSummary.creditOutstandingTotal > 0 ? " is-danger" : "")
+              }
+            >
+              <span className="report-kpi-label">مبيعات آجلة</span>
+              <strong
+                className={
+                  "report-kpi-value" +
+                  (periodSummary.creditOutstandingTotal > 0 ? " red" : "")
+                }
+              >
                 {money(periodSummary.creditSalesTotal)}
-              </h2>
-              <small>متبقي: {money(periodSummary.creditOutstandingTotal)}</small>
+              </strong>
+              <small className="report-kpi-sub">
+                المتبقي دين:{" "}
+                <b className={periodSummary.creditOutstandingTotal > 0 ? "red" : "green"}>
+                  {money(periodSummary.creditOutstandingTotal)}
+                </b>
+                {periodCreditPaid > 0 && ` • مسدّد: ${money(periodCreditPaid)}`}
+              </small>
             </div>
           </div>
 
-          <div className="flex items-center justify-end">
+          <div className="report-view-switch">
             <button
               type="button"
-              className={showAnalytics ? "primary" : "secondary"}
-              onClick={() => setShowAnalytics((v) => !v)}
+              className={salesView === "table" ? "is-active" : ""}
+              onClick={() => setSalesView("table")}
+            >
+              <ReceiptText size={16} />
+              جدول الفواتير ({periodSales.length})
+            </button>
+            <button
+              type="button"
+              className={salesView === "analytics" ? "is-active" : ""}
+              onClick={() => setSalesView("analytics")}
             >
               <Sparkles size={16} />
-              {showAnalytics
-                ? "عرض جدول الفواتير"
-                : "ذكاء المبيعات والشراء وتوصيات الأصناف"}
+              ذكاء المبيعات وتوصيات الشراء
             </button>
           </div>
 
-          {showAnalytics ? (
+          {salesView === "analytics" ? (
             <AnalyticsPanel db={db} />
           ) : (
             <div className="tablebox">
-              <table>
-                <thead>
-                  <tr>
-                    <th>رقم الفاتورة</th>
-                    <th>التاريخ</th>
-                    <th>الكاشير</th>
-                    <th>طريقة الدفع</th>
-                    <th>الإجمالي</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {periodSales.map((s) => (
-                    <tr key={s.id}>
-                      <td>
-                        <bdi>{invoice(s.id)}</bdi>
-                      </td>
-                      <td dir="ltr">{dateText(s.date)}</td>
-                      <td>{s.cashierName || s.user}</td>
-                      <td>{formatPaymentLabel(s)}</td>
-                      <td>
-                        <b>{money(s.total)}</b>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="mini-btn"
-                          onClick={() => openReceipt(s)}
-                        >
-                          عرض
-                        </button>
-                      </td>
+              {periodSales.length === 0 ? (
+                <div className="empty-analytics">
+                  لا توجد فواتير مبيعات ضمن الفترة المحددة.
+                </div>
+              ) : (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>رقم الفاتورة</th>
+                      <th>التاريخ</th>
+                      <th>الكاشير</th>
+                      <th>طريقة الدفع</th>
+                      <th>الإجمالي</th>
+                      <th></th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {periodSales.map((s) => (
+                      <tr key={s.id}>
+                        <td>
+                          <bdi>{invoice(s.id)}</bdi>
+                        </td>
+                        <td dir="ltr">{dateText(s.date)}</td>
+                        <td>{s.cashierName || s.user}</td>
+                        <td>{formatPaymentLabel(s)}</td>
+                        <td>
+                          <b>{money(s.total)}</b>
+                        </td>
+                        <td>
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            onClick={() => openReceipt(s)}
+                          >
+                            عرض
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
             </div>
           )}
-        </>
+        </div>
       )}
 
+      {/* TAB 3: Expenses & Net Profit */}
       {tab === "expenses" && (
-        <>
-          <div className="metrics analytics-metrics">
-            <div className="metric-card">
-              <span>إجمالي الربح (المبيعات − التكلفة)</span>
-              <h2>{money(periodSummary.grossProfit)}</h2>
+        <div className="reports-body">
+          <div className="reports-kpi-grid reports-kpi-3">
+            <div className="report-kpi">
+              <span className="report-kpi-label">إجمالي الربح (قبل المصروفات)</span>
+              <strong className="report-kpi-value">
+                {money(periodSummary.grossProfit)}
+              </strong>
+              <small className="report-kpi-sub">المبيعات − تكلفة البضاعة</small>
             </div>
-            <div className="metric-card is-danger">
-              <span>إجمالي المصروفات</span>
-              <h2 className="red">{money(periodSummary.expensesTotal)}</h2>
-              <small>{periodSummary.expensesCount} قيد</small>
+            <div className="report-kpi is-danger">
+              <span className="report-kpi-label">إجمالي المصروفات</span>
+              <strong className="report-kpi-value red">
+                {money(periodSummary.expensesTotal)}
+              </strong>
+              <small className="report-kpi-sub">{periodSummary.expensesCount} قيد</small>
             </div>
             <div
               className={
-                "metric-card " +
-                (periodSummary.netProfit < 0 ? "is-danger" : "is-active")
+                "report-kpi " +
+                (periodSummary.netProfit < 0 ? "is-danger" : "is-green")
               }
             >
-              <span>صافي الربح</span>
-              <h2 className={periodSummary.netProfit < 0 ? "red" : "green"}>
+              <span className="report-kpi-label">صافي الربح النهائي</span>
+              <strong
+                className={
+                  "report-kpi-value " +
+                  (periodSummary.netProfit < 0 ? "red" : "green")
+                }
+              >
                 {money(periodSummary.netProfit)}
-              </h2>
+              </strong>
+              <small className="report-kpi-sub">الربح − المصروفات</small>
             </div>
           </div>
 
           {expByCat.length > 0 && (
-            <div className="analytics-section">
-              <strong>توزيع المصروفات حسب التصنيف</strong>
+            <div className="report-panel-card">
+              <div className="report-panel-head">
+                <strong>توزيع المصروفات حسب التصنيف</strong>
+              </div>
               <div className="analytics-chips">
                 {expByCat.map(([cat, amt]) => (
                   <span className="status-pill is-none" key={cat}>
@@ -405,34 +599,41 @@ export default function ReportsPanel({
           )}
 
           <div className="tablebox">
-            <table>
-              <thead>
-                <tr>
-                  <th>التاريخ</th>
-                  <th>البيان</th>
-                  <th>التصنيف</th>
-                  <th>المبلغ</th>
-                </tr>
-              </thead>
-              <tbody>
-                {periodExpenses.map((e) => (
-                  <tr key={e.id}>
-                    <td dir="ltr">{e.date}</td>
-                    <td>{e.title}</td>
-                    <td>
-                      <span className="status-pill is-none">{e.category}</span>
-                    </td>
-                    <td className="red">
-                      <b>{money(e.amount)}</b>
-                    </td>
+            {periodExpenses.length === 0 ? (
+              <div className="empty-analytics">
+                لا توجد مصروفات مسجلة ضمن الفترة المحددة.
+              </div>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>التاريخ</th>
+                    <th>البيان</th>
+                    <th>التصنيف</th>
+                    <th>المبلغ</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {periodExpenses.map((e) => (
+                    <tr key={e.id}>
+                      <td dir="ltr">{e.date}</td>
+                      <td>{e.title}</td>
+                      <td>
+                        <span className="status-pill is-none">{e.category}</span>
+                      </td>
+                      <td className="red">
+                        <b>{money(e.amount)}</b>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
-        </>
+        </div>
       )}
 
+      {/* TAB 4: Shifts */}
       {tab === "shifts" && (
         <ShiftsPanel
           db={db}
@@ -443,134 +644,213 @@ export default function ReportsPanel({
           externalFrom={from}
           externalTo={to}
           hideDateFilters
+          onRequestCloseShift={onRequestCloseShift}
         />
       )}
 
+      {/* TAB 5: Debts */}
       {tab === "debts" && (
-        <>
-          <div className="metrics analytics-metrics">
-            <div className="metric-card">
-              <span>إجمالي الفواتير الآجلة</span>
-              <h2>{money(debtTotals.totalCredit)}</h2>
+        <div className="reports-body">
+          <div className="reports-kpi-grid reports-kpi-3">
+            <div className="report-kpi">
+              <span className="report-kpi-label">إجمالي الفواتير الآجلة</span>
+              <strong className="report-kpi-value">
+                {money(debtTotals.totalCredit)}
+              </strong>
+              <small className="report-kpi-sub">تراكمي لكل الزبائن</small>
             </div>
-            <div className="metric-card">
-              <span>تحصيل الديون بالفترة</span>
-              <h2 className="green">{money(periodSummary.debtCollectedTotal)}</h2>
+            <div className="report-kpi is-green">
+              <span className="report-kpi-label">تحصيل الديون بالفترة</span>
+              <strong className="report-kpi-value green">
+                {money(periodSummary.debtCollectedTotal)}
+              </strong>
+              <small className="report-kpi-sub">الدفعات المسجلة ضمن التاريخ المختار</small>
             </div>
-            <div className={"metric-card " + (debtTotals.totalBalance > 0 ? "is-danger" : "")}>
-              <span>المتبقي على الزبائن</span>
-              <h2 className={debtTotals.totalBalance > 0 ? "red" : "green"}>
+            <div
+              className={
+                "report-kpi" + (debtTotals.totalBalance > 0 ? " is-danger" : "")
+              }
+            >
+              <span className="report-kpi-label">المتبقي على الزبائن</span>
+              <strong
+                className={
+                  "report-kpi-value " +
+                  (debtTotals.totalBalance > 0 ? "red" : "green")
+                }
+              >
                 {money(debtTotals.totalBalance)}
-              </h2>
-              <small>{debtTotals.debtorsCount} زبون مدين</small>
+              </strong>
+              <small className="report-kpi-sub">
+                {debtTotals.debtorsCount} زبون مدين
+              </small>
             </div>
           </div>
+
           <div className="tablebox">
-            <table>
-              <thead>
-                <tr>
-                  <th>الزبون</th>
-                  <th>الهاتف</th>
-                  <th>إجمالي الآجل</th>
-                  <th>المدفوع</th>
-                  <th>المتبقي</th>
-                </tr>
-              </thead>
-              <tbody>
-                {debtSummaries.map((r) => (
-                  <tr key={r.customer.id}>
-                    <td>
-                      <strong>{r.customer.name}</strong>
-                    </td>
-                    <td dir="ltr">{r.customer.phone || "—"}</td>
-                    <td>{money(r.totalCredit)}</td>
-                    <td className="green">{money(r.totalPaid)}</td>
-                    <td className={r.balance > 0 ? "red" : "green"}>
-                      <b>{money(r.balance)}</b>
-                    </td>
+            {debtSummaries.length === 0 ? (
+              <div className="empty-analytics">
+                لا توجد حسابات ديون للزبائن حالياً.
+              </div>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>الزبون</th>
+                    <th>الهاتف</th>
+                    <th>إجمالي الآجل</th>
+                    <th>المدفوع</th>
+                    <th>المتبقي</th>
+                    <th>الحالة</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {debtSummaries.map((r) => (
+                    <tr key={r.customer.id}>
+                      <td>
+                        <strong>{r.customer.name}</strong>
+                      </td>
+                      <td dir="ltr">{r.customer.phone || "—"}</td>
+                      <td>{money(r.totalCredit)}</td>
+                      <td className="green">{money(r.totalPaid)}</td>
+                      <td className={r.balance > 0 ? "red" : "green"}>
+                        <b>{money(r.balance)}</b>
+                      </td>
+                      <td>
+                        <span
+                          className={
+                            "status-pill " +
+                            (r.balance > 0 ? "is-expired" : "is-ok")
+                          }
+                        >
+                          {r.balance > 0 ? "مدين" : "مسدد"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
-        </>
+        </div>
       )}
 
+      {/* TAB 6: Purchases & Stock Moves */}
       {tab === "purchases" && (
-        <>
-          <div className="metrics analytics-metrics">
-            <div className="metric-card">
-              <span>فواتير المشتريات بالفترة</span>
-              <h2>{purchaseSummary.count}</h2>
+        <div className="reports-body">
+          <div className="reports-kpi-grid">
+            <div className="report-kpi">
+              <span className="report-kpi-label">فواتير المشتريات</span>
+              <strong className="report-kpi-value">{purchaseSummary.count}</strong>
+              <small className="report-kpi-sub">ضمن الفترة المختارة</small>
             </div>
-            <div className="metric-card">
-              <span>إجمالي المشتريات</span>
-              <h2>{money(purchaseSummary.totalSpend)}</h2>
+            <div className="report-kpi">
+              <span className="report-kpi-label">إجمالي المشتريات</span>
+              <strong className="report-kpi-value">
+                {money(purchaseSummary.totalSpend)}
+              </strong>
             </div>
-            <div className="metric-card">
-              <span>المدفوع للموردين</span>
-              <h2 className="green">{money(purchaseSummary.totalPaid)}</h2>
+            <div className="report-kpi is-green">
+              <span className="report-kpi-label">المدفوع للموردين</span>
+              <strong className="report-kpi-value green">
+                {money(purchaseSummary.totalPaid)}
+              </strong>
             </div>
-            <div className="metric-card">
-              <span>المتبقي ذمم للموردين</span>
-              <h2 className={purchaseSummary.totalPayable > 0 ? "red" : ""}>
+            <div
+              className={
+                "report-kpi" +
+                (purchaseSummary.totalPayable > 0 ? " is-danger" : "")
+              }
+            >
+              <span className="report-kpi-label">المتبقي للموردين</span>
+              <strong
+                className={
+                  "report-kpi-value" +
+                  (purchaseSummary.totalPayable > 0 ? " red" : "")
+                }
+              >
                 {money(purchaseSummary.totalPayable)}
-              </h2>
+              </strong>
             </div>
           </div>
 
-          <div className="tablebox">
-            <table>
-              <thead>
-                <tr>
-                  <th>رقم الفاتورة</th>
-                  <th>المورد</th>
-                  <th>التاريخ</th>
-                  <th>الإجمالي</th>
-                  <th>المدفوع</th>
-                  <th>الحالة</th>
-                </tr>
-              </thead>
-              <tbody>
-                {purchaseSummary.items.map((inv) => (
-                  <tr key={inv.id}>
-                    <td dir="ltr">{inv.invoiceNo}</td>
-                    <td>{inv.supplierName}</td>
-                    <td dir="ltr">{inv.date}</td>
-                    <td>
-                      <b>{money(inv.total)}</b>
-                    </td>
-                    <td className="green">{money(inv.paid)}</td>
-                    <td>
-                      <span
-                        className={
-                          "status-pill " +
-                          (inv.paymentStatus === "paid"
-                            ? "is-ok"
-                            : inv.paymentStatus === "partial"
-                              ? "is-soon"
-                              : "is-expired")
-                        }
-                      >
-                        {inv.paymentStatus === "paid"
-                          ? "مدفوعة"
-                          : inv.paymentStatus === "partial"
-                            ? "جزئية"
-                            : "آجلة"}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="report-view-switch">
+            <button
+              type="button"
+              className={purchaseView === "invoices" ? "is-active" : ""}
+              onClick={() => setPurchaseView("invoices")}
+            >
+              <Truck size={16} />
+              فواتير المشتريات ({purchaseSummary.items.length})
+            </button>
+            <button
+              type="button"
+              className={purchaseView === "moves" ? "is-active" : ""}
+              onClick={() => setPurchaseView("moves")}
+            >
+              <ArrowLeftRight size={16} />
+              حركات الجرد والتوريد ({recentMoves.length})
+            </button>
           </div>
 
-          <div className="analytics-section">
-            <strong>سجل حركات الجرد والتوريد بالفترة ({recentMoves.length})</strong>
-            {recentMoves.length === 0 ? (
-              <small>لا توجد حركات مخزون ضمن الفترة المحددة.</small>
-            ) : (
-              <div className="tablebox analytics-table">
+          {purchaseView === "invoices" ? (
+            <div className="tablebox">
+              {purchaseSummary.items.length === 0 ? (
+                <div className="empty-analytics">
+                  لا توجد فواتير مشتريات ضمن الفترة المحددة.
+                </div>
+              ) : (
+                <table>
+                  <thead>
+                    <tr>
+                      <th>رقم الفاتورة</th>
+                      <th>المورد</th>
+                      <th>التاريخ</th>
+                      <th>الإجمالي</th>
+                      <th>المدفوع</th>
+                      <th>الحالة</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {purchaseSummary.items.map((inv) => (
+                      <tr key={inv.id}>
+                        <td dir="ltr">{inv.invoiceNo}</td>
+                        <td>{inv.supplierName}</td>
+                        <td dir="ltr">{inv.date}</td>
+                        <td>
+                          <b>{money(inv.total)}</b>
+                        </td>
+                        <td className="green">{money(inv.paid)}</td>
+                        <td>
+                          <span
+                            className={
+                              "status-pill " +
+                              (inv.paymentStatus === "paid"
+                                ? "is-ok"
+                                : inv.paymentStatus === "partial"
+                                  ? "is-soon"
+                                  : "is-expired")
+                            }
+                          >
+                            {inv.paymentStatus === "paid"
+                              ? "مدفوعة"
+                              : inv.paymentStatus === "partial"
+                                ? "جزئية"
+                                : "آجلة"}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          ) : (
+            <div className="tablebox">
+              {recentMoves.length === 0 ? (
+                <div className="empty-analytics">
+                  لا توجد حركات مخزون ضمن الفترة المحددة.
+                </div>
+              ) : (
                 <table>
                   <thead>
                     <tr>
@@ -581,7 +861,7 @@ export default function ReportsPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {recentMoves.slice(0, 40).map((m, i) => (
+                    {recentMoves.slice(0, 60).map((m, i) => (
                       <tr key={i}>
                         <td dir="ltr">{dateText(m.date)}</td>
                         <td>{m.name}</td>
@@ -593,10 +873,10 @@ export default function ReportsPanel({
                     ))}
                   </tbody>
                 </table>
-              </div>
-            )}
-          </div>
-        </>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

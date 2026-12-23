@@ -173,7 +173,14 @@ export type CashierAccount = {
 export type AuthAuditEntry = {
   date: string;
   user: string;
-  action: "admin_pin_reset" | "recovery_key_regenerated" | "cashier_created" | "cashier_updated" | "cashier_toggled" | "cashier_deleted";
+  action:
+    | "admin_pin_reset"
+    | "recovery_key_regenerated"
+    | "cashier_created"
+    | "cashier_updated"
+    | "cashier_toggled"
+    | "cashier_deleted"
+    | "shift_force_closed";
   details: string;
 };
 export type PurchaseItem = {
@@ -186,6 +193,10 @@ export type PurchaseItem = {
   totalUnits: number;
   unitCost: number;
   lineTotal: number;
+  salePriceEntered?: number;
+  unitSalePrice?: number;
+  boxSalePrice?: number;
+  expectedProfit?: number;
 };
 export type PurchasePaymentRecord = {
   date: string;
@@ -203,12 +214,17 @@ export type PurchaseInvoice = {
   items: PurchaseItem[];
   total: number;
   paid: number;
+  cashPaid?: number;
+  cardPaid?: number;
+  expectedProfit?: number;
   paymentStatus: "paid" | "partial" | "unpaid";
+  paymentMode?: "cash" | "credit" | "split";
   paymentMethod?: "cash" | "card";
   linkedExpense?: boolean;
   note?: string;
   user: string;
   createdAt: string;
+  updatedAt?: string;
   payments?: PurchasePaymentRecord[];
 };
 export type Shift = {
@@ -233,6 +249,9 @@ export type Shift = {
   debtCardCollected?: number;
   salesCount?: number;
   note?: string;
+  closedBy?: string;
+  forceClosed?: boolean;
+  forceCloseReason?: string;
   editLog?: ShiftEditLog[];
 };
 export type Sale = {

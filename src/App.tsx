@@ -51,6 +51,8 @@ import {
   api,
   desktop,
   CashierPermissions,
+  Shift,
+  ShiftType,
   Store,
   Sale,
   Product,
@@ -98,12 +100,13 @@ import {
   calcShiftMetrics,
   calcVariance,
   closeShiftInStore,
+  formatOpenShiftBlockMessage,
+  getAnyOpenShift,
   getOpenShift,
   getShiftCashierLabel,
   isShiftFromPreviousDay,
   openShiftInStore,
 } from "./utils/shifts";
-import { ShiftType } from "./data";
 import {
   DEFAULT_PERMISSIONS,
   DEMO_RECOVERY_KEY,
@@ -257,6 +260,10 @@ export default function App() {
     [recoveryErr, setRecoveryErr] = useState(""),
     [shiftActualCash, setShiftActualCash] = useState(""),
     [shiftCloseNote, setShiftCloseNote] = useState(""),
+    [shiftCloseStep, setShiftCloseStep] = useState<1 | 2>(1),
+    [shiftCloseError, setShiftCloseError] = useState(""),
+    [shiftOpenError, setShiftOpenError] = useState(""),
+    [closingShiftId, setClosingShiftId] = useState<number | null>(null),
     [shiftExpOpen, setShiftExpOpen] = useState(false),
     [shiftExpTitle, setShiftExpTitle] = useState(""),
     [shiftExpAmount, setShiftExpAmount] = useState(""),
@@ -279,11 +286,32 @@ export default function App() {
     shopName = db.name || "codex",
     products = db.products.filter((p) => !p.hidden),
     storeAlerts = countStoreAlerts(products, db),
-    activeShift = user ? getOpenShift(db.shifts, user) : null,
-    shiftIsStale = isShiftFromPreviousDay(activeShift),
-    activeShiftMetrics = activeShift
+    anyOpenShift = getAnyOpenShift(db.shifts),
+    myOpenShift = user ? getOpenShift(db.shifts, user, actorName || user) : null,
+    activeShift = myOpenShift,
+    foreignOpenShift = anyOpenShift && !myOpenShift ? anyOpenShift : null,
+    closingShift =
+      (closingShiftId
+        ? (db.shifts ?? []).find(
+            (s) => s.id === closingShiftId && s.status === "open",
+          ) ?? null
+        : null) ??
+      myOpenShift ??
+      (admin ? anyOpenShift : null),
+    isForceClosing = Boolean(
+      closingShift &&
+        admin &&
+        closingShift.id !== myOpenShift?.id &&
+        (closingShift.user !== user ||
+          (closingShift.cashierName &&
+            closingShift.cashierName !== (actorName || user))),
+    ),
+    shiftIsStale = isShiftFromPreviousDay(
+      myOpenShift ?? (admin ? anyOpenShift : null),
+    ),
+    activeShiftMetrics = closingShift
       ? calcShiftMetrics(
-          activeShift,
+          closingShift,
           db.sales,
           db.expenses ?? [],
           db.debtPayments ?? [],
@@ -406,12 +434,23 @@ export default function App() {
     wait(true);
     try {
       if (desktop) {
-        if (!(await api().save(next))) throw Error();
+        if (!(await api().save(next))) {
+          let detail = "";
+          try {
+            detail = (await api().last_save_error?.()) || "";
+          } catch {
+            // ignore
+          }
+          notify(detail || "تعذّر الحفظ. أعد المحاولة أو تحقق من قاعدة البيانات");
+          return false;
+        }
       } else localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(next));
       setDb(next);
       return true;
-    } catch {
-      notify("تعذّر الحفظ. تحقق من مساحة التخزين والصلاحيات");
+    } catch (err) {
+      console.error("save failed:", err);
+      const detail = err instanceof Error && err.message ? `: ${err.message}` : "";
+      notify(`تعذّر الحفظ. تحقق من مساحة التخزين والصلاحيات${detail}`);
       return false;
     } finally {
       lock.current = false;
@@ -658,15 +697,33 @@ export default function App() {
     }
     notify("الباركود غير مسجل");
   }
+  function openCloseShiftModal(target?: Shift | null) {
+    setClosingShiftId(target?.id ?? null);
+    setShiftActualCash("");
+    setShiftCloseNote("");
+    setShiftExpOpen(false);
+    setShiftCloseStep(1);
+    setShiftCloseError("");
+    show("تصكير الوردية");
+  }
+  function openOpenShiftModal() {
+    setShiftOpenError("");
+    setShiftCashierName(actorName || user);
+    setShiftOpeningCash("0");
+    setShiftType("daily");
+    show("فتح وردية");
+  }
   function checkout() {
     if (!items.length) return;
     if (items.some((p) => p.qty > p.stock))
       return notify("راجع الكميات المتاحة");
-    if (!admin && !activeShift) {
-      setShiftCashierName(user);
-      setShiftOpeningCash("0");
-      show("فتح وردية");
-      return notify("افتح وردية عمل أولاً لبدء تسجيل المبيعات");
+    if (!admin && !myOpenShift) {
+      openOpenShiftModal();
+      return notify(
+        foreignOpenShift
+          ? formatOpenShiftBlockMessage(foreignOpenShift)
+          : "افتح وردية عمل أولاً لبدء تسجيل المبيعات",
+      );
     }
     cash("");
     setSplitCard("");
@@ -721,9 +778,17 @@ export default function App() {
     }
   }
   async function handleOpenShift() {
+    setShiftOpenError("");
+    if (anyOpenShift) {
+      const msgTxt = formatOpenShiftBlockMessage(anyOpenShift);
+      setShiftOpenError(msgTxt);
+      return notify(msgTxt);
+    }
     const val = shiftOpeningCash.trim() ? Number(shiftOpeningCash) : 0;
     if (!Number.isFinite(val) || val < 0) {
-      return notify("أدخل رصيداً افتتاحياً صحيحاً (0 أو أكثر)");
+      const msgTxt = "أدخل رصيداً افتتاحياً صحيحاً (0 أو أكثر)";
+      setShiftOpenError(msgTxt);
+      return notify(msgTxt);
     }
     wait(true);
     try {
@@ -733,7 +798,11 @@ export default function App() {
           shiftType,
           openingCash: val,
         });
-        if (!res?.ok) return notify(res?.error || "تعذّر فتح الوردية");
+        if (!res?.ok) {
+          const errTxt = res?.error || "تعذّر فتح الوردية";
+          setShiftOpenError(errTxt);
+          return notify(errTxt);
+        }
         setDb(migrateStore(res.state, demo));
       } else {
         const res = openShiftInStore(db, {
@@ -742,46 +811,63 @@ export default function App() {
           shiftType,
           openingCash: val,
         });
-        if (!res.ok) return notify(res.error);
+        if (!res.ok) {
+          setShiftOpenError(res.error);
+          return notify(res.error);
+        }
         localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
       }
+      setShiftOpenError("");
       show("");
       notify("تم فتح الوردية وتسجيل الرصيد الافتتاحي");
-    } catch {
-      notify("حدث خطأ أثناء فتح الوردية");
+    } catch (err) {
+      console.error("open_shift failed:", err);
+      const errTxt = "حدث خطأ أثناء فتح الوردية";
+      setShiftOpenError(errTxt);
+      notify(errTxt);
     } finally {
       wait(false);
     }
   }
   async function handleAddShiftExpense() {
-    if (!activeShift) return;
+    if (!closingShift) return;
+    setShiftCloseError("");
     const amt = Number(shiftExpAmount);
     if (!shiftExpTitle.trim() || !Number.isFinite(amt) || amt <= 0) {
-      return notify("أدخل بيان المصروف ومبلغاً أكبر من صفر");
+      const errTxt = "أدخل بيان المصروف ومبلغاً أكبر من صفر";
+      setShiftCloseError(errTxt);
+      return notify(errTxt);
     }
     wait(true);
     try {
       if (desktop) {
         const res = await api().add_shift_expense({
-          shiftId: activeShift.id,
+          shiftId: closingShift.id,
           title: shiftExpTitle.trim(),
           amount: amt,
           category: shiftExpCat,
           note: shiftExpNote.trim(),
         });
-        if (!res?.ok) return notify(res?.error || "تعذّر تسجيل المصروف");
+        if (!res?.ok) {
+          const errTxt = res?.error || "تعذّر تسجيل المصروف";
+          setShiftCloseError(errTxt);
+          return notify(errTxt);
+        }
         setDb(migrateStore(res.state, demo));
       } else {
         const res = addShiftExpenseInStore(db, {
-          shiftId: activeShift.id,
+          shiftId: closingShift.id,
           user,
           title: shiftExpTitle.trim(),
           amount: amt,
           category: shiftExpCat,
           note: shiftExpNote.trim(),
         });
-        if (!res.ok) return notify(res.error);
+        if (!res.ok) {
+          setShiftCloseError(res.error);
+          return notify(res.error);
+        }
         localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
       }
@@ -790,52 +876,76 @@ export default function App() {
       setShiftExpNote("");
       setShiftExpOpen(false);
       notify("تم تسجيل المصروف النقدي ضمن الوردية");
-    } catch {
-      notify("حدث خطأ أثناء تسجيل المصروف");
+    } catch (err) {
+      console.error("add_shift_expense failed:", err);
+      const errTxt = "حدث خطأ أثناء تسجيل المصروف";
+      setShiftCloseError(errTxt);
+      notify(errTxt);
     } finally {
       wait(false);
     }
   }
   async function handleCloseShift() {
-    if (!activeShift) return;
+    if (!closingShift) return;
+    setShiftCloseError("");
     const actual = shiftActualCash.trim() === "" ? NaN : Number(shiftActualCash);
     if (!Number.isFinite(actual) || actual < 0) {
-      return notify("أدخل النقد الفعلي المعدود في الدرج");
+      const errTxt = "أدخل النقد الفعلي المعدود في الدرج (0 أو أكثر)";
+      setShiftCloseError(errTxt);
+      return notify(errTxt);
     }
     wait(true);
     try {
       if (desktop) {
         const res = await api().close_shift({
-          shiftId: activeShift.id,
+          shiftId: closingShift.id,
           actualCash: actual,
           note: shiftCloseNote.trim(),
         });
-        if (!res?.ok) return notify(res?.error || "تعذّر تصكير الوردية");
+        if (!res?.ok) {
+          const errTxt = res?.error || "تعذّر تصكير الوردية";
+          setShiftCloseError(errTxt);
+          return notify(errTxt);
+        }
         setDb(migrateStore(res.state, demo));
         const v = res.shift?.variance ?? 0;
+        const tag = res.shift?.forceClosed ? "تصكير إجباري للوردية" : "تم تصكير الوردية";
         notify(
-          `تم تصكير الوردية #${activeShift.id} • ${v === 0 ? "مطابق تماماً" : v < 0 ? `عجز ${money(v)}` : `زيادة +${money(v)}`}`,
+          `${tag} #${closingShift.id} • ${Math.abs(v) < 0.005 ? "مطابق تماماً" : v < 0 ? `عجز ${money(v)}` : `زيادة +${money(v)}`}`,
         );
       } else {
         const res = closeShiftInStore(db, {
-          shiftId: activeShift.id,
+          shiftId: closingShift.id,
           actualCash: actual,
           note: shiftCloseNote.trim(),
+          user,
+          cashierName: actorName || user,
+          isAdmin: admin,
         });
-        if (!res.ok) return notify(res.error);
+        if (!res.ok) {
+          setShiftCloseError(res.error);
+          return notify(res.error);
+        }
         localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
         const v = res.shift.variance ?? 0;
+        const tag = res.shift.forceClosed ? "تصكير إجباري للوردية" : "تم تصكير الوردية";
         notify(
-          `تم تصكير الوردية #${activeShift.id} • ${v === 0 ? "مطابق تماماً" : v < 0 ? `عجز ${money(v)}` : `زيادة +${money(v)}`}`,
+          `${tag} #${closingShift.id} • ${Math.abs(v) < 0.005 ? "مطابق تماماً" : v < 0 ? `عجز ${money(v)}` : `زيادة +${money(v)}`}`,
         );
       }
       setShiftActualCash("");
       setShiftCloseNote("");
       setShiftExpOpen(false);
+      setShiftCloseStep(1);
+      setShiftCloseError("");
+      setClosingShiftId(null);
       show("");
-    } catch {
-      notify("حدث خطأ أثناء تصكير الوردية");
+    } catch (err) {
+      console.error("close_shift failed:", err);
+      const errTxt = "حدث خطأ أثناء تصكير الوردية";
+      setShiftCloseError(errTxt);
+      notify(errTxt);
     } finally {
       wait(false);
     }
@@ -1241,14 +1351,19 @@ export default function App() {
       setUser(role);
       setActorName(displayName);
       setPerms(nextPerms);
-      const openFound = getOpenShift(nextShifts, role);
+      const anyOpen = getAnyOpenShift(nextShifts);
+      const openFound = getOpenShift(nextShifts, role, displayName);
       if (role !== "أدمن" && !openFound) {
+        setShiftOpenError("");
         setShiftCashierName(displayName);
         setShiftOpeningCash("0");
         setShiftType("daily");
         show("فتح وردية");
-      } else if (isShiftFromPreviousDay(openFound)) {
-        show("تصكير الوردية");
+        if (anyOpen) {
+          notify(formatOpenShiftBlockMessage(anyOpen));
+        }
+      } else if (isShiftFromPreviousDay(openFound ?? (role === "أدمن" ? anyOpen : null))) {
+        openCloseShiftModal(openFound ?? anyOpen);
         notify("تنبيه: توجد وردية مفتوحة من يوم سابق — يُنصح بتصكيرها أولاً");
       } else {
         show("");
@@ -1342,26 +1457,30 @@ export default function App() {
               type="button"
               className={
                 "shift-pill-btn" +
-                (shiftIsStale ? " is-stale" : activeShift ? " is-open" : "")
+                (shiftIsStale || (!admin && foreignOpenShift)
+                  ? " is-stale"
+                  : myOpenShift || (admin && anyOpenShift)
+                    ? " is-open"
+                    : "")
               }
               title={
                 shiftIsStale
                   ? "تنبيه: توجد وردية مفتوحة من يوم سابق!"
-                  : activeShift
+                  : myOpenShift
                     ? "متابعة وتصكير الوردية الحالية"
-                    : "فتح وردية عمل جديدة"
+                    : admin && anyOpenShift
+                      ? `تصكير الوردية المفتوحة #${anyOpenShift.id} (${getShiftCashierLabel(anyOpenShift)})`
+                      : foreignOpenShift
+                        ? formatOpenShiftBlockMessage(foreignOpenShift)
+                        : "فتح وردية عمل جديدة"
               }
               onClick={() => {
-                if (activeShift) {
-                  setShiftActualCash("");
-                  setShiftCloseNote("");
-                  setShiftExpOpen(false);
-                  show("تصكير الوردية");
+                if (myOpenShift) {
+                  openCloseShiftModal(myOpenShift);
+                } else if (admin && anyOpenShift) {
+                  openCloseShiftModal(anyOpenShift);
                 } else {
-                  setShiftCashierName(actorName || user);
-                  setShiftOpeningCash("0");
-                  setShiftType("daily");
-                  show("فتح وردية");
+                  openOpenShiftModal();
                 }
               }}
             >
@@ -1369,9 +1488,13 @@ export default function App() {
               <span>
                 {shiftIsStale
                   ? "وردية قديمة!"
-                  : activeShift
+                  : myOpenShift
                     ? "تصكير الوردية"
-                    : "فتح وردية"}
+                    : admin && anyOpenShift
+                      ? `تصكير #${anyOpenShift.id}`
+                      : foreignOpenShift
+                        ? `وردية #${foreignOpenShift.id} مفتوحة`
+                        : "فتح وردية"}
               </span>
             </button>
           )}
@@ -2135,6 +2258,7 @@ export default function App() {
           <Manager
             key={page}
             {...{ db, page, admin, user, save, notify, openReceipt }}
+            onRequestCloseShift={(sh) => openCloseShiftModal(sh)}
             onRestore={(next) => {
               setDb(migrateStore(next, demo));
               clear();
@@ -2152,11 +2276,11 @@ export default function App() {
           <section
             className={
               "dialog" +
-              (modal === "ترجيع بضاعة" ||
-              modal === "فواتير الانتظار" ||
-              modal === "تصكير الوردية"
-                ? " dialog-medium"
-                : "")
+              (modal === "تصكير الوردية"
+                ? " dialog-shift-close"
+                : modal === "ترجيع بضاعة" || modal === "فواتير الانتظار"
+                  ? " dialog-medium"
+                  : "")
             }
           >
             <div className="heading">
@@ -2354,256 +2478,436 @@ export default function App() {
               </>
             )}
             {modal === "فتح وردية" && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleOpenShift();
-                }}
-              >
-                <div className="status-banner is-ok">
-                  الرصيد الافتتاحي هنا هو <b>الفكة الموجودة في الدرج فقط</b> (لإرجاع
-                  الباقي للزبائن)، وليس رأس مال المحل.
-                </div>
-                <div className="shift-type-field">
-                  <span>نوع الوردية</span>
-                  <div className="seg-group" style={{ display: "flex", width: "100%" }}>
-                    {(["morning", "evening", "daily"] as ShiftType[]).map((st) => (
-                      <button
-                        key={st}
-                        type="button"
-                        style={{ flex: 1 }}
-                        className={shiftType === st ? "is-active" : ""}
-                        onClick={() => setShiftType(st)}
-                      >
-                        {SHIFT_TYPE_LABELS[st]}
-                      </button>
-                    ))}
+              anyOpenShift ? (
+                <div className="shift-close-stack">
+                  <div className="status-banner is-error shift-block-banner">
+                    <AlertTriangle size={20} />
+                    <div>
+                      <strong>لا يمكن فتح وردية جديدة الآن</strong>
+                      <p>{formatOpenShiftBlockMessage(anyOpenShift)}</p>
+                      <small>
+                        فُتحت بتاريخ:{" "}
+                        <bdi dir="ltr">{dateText(anyOpenShift.openedAt)}</bdi> •
+                        الرصيد الافتتاحي: {money(anyOpenShift.openingCash)}
+                      </small>
+                    </div>
                   </div>
+                  {admin ? (
+                    <button
+                      type="button"
+                      className="primary danger shift-touch-btn"
+                      onClick={() => openCloseShiftModal(anyOpenShift)}
+                    >
+                      تصكير إجباري للوردية المفتوحة #{anyOpenShift.id}
+                    </button>
+                  ) : (
+                    <small className="text-center">
+                      اطلب من الكاشير صاحب الوردية إغلاقها أو تواصل مع الأدمن لإغلاقها إجبارياً.
+                    </small>
+                  )}
+                  <button
+                    type="button"
+                    className="secondary shift-touch-btn"
+                    onClick={() => show("")}
+                  >
+                    حسناً / إغلاق
+                  </button>
                 </div>
-                <label>
-                  اسم الكاشير
-                  <input
-                    value={shiftCashierName}
-                    onChange={(e) => setShiftCashierName(e.target.value)}
-                    placeholder={actorName || user}
-                  />
-                </label>
-                <label>
-                  الرصيد الافتتاحي / الفكة بالدرج (د.ل)
-                  <input
-                    autoFocus
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    required
-                    value={shiftOpeningCash}
-                    onChange={(e) => setShiftOpeningCash(e.target.value)}
-                  />
-                </label>
-                <button type="submit" className="primary" disabled={busy}>
-                  فتح الوردية الآن
-                </button>
-              </form>
+              ) : (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleOpenShift();
+                  }}
+                >
+                  <div className="status-banner is-ok">
+                    الرصيد الافتتاحي هنا هو <b>الفكة الموجودة في الدرج فقط</b> (لإرجاع
+                    الباقي للزبائن)، وليس رأس مال المحل.
+                  </div>
+                  <div className="shift-type-field">
+                    <span>نوع الوردية</span>
+                    <div className="seg-group" style={{ display: "flex", width: "100%" }}>
+                      {(["morning", "evening", "daily"] as ShiftType[]).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          style={{ flex: 1 }}
+                          className={shiftType === st ? "is-active" : ""}
+                          onClick={() => setShiftType(st)}
+                        >
+                          {SHIFT_TYPE_LABELS[st]}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <label>
+                    اسم الكاشير
+                    <input
+                      value={shiftCashierName}
+                      onChange={(e) => setShiftCashierName(e.target.value)}
+                      placeholder={actorName || user}
+                    />
+                  </label>
+                  <label>
+                    الرصيد الافتتاحي / الفكة بالدرج (د.ل)
+                    <input
+                      autoFocus
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      required
+                      value={shiftOpeningCash}
+                      onChange={(e) => {
+                        setShiftOpeningCash(e.target.value);
+                        setShiftOpenError("");
+                      }}
+                    />
+                  </label>
+                  {shiftOpenError && (
+                    <div className="status-banner is-error">{shiftOpenError}</div>
+                  )}
+                  <button type="submit" className="primary shift-touch-btn" disabled={busy}>
+                    فتح الوردية الآن
+                  </button>
+                </form>
+              )
             )}
-            {modal === "تصكير الوردية" && activeShift && activeShiftMetrics && (() => {
+            {modal === "تصكير الوردية" && closingShift && activeShiftMetrics && (() => {
               const actualNum =
                 shiftActualCash.trim() === "" ? null : Number(shiftActualCash);
               const liveVariance =
                 actualNum !== null && Number.isFinite(actualNum) && actualNum >= 0
                   ? calcVariance(actualNum, activeShiftMetrics.expectedCash)
                   : null;
+              const isVarianceNeg = liveVariance !== null && liveVariance < -0.004;
+              const isVariancePos = liveVariance !== null && liveVariance > 0.004;
               return (
                 <div className="shift-close-stack">
-                  <div className="shift-meta-bar">
-                    <span>
-                      وردية <b>#{activeShift.id}</b>{" "}
-                      {activeShift.shiftType && (
-                        <span className="status-pill is-none">
-                          {SHIFT_TYPE_LABELS[activeShift.shiftType]}
-                        </span>
-                      )}{" "}
-                      • <b>{getShiftCashierLabel(activeShift)}</b>
-                    </span>
-                    <small dir="ltr">فُتحت: {dateText(activeShift.openedAt)}</small>
-                  </div>
-                  {isShiftFromPreviousDay(activeShift) && (
-                    <div className="status-banner is-error">
-                      تنبيه: هذه الوردية مفتوحة منذ يوم سابق! يُنصح بتصكيرها الآن وفتح
-                      وردية جديدة لليوم لضمان دقة تقارير الصندوق.
-                    </div>
-                  )}
-
-                  <div className="shift-metrics-grid">
-                    <div className="detail-card">
-                      <small>الرصيد الافتتاحي</small>
-                      <b>{money(activeShift.openingCash)}</b>
-                    </div>
-                    <div className="detail-card">
-                      <small>مبيعات الكاش (صافي)</small>
-                      <b>{money(activeShiftMetrics.cashSales)}</b>
-                      {activeShiftMetrics.debtCashCollected > 0 && (
-                        <small className="green">
-                          + تحصيل ديون كاش:{" "}
-                          {money(activeShiftMetrics.debtCashCollected)}
-                        </small>
-                      )}
-                      {activeShiftMetrics.cashRefunds > 0 && (
-                        <small className="red">
-                          بعد خصم مرتجع: {money(activeShiftMetrics.cashRefunds)}
-                        </small>
-                      )}
-                    </div>
-                    <div className="detail-card">
-                      <small>مبيعات البطاقة / المقسم</small>
-                      <b>{money(activeShiftMetrics.cardSales)}</b>
-                      {activeShiftMetrics.debtCardCollected > 0 && (
-                        <small className="green">
-                          + تحصيل ديون بطاقة:{" "}
-                          {money(activeShiftMetrics.debtCardCollected)}
-                        </small>
-                      )}
-                      {activeShiftMetrics.splitCount > 0 && (
-                        <small>
-                          مقسم ({activeShiftMetrics.splitCount}):{" "}
-                          {money(activeShiftMetrics.splitCashSales)} كاش +{" "}
-                          {money(activeShiftMetrics.splitCardSales)} بطاقة
-                        </small>
-                      )}
-                    </div>
-                    <div className="detail-card">
-                      <small>مصروفات نقدية بالوردية</small>
-                      <b className={activeShiftMetrics.cashExpenses > 0 ? "red" : ""}>
-                        {money(activeShiftMetrics.cashExpenses)}
-                      </b>
-                    </div>
-                  </div>
-
-                  <div className="shift-expected-box">
-                    <span>النقد المتوقع في الدرج</span>
-                    <b>{money(activeShiftMetrics.expectedCash)}</b>
-                    <small>
-                      ({money(activeShift.openingCash)} + {money(activeShiftMetrics.cashSales)}
-                      {activeShiftMetrics.debtCashCollected > 0
-                        ? ` + تحصيل ${money(activeShiftMetrics.debtCashCollected)}`
-                        : ""}{" "}
-                      − {money(activeShiftMetrics.cashExpenses)})
-                    </small>
-                  </div>
-
-                  <div className="shift-expense-section">
+                  <div className="shift-close-steps" role="tablist">
                     <button
                       type="button"
-                      className="inline-link-btn"
-                      onClick={() => setShiftExpOpen((v) => !v)}
+                      role="tab"
+                      aria-selected={shiftCloseStep === 1}
+                      className={shiftCloseStep === 1 ? "is-current" : "is-done"}
+                      onClick={() => setShiftCloseStep(1)}
                     >
-                      {shiftExpOpen
-                        ? "إخفاء نموذج المصروف"
-                        : "+ تسجيل مصروف نقدي من الدرج خلال الوردية"}
+                      <em>{shiftCloseStep > 1 ? "✓" : "1"}</em>
+                      <span>ملخص الوردية والمصروفات</span>
                     </button>
-                    {shiftExpOpen && (
-                      <div className="shift-expense-form">
-                        <div className="grid-2">
-                          <label>
-                            بيان المصروف
-                            <input
-                              placeholder="مثال: ماء للمحل، توصيل..."
-                              value={shiftExpTitle}
-                              onChange={(e) => setShiftExpTitle(e.target.value)}
-                            />
-                          </label>
-                          <label>
-                            المبلغ (د.ل)
-                            <input
-                              type="number"
-                              min="0.01"
-                              step="0.01"
-                              value={shiftExpAmount}
-                              onChange={(e) => setShiftExpAmount(e.target.value)}
-                            />
-                          </label>
-                        </div>
-                        <div className="grid-2">
-                          <label>
-                            التصنيف
-                            <select
-                              value={shiftExpCat}
-                              onChange={(e) => setShiftExpCat(e.target.value)}
-                            >
-                              {EXPENSE_CATEGORIES.map((c) => (
-                                <option key={c} value={c}>
-                                  {c}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label>
-                            ملاحظة (اختياري)
-                            <input
-                              value={shiftExpNote}
-                              onChange={(e) => setShiftExpNote(e.target.value)}
-                            />
-                          </label>
-                        </div>
-                        <button
-                          type="button"
-                          className="secondary"
-                          disabled={busy}
-                          onClick={handleAddShiftExpense}
-                        >
-                          حفظ المصروف وخصمه من الدرج
-                        </button>
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={shiftCloseStep === 2}
+                      className={shiftCloseStep === 2 ? "is-current" : ""}
+                      onClick={() => {
+                        setShiftCloseError("");
+                        setShiftCloseStep(2);
+                      }}
+                    >
+                      <em>2</em>
+                      <span>عدّ الدرج والتصكير</span>
+                    </button>
                   </div>
 
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      handleCloseShift();
-                    }}
-                  >
-                    <label>
-                      النقد الفعلي المعدود في الدرج (د.ل)
-                      <input
-                        autoFocus
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        required
-                        placeholder={activeShiftMetrics.expectedCash.toFixed(2)}
-                        value={shiftActualCash}
-                        onChange={(e) => setShiftActualCash(e.target.value)}
-                      />
-                    </label>
-                    {liveVariance !== null && (
+                  {shiftCloseStep === 1 ? (
+                    <div className="shift-step-pane">
+                      <div className="shift-meta-bar">
+                        <span>
+                          وردية <b>#{closingShift.id}</b>{" "}
+                          {closingShift.shiftType && (
+                            <span className="status-pill is-none">
+                              {SHIFT_TYPE_LABELS[closingShift.shiftType]}
+                            </span>
+                          )}{" "}
+                          • <b>{getShiftCashierLabel(closingShift)}</b>
+                        </span>
+                        <small dir="ltr">فُتحت: {dateText(closingShift.openedAt)}</small>
+                      </div>
+
+                      {isForceClosing && (
+                        <div className="status-banner is-error">
+                          <strong>تصكير إجباري بصلاحية الأدمن:</strong> أنت تغلق وردية
+                          الكاشير <b>{getShiftCashierLabel(closingShift)}</b> (#
+                          {closingShift.id}). سيتم توثيق العملية والملاحظة في سجل التدقيق.
+                        </div>
+                      )}
+
+                      {isShiftFromPreviousDay(closingShift) && (
+                        <div className="status-banner is-error">
+                          تنبيه: هذه الوردية مفتوحة منذ يوم سابق! يُنصح بتصكيرها الآن وفتح
+                          وردية جديدة لليوم لضمان دقة تقارير الصندوق.
+                        </div>
+                      )}
+
+                      <div className="shift-metrics-grid">
+                        <div className="detail-card">
+                          <small>الرصيد الافتتاحي (الفكة)</small>
+                          <b>{money(closingShift.openingCash)}</b>
+                        </div>
+                        <div className="detail-card">
+                          <small>مبيعات الكاش (صافي)</small>
+                          <b>{money(activeShiftMetrics.cashSales)}</b>
+                          {activeShiftMetrics.debtCashCollected > 0 && (
+                            <small className="green">
+                              + تحصيل ديون كاش:{" "}
+                              {money(activeShiftMetrics.debtCashCollected)}
+                            </small>
+                          )}
+                          {activeShiftMetrics.cashRefunds > 0 && (
+                            <small className="red">
+                              بعد خصم مرتجع: {money(activeShiftMetrics.cashRefunds)}
+                            </small>
+                          )}
+                        </div>
+                        <div className="detail-card">
+                          <small>مبيعات البطاقة / المقسم</small>
+                          <b>{money(activeShiftMetrics.cardSales)}</b>
+                          {activeShiftMetrics.debtCardCollected > 0 && (
+                            <small className="green">
+                              + تحصيل ديون بطاقة:{" "}
+                              {money(activeShiftMetrics.debtCardCollected)}
+                            </small>
+                          )}
+                          {activeShiftMetrics.splitCount > 0 && (
+                            <small>
+                              مقسم ({activeShiftMetrics.splitCount}):{" "}
+                              {money(activeShiftMetrics.splitCashSales)} كاش +{" "}
+                              {money(activeShiftMetrics.splitCardSales)} بطاقة
+                            </small>
+                          )}
+                        </div>
+                        <div className="detail-card">
+                          <small>مصروفات نقدية بالوردية</small>
+                          <b className={activeShiftMetrics.cashExpenses > 0 ? "red" : ""}>
+                            {money(activeShiftMetrics.cashExpenses)}
+                          </b>
+                        </div>
+                      </div>
+
+                      <div className="shift-expected-box">
+                        <span>النقد المتوقع في الدرج</span>
+                        <b>{money(activeShiftMetrics.expectedCash)}</b>
+                        <small>
+                          ({money(closingShift.openingCash)} + {money(activeShiftMetrics.cashSales)}
+                          {activeShiftMetrics.debtCashCollected > 0
+                            ? ` + تحصيل ${money(activeShiftMetrics.debtCashCollected)}`
+                            : ""}{" "}
+                          − {money(activeShiftMetrics.cashExpenses)})
+                        </small>
+                      </div>
+
+                      <div className="shift-expense-section">
+                        <button
+                          type="button"
+                          className={
+                            "shift-exp-trigger" + (shiftExpOpen ? " is-open" : "")
+                          }
+                          onClick={() => {
+                            setShiftCloseError("");
+                            setShiftExpOpen((v) => !v);
+                          }}
+                        >
+                          {shiftExpOpen ? <X size={19} /> : <Plus size={20} />}
+                          <span>
+                            {shiftExpOpen
+                              ? "إخفاء نموذج المصروف"
+                              : "تسجيل مصروف نقدي من الدرج خلال الوردية"}
+                          </span>
+                        </button>
+                        {shiftExpOpen && (
+                          <div className="shift-expense-form">
+                            <div className="grid-2">
+                              <label>
+                                بيان المصروف
+                                <input
+                                  placeholder="مثال: ماء للمحل، توصيل..."
+                                  value={shiftExpTitle}
+                                  onChange={(e) => setShiftExpTitle(e.target.value)}
+                                />
+                              </label>
+                              <label>
+                                المبلغ (د.ل)
+                                <input
+                                  type="number"
+                                  min="0.01"
+                                  step="0.01"
+                                  value={shiftExpAmount}
+                                  onChange={(e) => setShiftExpAmount(e.target.value)}
+                                />
+                              </label>
+                            </div>
+                            <div className="grid-2">
+                              <label>
+                                التصنيف
+                                <select
+                                  value={shiftExpCat}
+                                  onChange={(e) => setShiftExpCat(e.target.value)}
+                                >
+                                  {EXPENSE_CATEGORIES.map((c) => (
+                                    <option key={c} value={c}>
+                                      {c}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label>
+                                ملاحظة (اختياري)
+                                <input
+                                  value={shiftExpNote}
+                                  onChange={(e) => setShiftExpNote(e.target.value)}
+                                />
+                              </label>
+                            </div>
+                            <button
+                              type="button"
+                              className="secondary shift-touch-btn"
+                              disabled={busy}
+                              onClick={handleAddShiftExpense}
+                            >
+                              حفظ المصروف وخصمه من الدرج
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {shiftCloseError && (
+                        <div className="status-banner is-error">
+                          {shiftCloseError}
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        className="primary shift-touch-btn"
+                        onClick={() => {
+                          setShiftCloseError("");
+                          setShiftCloseStep(2);
+                        }}
+                      >
+                        التالي: عدّ الدرج والتصكير
+                      </button>
+                    </div>
+                  ) : (
+                    <form
+                      className="shift-step-pane"
+                      noValidate
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleCloseShift();
+                      }}
+                    >
+                      <div className="shift-expected-compact">
+                        <div>
+                          <small>
+                            وردية #{closingShift.id} •{" "}
+                            {getShiftCashierLabel(closingShift)}
+                          </small>
+                          <span>النقد المتوقع في الدرج</span>
+                        </div>
+                        <b>{money(activeShiftMetrics.expectedCash)}</b>
+                      </div>
+
+                      {isForceClosing && (
+                        <div className="status-banner is-error">
+                          وضع <b>التصكير الإجباري (الأدمن)</b> — سيتم حفظ الملاحظة
+                          في سجل التدقيق.
+                        </div>
+                      )}
+
+                      <label className="shift-actual-label">
+                        النقد الفعلي المعدود في الدرج (د.ل)
+                        <input
+                          autoFocus
+                          className="shift-actual-input"
+                          type="number"
+                          inputMode="decimal"
+                          min="0"
+                          step="0.01"
+                          placeholder={activeShiftMetrics.expectedCash.toFixed(2)}
+                          value={shiftActualCash}
+                          onChange={(e) => {
+                            setShiftActualCash(e.target.value);
+                            setShiftCloseError("");
+                          }}
+                        />
+                      </label>
+
                       <div
                         className={
-                          "pay-status-box " +
-                          (liveVariance < 0 ? "is-warn" : "is-ok")
+                          "shift-variance-box " +
+                          (liveVariance === null
+                            ? "is-idle"
+                            : isVarianceNeg
+                              ? "is-shortage"
+                              : isVariancePos
+                                ? "is-surplus"
+                                : "is-exact")
                         }
                       >
-                        <span>العجز / الزيادة</span>
-                        <b className={liveVariance < 0 ? "red" : "green"}>
-                          {Math.abs(liveVariance) < 0.005
-                            ? "مطابق تماماً (0.00 د.ل)"
-                            : liveVariance < 0
+                        <span>الفرق (الفعلي − المتوقع)</span>
+                        <b>
+                          {liveVariance === null
+                            ? "أدخل المبلغ المعدود"
+                            : isVarianceNeg
                               ? `عجز ${money(liveVariance)}`
-                              : `زيادة +${money(liveVariance)}`}
+                              : isVariancePos
+                                ? `زيادة +${money(liveVariance)}`
+                                : "مطابق تماماً (0.00 د.ل)"}
                         </b>
                       </div>
-                    )}
-                    <label>
-                      ملاحظات التصكير (اختياري)
-                      <input
-                        placeholder="أي ملاحظات على الصندوق..."
-                        value={shiftCloseNote}
-                        onChange={(e) => setShiftCloseNote(e.target.value)}
-                      />
-                    </label>
-                    <button type="submit" className="primary" disabled={busy}>
-                      تأكيد إغلاق الوردية وتصكير الصندوق
-                    </button>
-                  </form>
+
+                      <label>
+                        {isForceClosing
+                          ? "ملاحظة / سبب التصكير الإجباري (يُوثّق في سجل التدقيق)"
+                          : "ملاحظات التصكير (اختياري)"}
+                        <input
+                          className="shift-note-input"
+                          placeholder={
+                            isForceClosing
+                              ? "مثال: نسي الكاشير إغلاق الوردية وتم العدّ من الأدمن"
+                              : "أي ملاحظات على الصندوق..."
+                          }
+                          value={shiftCloseNote}
+                          onChange={(e) => setShiftCloseNote(e.target.value)}
+                        />
+                      </label>
+
+                      {shiftCloseError && (
+                        <div className="status-banner is-error">
+                          {shiftCloseError}
+                        </div>
+                      )}
+
+                      <div className="shift-step-actions">
+                        <button
+                          type="button"
+                          className="secondary shift-touch-btn shift-back-btn"
+                          disabled={busy}
+                          onClick={() => {
+                            setShiftCloseError("");
+                            setShiftCloseStep(1);
+                          }}
+                        >
+                          رجوع
+                        </button>
+                        <button
+                          type="submit"
+                          className={
+                            "primary shift-touch-btn shift-confirm-btn" +
+                            (isForceClosing ? " danger" : "")
+                          }
+                          disabled={busy}
+                        >
+                          <CheckCircle2 size={19} />
+                          {busy
+                            ? "جاري التصكير..."
+                            : isForceClosing
+                              ? "تأكيد التصكير الإجباري وإغلاق الوردية"
+                              : "تأكيد إغلاق الوردية وتصكير الصندوق"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
                 </div>
               );
             })()}
