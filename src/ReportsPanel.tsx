@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CalendarClock,
   TrendingUp,
@@ -16,6 +16,7 @@ import {
   filterExpenses,
   getPeriodRange,
   localDayISO,
+  type ProfitSummary,
 } from "./utils/expenses";
 import { getCustomerDebtSummaries, getTotalDebtTotals } from "./utils/debts";
 import {
@@ -49,6 +50,45 @@ type Props = {
   onRequestCloseShift?: (sh: Shift) => void;
 };
 
+type ServerReportAgg = {
+  salesCount: number;
+  revenue: number;
+  cost: number;
+  grossProfit: number;
+  cashTotal: number;
+  cardTotal: number;
+  directCollectedTotal: number;
+  creditSalesTotal: number;
+  creditOutstandingTotal: number;
+  returnedTotal: number;
+};
+
+function mergeServerSummary(
+  local: ProfitSummary,
+  server: ServerReportAgg | undefined,
+): ProfitSummary {
+  if (!server) return local;
+  const netProfit = round(server.grossProfit - local.expensesTotal);
+  const totalCollected = round(
+    server.directCollectedTotal + local.debtCollectedTotal,
+  );
+  return {
+    ...local,
+    salesCount: server.salesCount,
+    revenue: server.revenue,
+    cost: server.cost,
+    grossProfit: server.grossProfit,
+    netProfit,
+    cashTotal: server.cashTotal,
+    cardTotal: server.cardTotal,
+    directCollectedTotal: server.directCollectedTotal,
+    creditSalesTotal: server.creditSalesTotal,
+    creditOutstandingTotal: server.creditOutstandingTotal,
+    totalCollected,
+    returnedTotal: server.returnedTotal,
+  };
+}
+
 export default function ReportsPanel({
   db,
   admin,
@@ -63,6 +103,69 @@ export default function ReportsPanel({
   const [purchaseView, setPurchaseView] = useState<"invoices" | "moves">("invoices");
   const [from, setFrom] = useState(() => getPeriodRange("month").from);
   const [to, setTo] = useState(() => getPeriodRange("month").to);
+  const [serverReport, setServerReport] = useState<{
+    period: ServerReportAgg;
+    today: ServerReportAgg;
+    month: ServerReportAgg;
+    periodSales: Sale[];
+    periodSalesTotal: number;
+  } | null>(null);
+
+  const isDesktop = Boolean(
+    (window as unknown as { __NIVO_DESKTOP__?: boolean }).__NIVO_DESKTOP__ &&
+      (window as unknown as { pywebview?: { api?: { get_report_sales_summary?: unknown } } })
+        .pywebview?.api?.get_report_sales_summary,
+  );
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    let alive = true;
+    const bridge = (
+      window as unknown as {
+        pywebview: {
+          api: {
+            get_report_sales_summary: (p: {
+              from: string;
+              to: string;
+            }) => Promise<{
+              ok: boolean;
+              period?: ServerReportAgg;
+              today?: ServerReportAgg;
+              month?: ServerReportAgg;
+              periodSales?: Sale[];
+              periodSalesTotal?: number;
+            }>;
+          };
+        };
+      }
+    ).pywebview.api;
+    bridge
+      .get_report_sales_summary({ from, to })
+      .then((res) => {
+        if (
+          alive &&
+          res?.ok &&
+          res.period &&
+          res.today &&
+          res.month &&
+          Array.isArray(res.periodSales)
+        ) {
+          setServerReport({
+            period: res.period,
+            today: res.today,
+            month: res.month,
+            periodSales: res.periodSales,
+            periodSalesTotal: Number(res.periodSalesTotal) || res.periodSales.length,
+          });
+        }
+      })
+      .catch((err) => {
+        console.error("get_report_sales_summary failed:", err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isDesktop, from, to, db.totalSalesCount, db.sales.length, db.debtPayments?.length]);
 
   const expenses = db.expenses ?? [];
   const debtPayments = db.debtPayments ?? [];
@@ -70,18 +173,30 @@ export default function ReportsPanel({
   const monthRange = getPeriodRange("month");
 
   const todaySummary = useMemo(
-    () => calcNetProfitSummary(db.sales, expenses, todayRange, debtPayments),
-    [db.sales, expenses, todayRange.from, todayRange.to, debtPayments],
+    () =>
+      mergeServerSummary(
+        calcNetProfitSummary(db.sales, expenses, todayRange, debtPayments),
+        serverReport?.today,
+      ),
+    [db.sales, expenses, todayRange.from, todayRange.to, debtPayments, serverReport?.today],
   );
   const monthSummary = useMemo(
-    () => calcNetProfitSummary(db.sales, expenses, monthRange, debtPayments),
-    [db.sales, expenses, monthRange.from, monthRange.to, debtPayments],
+    () =>
+      mergeServerSummary(
+        calcNetProfitSummary(db.sales, expenses, monthRange, debtPayments),
+        serverReport?.month,
+      ),
+    [db.sales, expenses, monthRange.from, monthRange.to, debtPayments, serverReport?.month],
   );
   const periodSummary = useMemo(
-    () => calcNetProfitSummary(db.sales, expenses, { from, to }, debtPayments),
-    [db.sales, expenses, from, to, debtPayments],
+    () =>
+      mergeServerSummary(
+        calcNetProfitSummary(db.sales, expenses, { from, to }, debtPayments),
+        serverReport?.period,
+      ),
+    [db.sales, expenses, from, to, debtPayments, serverReport?.period],
   );
-  const periodSales = useMemo(
+  const localPeriodSales = useMemo(
     () =>
       db.sales.filter((s) => {
         if (s.voided) return false;
@@ -92,6 +207,10 @@ export default function ReportsPanel({
       }),
     [db.sales, from, to],
   );
+  const periodSales = serverReport ? serverReport.periodSales : localPeriodSales;
+  const periodSalesTotal = serverReport
+    ? serverReport.periodSalesTotal
+    : localPeriodSales.length;
   const periodExpenses = useMemo(
     () => filterExpenses(expenses, { from, to }),
     [expenses, from, to],
@@ -521,7 +640,7 @@ export default function ReportsPanel({
               onClick={() => setSalesView("table")}
             >
               <ReceiptText size={16} />
-              جدول الفواتير ({periodSales.length})
+              جدول الفواتير ({periodSalesTotal.toLocaleString("en-US")})
             </button>
             <button
               type="button"

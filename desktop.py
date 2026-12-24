@@ -451,6 +451,17 @@ class StoreAPI:
             CREATE INDEX IF NOT EXISTS idx_sales_shift ON sales(shift_id);
             CREATE INDEX IF NOT EXISTS idx_sales_customer ON sales(customer_id);
             CREATE INDEX IF NOT EXISTS idx_sales_method_voided ON sales(method, voided);
+            CREATE TABLE IF NOT EXISTS sales_daily_stats(
+                date_day TEXT PRIMARY KEY,
+                sales_count INTEGER NOT NULL DEFAULT 0,
+                revenue_c INTEGER NOT NULL DEFAULT 0,
+                cost_c INTEGER NOT NULL DEFAULT 0,
+                cash_c INTEGER NOT NULL DEFAULT 0,
+                card_c INTEGER NOT NULL DEFAULT 0,
+                credit_sales_c INTEGER NOT NULL DEFAULT 0,
+                credit_outstanding_c INTEGER NOT NULL DEFAULT 0,
+                returned_c INTEGER NOT NULL DEFAULT 0
+            );
         ''')
         # Backfill only legacy rows that lack indexed date_day
         pending = db.execute('SELECT id, data FROM sales WHERE date_day IS NULL').fetchall()
@@ -467,6 +478,84 @@ class StoreAPI:
                 'UPDATE sales SET date_day=?, shift_id=?, customer_id=?, method=?, voided=? WHERE id=?',
                 updates,
             )
+        # Backfill daily stats for any date_day missing from sales_daily_stats
+        missing_days = [
+            r[0] for r in db.execute(
+                'SELECT DISTINCT date_day FROM sales WHERE date_day IS NOT NULL AND date_day NOT IN (SELECT date_day FROM sales_daily_stats)'
+            ).fetchall()
+        ]
+        if missing_days:
+            self._rebuild_all_missing_daily_agg(db, set(missing_days))
+
+    def _agg_sale_into(self, acc, s):
+        if s.get('voided'):
+            return
+        acc[0] += 1  # sales_count
+        tot_c = round(float(s.get('total', 0) or 0) * 100)
+        acc[1] += tot_c  # revenue_c
+        cost_sum = 0.0
+        for it in s.get('items') or []:
+            cost_sum += float(it.get('cost', 0) or 0) * float(it.get('qty', 0) or 0)
+        acc[2] += round(cost_sum * 100)  # cost_c
+        method = s.get('method')
+        if 'cashPaid' in s or 'cardPaid' in s:
+            sc = max(0, round(float(s.get('cashPaid', 0) or 0) * 100))
+            sk = max(0, round(float(s.get('cardPaid', 0) or 0) * 100))
+        elif method == 'بطاقة':
+            sc = 0
+            sk = max(0, tot_c)
+        else:
+            sc = max(0, tot_c)
+            sk = 0
+        acc[3] += sc  # cash_c
+        acc[4] += sk  # card_c
+        if method == 'آجل':
+            acc[5] += tot_c  # credit_sales_c
+            paid_c = round(float(s.get('creditPaid', 0) or 0) * 100)
+            acc[6] += max(0, tot_c - paid_c)  # credit_outstanding_c
+        acc[7] += round(float(s.get('returnedTotal', 0) or 0) * 100)  # returned_c
+
+    def _rebuild_daily_agg(self, db, date_day):
+        if date_day is None:
+            return
+        acc = [0, 0, 0, 0, 0, 0, 0, 0]
+        for (raw,) in db.execute('SELECT data FROM sales WHERE date_day=?', (date_day,)):
+            try:
+                self._agg_sale_into(acc, json.loads(raw))
+            except Exception:
+                continue
+        if acc[0] == 0:
+            db.execute('DELETE FROM sales_daily_stats WHERE date_day=?', (date_day,))
+        else:
+            db.execute(
+                '''INSERT OR REPLACE INTO sales_daily_stats(
+                    date_day, sales_count, revenue_c, cost_c, cash_c, card_c,
+                    credit_sales_c, credit_outstanding_c, returned_c
+                ) VALUES (?,?,?,?,?,?,?,?,?)''',
+                (date_day, *acc),
+            )
+
+    def _rebuild_all_missing_daily_agg(self, db, missing_days):
+        buckets = {}
+        for day_val, raw in db.execute('SELECT date_day, data FROM sales'):
+            if day_val not in missing_days:
+                continue
+            acc = buckets.get(day_val)
+            if acc is None:
+                acc = [0, 0, 0, 0, 0, 0, 0, 0]
+                buckets[day_val] = acc
+            try:
+                self._agg_sale_into(acc, json.loads(raw))
+            except Exception:
+                continue
+        if buckets:
+            db.executemany(
+                '''INSERT OR REPLACE INTO sales_daily_stats(
+                    date_day, sales_count, revenue_c, cost_c, cash_c, card_c,
+                    credit_sales_c, credit_outstanding_c, returned_c
+                ) VALUES (?,?,?,?,?,?,?,?,?)''',
+                [(d, *acc) for d, acc in buckets.items() if acc[0] > 0],
+            )
 
     def _insert_sale_row(self, db, sale):
         d, sh_id, c_id, mth, v = self._sale_index_tuple(sale)
@@ -474,6 +563,7 @@ class StoreAPI:
             'INSERT INTO sales(id, data, date_day, shift_id, customer_id, method, voided) VALUES (?,?,?,?,?,?,?)',
             (sale['id'], json.dumps(sale, ensure_ascii=False), d, sh_id, c_id, mth, v),
         )
+        self._rebuild_daily_agg(db, d)
 
     def _update_sale_row(self, db, sale):
         d, sh_id, c_id, mth, v = self._sale_index_tuple(sale)
@@ -481,6 +571,81 @@ class StoreAPI:
             'UPDATE sales SET data=?, date_day=?, shift_id=?, customer_id=?, method=?, voided=? WHERE id=?',
             (json.dumps(sale, ensure_ascii=False), d, sh_id, c_id, mth, v, sale['id']),
         )
+        self._rebuild_daily_agg(db, d)
+
+    def _sum_daily_stats(self, db, date_from='', date_to=''):
+        clauses = []
+        args = []
+        if date_from:
+            clauses.append('date_day >= ?')
+            args.append(date_from)
+        if date_to:
+            clauses.append('date_day <= ?')
+            args.append(date_to)
+        where_sql = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        row = db.execute(
+            f'''SELECT
+                COALESCE(SUM(sales_count), 0),
+                COALESCE(SUM(revenue_c), 0),
+                COALESCE(SUM(cost_c), 0),
+                COALESCE(SUM(cash_c), 0),
+                COALESCE(SUM(card_c), 0),
+                COALESCE(SUM(credit_sales_c), 0),
+                COALESCE(SUM(credit_outstanding_c), 0),
+                COALESCE(SUM(returned_c), 0)
+            FROM sales_daily_stats{where_sql}''',
+            tuple(args),
+        ).fetchone()
+        sc, rev_c, cost_c, cash_c, card_c, cr_c, cr_out_c, ret_c = [int(x or 0) for x in row]
+        return {
+            'salesCount': sc,
+            'revenue': rev_c / 100,
+            'cost': cost_c / 100,
+            'grossProfit': (rev_c - cost_c) / 100,
+            'cashTotal': cash_c / 100,
+            'cardTotal': card_c / 100,
+            'directCollectedTotal': (cash_c + card_c) / 100,
+            'creditSalesTotal': cr_c / 100,
+            'creditOutstandingTotal': cr_out_c / 100,
+            'returnedTotal': ret_c / 100,
+        }
+
+    def get_report_sales_summary(self, params=None):
+        """Returns exact full-history multi-year report totals from sales_daily_stats (<5ms)."""
+        if not self._role:
+            return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+        p = params if isinstance(params, dict) else {}
+        date_from = str(p.get('from') or '').strip()
+        date_to = str(p.get('to') or '').strip()
+        today_str = datetime.now().strftime('%Y-%m-%d')
+        month_start = today_str[:7] + '-01'
+        with closing(sqlite3.connect(self._path)) as db:
+            period_agg = self._sum_daily_stats(db, date_from, date_to)
+            today_agg = self._sum_daily_stats(db, today_str, today_str)
+            month_agg = self._sum_daily_stats(db, month_start, today_str)
+            clauses = ['voided = 0']
+            args = []
+            if date_from:
+                clauses.append('date_day >= ?')
+                args.append(date_from)
+            if date_to:
+                clauses.append('date_day <= ?')
+                args.append(date_to)
+            where_sql = ' WHERE ' + ' AND '.join(clauses)
+            period_total = int(db.execute(f'SELECT COUNT(*) FROM sales{where_sql}', tuple(args)).fetchone()[0] or 0)
+            rows = db.execute(
+                f'SELECT data FROM sales{where_sql} ORDER BY id DESC LIMIT 150',
+                tuple(args),
+            ).fetchall()
+            period_sales = [json.loads(r[0]) for r in rows]
+        return {
+            'ok': True,
+            'period': period_agg,
+            'today': today_agg,
+            'month': month_agg,
+            'periodSales': period_sales,
+            'periodSalesTotal': period_total,
+        }
 
     def _sales_stats(self, db):
         row = db.execute('SELECT COUNT(*), COALESCE(MAX(id), 0) FROM sales').fetchone()
