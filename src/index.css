@@ -6022,7 +6022,7 @@ label.check-row input[type="checkbox"] {
   transform: translateX(-50%);
   background: #143d32;
   color: white;
-  z-index: 30;
+  z-index: 1500;
   padding: 13px 26px;
   border-radius: 14px;
 }

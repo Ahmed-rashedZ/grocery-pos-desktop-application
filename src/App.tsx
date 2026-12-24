@@ -92,6 +92,7 @@ import {
   roundQty,
 } from "./utils/weight";
 import Manager from "./Manager";
+import { copyToClipboard } from "./utils/clipboard";
 import TouchKeyboard, { TouchKeyboardButton } from "./TouchKeyboard";
 import { NivoMark, NivoWordmark } from "./NivoLogo";
 import {
@@ -2420,9 +2421,13 @@ export default function App() {
                   <button
                     type="button"
                     className="mini-btn"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(setupRecoveryKey);
-                      notify("تم نسخ مفتاح الاستعادة");
+                    onClick={async () => {
+                      const ok = await copyToClipboard(setupRecoveryKey);
+                      notify(
+                        ok
+                          ? "تم نسخ مفتاح الاستعادة"
+                          : "تعذّر النسخ تلقائياً — حدّد المفتاح وانسخه يدوياً (Ctrl+C)",
+                      );
                     }}
                   >
                     <Copy size={13} /> نسخ

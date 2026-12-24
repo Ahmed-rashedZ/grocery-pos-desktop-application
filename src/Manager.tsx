@@ -875,22 +875,9 @@ export default function Manager({
 
   function goToWizardStep(nextStep: 1 | 2 | 3) {
     if (!edit || inventory) return;
-    if (nextStep > wizardStep) {
-      if (wizardStep === 1 && !draft.name.trim()) {
-        notify("أدخل اسم المنتج أولاً");
-        return;
-      }
-      if (wizardStep === 2) {
-        const priceCheck = cleanNonNegativeMoney(draft.price) ?? 0;
-        if (priceCheck <= 0) {
-          notify(
-            draft.unit === "weight"
-              ? "أدخل سعر بيع الكيلو أكبر من صفر"
-              : "أدخل سعر بيع القطعة أكبر من صفر",
-          );
-          return;
-        }
-      }
+    if (nextStep === 2 && wizardStep === 1 && !draft.name.trim()) {
+      notify("أدخل اسم المنتج أولاً");
+      return;
     }
     setWizardStep(nextStep);
   }
@@ -2942,13 +2929,7 @@ export default function Manager({
                             ? " is-done"
                             : "")
                       }
-                      onClick={() => {
-                        if (edit.id || stepNum <= wizardStep) {
-                          setWizardStep(stepNum);
-                        } else {
-                          goToWizardStep(stepNum);
-                        }
-                      }}
+                      onClick={() => setWizardStep(stepNum)}
                     >
                       <em>{wizardStep > stepNum ? <Check size={14} /> : stepNum}</em>
                       <span>{label}</span>

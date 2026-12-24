@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { copyToClipboard } from "./utils/clipboard";
 import {
   Users,
   Plus,
@@ -429,9 +430,13 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
             <button
               type="button"
               className="mini-btn"
-              onClick={() => {
-                navigator.clipboard?.writeText(revealedKey);
-                notify("تم نسخ مفتاح الاستعادة");
+              onClick={async () => {
+                const ok = await copyToClipboard(revealedKey);
+                notify(
+                  ok
+                    ? "تم نسخ مفتاح الاستعادة"
+                    : "تعذّر النسخ تلقائياً — حدّد المفتاح وانسخه يدوياً (Ctrl+C)",
+                );
               }}
             >
               <Copy size={13} />

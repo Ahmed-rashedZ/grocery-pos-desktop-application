@@ -174,6 +174,63 @@ class StoreAPI:
     def set_window(self, window):
         self._window = window
 
+    def copy_text(self, text):
+        """Copies text directly to the Windows clipboard via Win32 API (fallback: clip.exe)."""
+        value = str(text or '')
+        if not value:
+            return {'ok': False, 'error': 'لا يوجد نص للنسخ'}
+        try:
+            import ctypes
+            CF_UNICODETEXT = 13
+            GMEM_MOVEABLE = 0x0002
+            kernel32 = ctypes.windll.kernel32
+            user32 = ctypes.windll.user32
+            kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+            kernel32.GlobalAlloc.restype = ctypes.c_void_p
+            kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalLock.restype = ctypes.c_void_p
+            kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+            kernel32.GlobalFree.restype = ctypes.c_void_p
+            user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+            user32.OpenClipboard.restype = ctypes.c_int
+            user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+            user32.SetClipboardData.restype = ctypes.c_void_p
+            data = (value + '\0').encode('utf-16-le')
+            if not user32.OpenClipboard(None):
+                raise RuntimeError('OpenClipboard failed')
+            try:
+                user32.EmptyClipboard()
+                hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+                if not hmem:
+                    raise RuntimeError('GlobalAlloc failed')
+                ptr = kernel32.GlobalLock(hmem)
+                if not ptr:
+                    kernel32.GlobalFree(hmem)
+                    raise RuntimeError('GlobalLock failed')
+                try:
+                    ctypes.memmove(ptr, data, len(data))
+                finally:
+                    kernel32.GlobalUnlock(hmem)
+                if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+                    kernel32.GlobalFree(hmem)
+                    raise RuntimeError('SetClipboardData failed')
+            finally:
+                user32.CloseClipboard()
+            return {'ok': True}
+        except Exception:
+            try:
+                import subprocess
+                subprocess.run(
+                    ['clip'],
+                    input=('\ufeff' + value).encode('utf-16-le'),
+                    check=True,
+                    creationflags=0x08000000,
+                )
+                return {'ok': True}
+            except Exception as exc:
+                return {'ok': False, 'error': str(exc)}
+
     def configured(self):
         with closing(sqlite3.connect(self._path)) as db:
             return bool(db.execute('SELECT 1 FROM users').fetchone())
