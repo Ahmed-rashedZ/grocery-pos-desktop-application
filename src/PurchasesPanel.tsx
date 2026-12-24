@@ -18,6 +18,7 @@ import {
   Layers,
   AlertCircle,
   RotateCcw,
+  Printer,
 } from "lucide-react";
 import {
   applyBoxPricingChange,
@@ -32,6 +33,7 @@ import {
   Store,
   STORE_STORAGE_KEY,
   api,
+  dateText,
   demo,
   desktop,
   getStoreCategories,
@@ -204,6 +206,36 @@ export default function PurchasesPanel({
   const [working, setWorking] = useState(false);
   const [confirmMismatchOpen, setConfirmMismatchOpen] = useState(false);
 
+  // List filter, search & printing
+  const [listFilter, setListFilter] = useState<"all" | "credit" | "paid">("all");
+  const [listQuery, setListQuery] = useState("");
+  const [printingInv, setPrintingInv] = useState<PurchaseInvoice | null>(null);
+  const listSearchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onAfterPrint = () => {
+      document.body.classList.remove("printing-purchase");
+      setPrintingInv(null);
+    };
+    window.addEventListener("afterprint", onAfterPrint);
+    return () => {
+      window.removeEventListener("afterprint", onAfterPrint);
+      document.body.classList.remove("printing-purchase");
+    };
+  }, []);
+
+  function printPurchaseInvoice(inv: PurchaseInvoice) {
+    setPrintingInv(inv);
+    document.body.classList.add("printing-purchase");
+    window.setTimeout(() => {
+      window.print();
+      window.setTimeout(() => {
+        document.body.classList.remove("printing-purchase");
+        setPrintingInv(null);
+      }, 1500);
+    }, 80);
+  }
+
   useEffect(() => {
     qpNameSnapRef.current = qpName;
   }, [qpName]);
@@ -363,6 +395,31 @@ export default function PurchasesPanel({
     [purchases],
   );
 
+  const creditPurchasesCount = useMemo(
+    () => purchases.filter((inv) => getPurchaseRemaining(inv) > 0.004).length,
+    [purchases],
+  );
+
+  const paidPurchasesCount = useMemo(
+    () => purchases.filter((inv) => getPurchaseRemaining(inv) <= 0.004).length,
+    [purchases],
+  );
+
+  const filteredPurchases = useMemo(() => {
+    const term = listQuery.trim().toLowerCase();
+    return purchases.filter((inv) => {
+      const rem = getPurchaseRemaining(inv);
+      if (listFilter === "credit" && rem <= 0.004) return false;
+      if (listFilter === "paid" && rem > 0.004) return false;
+      if (!term) return true;
+      return (
+        inv.invoiceNo.toLowerCase().includes(term) ||
+        inv.supplierName.toLowerCase().includes(term) ||
+        (inv.supplierPhone && inv.supplierPhone.toLowerCase().includes(term))
+      );
+    });
+  }, [purchases, listFilter, listQuery]);
+
   // Expected supplier invoice total reconciliation
   const expectedTotalNum = useMemo(() => {
     const n = Number(supplierTotal);
@@ -432,7 +489,7 @@ export default function PurchasesPanel({
     };
   }, [draftTotals.total, editingInv, payMode, payMethod, splitCash, splitCard]);
 
-  function openNewModal() {
+  function openNewModal(initialPayMode: PayMode = "cash") {
     setEditingInv(null);
     setStep(1);
     setSupplierName("");
@@ -440,7 +497,7 @@ export default function PurchasesPanel({
     setInvoiceNo("");
     setInvDate(todayISO());
     setSupplierTotal("");
-    setPayMode("cash");
+    setPayMode(initialPayMode);
     setPayMethod("cash");
     setSplitCash("");
     setSplitCard("");
@@ -1203,31 +1260,69 @@ export default function PurchasesPanel({
     <section className="manager">
       <div className="heading">
         <h1>فواتير المشتريات (الجملة والتوريد)</h1>
-        <button className="primary purchase-open-btn" onClick={openNewModal}>
-          <Plus size={19} />
-          فاتورة شراء جديدة
-        </button>
+        <div className="stk-topbar-actions">
+          <button
+            type="button"
+            className="stk-btn stk-btn-outline stk-btn-lg"
+            onClick={() => openNewModal("credit")}
+            title="تسجيل فاتورة مشتريات آجلة (ذمة للمورد)"
+          >
+            <Truck size={18} />
+            <span>شراء آجل (ذمة مورد)</span>
+          </button>
+          <button
+            type="button"
+            className="stk-btn stk-btn-primary stk-btn-lg"
+            onClick={() => openNewModal("cash")}
+          >
+            <Plus size={18} />
+            <span>فاتورة شراء جديدة</span>
+          </button>
+        </div>
       </div>
 
       <div className="metrics alert-metrics">
-        <div className="metric-card">
+        <button
+          type="button"
+          className={"metric-card" + (listFilter === "all" ? " is-active" : "")}
+          onClick={() => setListFilter("all")}
+        >
           <span>عدد فواتير المشتريات</span>
           <h2>{allSummary.count}</h2>
-        </div>
+        </button>
         <div className="metric-card">
           <span>إجمالي المشتريات</span>
           <h2>{money(allSummary.totalSpend)}</h2>
         </div>
-        <div className="metric-card">
+        <button
+          type="button"
+          className={"metric-card" + (listFilter === "paid" ? " is-active" : "")}
+          onClick={() => setListFilter("paid")}
+        >
           <span>المدفوع للموردين</span>
           <h2 className="green">{money(allSummary.totalPaid)}</h2>
-        </div>
-        <div className={"metric-card " + (allSummary.totalPayable > 0 ? "is-danger" : "")}>
+          <small>{paidPurchasesCount} فاتورة مسددة</small>
+        </button>
+        <button
+          type="button"
+          className={
+            "metric-card " +
+            (allSummary.totalPayable > 0 ? "is-danger" : "") +
+            (listFilter === "credit" ? " is-active" : "")
+          }
+          onClick={() => setListFilter("credit")}
+          title="عرض فواتير الموردين الآجلة والجزئية فقط"
+        >
           <span>ذمم للموردين (آجل متبقي)</span>
           <h2 className={allSummary.totalPayable > 0 ? "red" : ""}>
             {money(allSummary.totalPayable)}
           </h2>
-        </div>
+          <small>
+            {creditPurchasesCount > 0
+              ? `${creditPurchasesCount} فاتورة بحاجة للسداد`
+              : "لا توجد ذمم آجلة"}
+          </small>
+        </button>
       </div>
 
       {shortInvoicesCount > 0 && (
@@ -1247,12 +1342,69 @@ export default function PurchasesPanel({
         </div>
       )}
 
+      {purchases.length > 0 && (
+        <div className="pur-toolbar">
+          <div className="stk-input-box pur-search-box">
+            <Search size={17} className="stk-input-icon" />
+            <input
+              ref={listSearchRef}
+              value={listQuery}
+              onChange={(e) => setListQuery(e.target.value)}
+              placeholder="بحث برقم الفاتورة أو اسم المورد أو الهاتف..."
+              autoComplete="off"
+            />
+            {listQuery && (
+              <button
+                type="button"
+                className="stk-icon-clear"
+                onClick={() => {
+                  setListQuery("");
+                  listSearchRef.current?.focus();
+                }}
+              >
+                <X size={14} />
+              </button>
+            )}
+            <TouchKeyboardButton
+              targetRef={listSearchRef}
+              label="لوحة المفاتيح للبحث"
+            />
+          </div>
+
+          <div className="pur-filter-chips">
+            {(
+              [
+                ["all", "الكل", purchases.length],
+                ["credit", "آجل / ذمم الموردين", creditPurchasesCount],
+                ["paid", "مدفوعة", paidPurchasesCount],
+              ] as const
+            ).map(([key, label, cnt]) => (
+              <button
+                key={key}
+                type="button"
+                className={"stk-chip" + (listFilter === key ? " is-active" : "")}
+                onClick={() => setListFilter(key)}
+              >
+                <span>{label}</span>
+                <span className="stk-chip-num">{cnt}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="tablebox">
         {purchases.length === 0 ? (
           <div className="empty-analytics">
             لا توجد فواتير مشتريات مسجلة بعد. اضغط «فاتورة شراء جديدة» لتوريد
             عدة أصناف، إنشاء أصناف جديدة مباشرةً، وتحديث أسعار الشراء والبيع في
             المخزون ونقطة البيع تلقائياً.
+          </div>
+        ) : filteredPurchases.length === 0 ? (
+          <div className="empty-analytics">
+            {listFilter === "credit"
+              ? "لا توجد فواتير آجلة أو متبقية للموردين حالياً."
+              : "لا توجد فواتير مشتريات مطابقة للبحث أو الفلتر."}
           </div>
         ) : (
           <table className="purchases-list-table">
@@ -1270,7 +1422,7 @@ export default function PurchasesPanel({
               </tr>
             </thead>
             <tbody>
-              {purchases.map((inv) => {
+              {filteredPurchases.map((inv) => {
                 const rem = getPurchaseRemaining(inv);
                 const expProfit =
                   inv.expectedProfit !== undefined
@@ -1361,16 +1513,25 @@ export default function PurchasesPanel({
                       <div className="purchase-row-actions">
                         <button
                           type="button"
-                          className="mini-btn"
+                          className="stk-btn stk-btn-outline stk-btn-xs"
                           onClick={() => openEditModal(inv)}
                         >
                           <Pencil size={13} />
-                          تعديل
+                          <span>تعديل</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="stk-btn stk-btn-outline stk-btn-xs"
+                          title="طباعة هذه الفاتورة"
+                          onClick={() => printPurchaseInvoice(inv)}
+                        >
+                          <Printer size={13} />
+                          <span>طباعة</span>
                         </button>
                         {rem > 0.004 && (
                           <button
                             type="button"
-                            className="mini-btn is-pay-trigger"
+                            className="stk-btn stk-btn-primary stk-btn-xs"
                             onClick={() => {
                               setPayingInv(inv);
                               setSupPayAmount(rem.toFixed(2));
@@ -2196,6 +2357,17 @@ export default function PurchasesPanel({
                     >
                       رجوع لبيانات المورد
                     </button>
+                    {editingInv && (
+                      <button
+                        type="button"
+                        className="secondary shift-touch-btn"
+                        disabled={working}
+                        onClick={() => printPurchaseInvoice(editingInv)}
+                      >
+                        <Printer size={17} />
+                        طباعة الفاتورة
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="primary shift-touch-btn pv2-save-cta"
@@ -2747,6 +2919,161 @@ export default function PurchasesPanel({
           </div>
         </div>
       )}
+
+      {/* ===== DEDICATED A4 PRINT SHEET FOR SELECTED PURCHASE INVOICE ===== */}
+      {printingInv && (() => {
+        const rem = getPurchaseRemaining(printingInv);
+        const rec = getPurchaseReconciliation(printingInv);
+        const statusLbl =
+          printingInv.paymentStatus === "paid"
+            ? "مدفوعة بالكامل"
+            : printingInv.paymentStatus === "partial"
+              ? "مدفوعة جزئياً (متبقي آجل)"
+              : "آجلة (ذمة للمورد)";
+        return (
+          <div className="purchase-print-sheet" dir="rtl">
+            <div className="pur-print-head">
+              <div>
+                <h1>فاتورة مشتريات / توريد</h1>
+                <small>{db.name || "NIVO"}</small>
+              </div>
+              <div className="pur-print-invno">
+                <strong dir="ltr">{printingInv.invoiceNo}</strong>
+                <span>{statusLbl}</span>
+              </div>
+            </div>
+
+            <div className="pur-print-meta">
+              <div>
+                <small>المورد</small>
+                <strong>{printingInv.supplierName}</strong>
+              </div>
+              {printingInv.supplierPhone && (
+                <div>
+                  <small>الهاتف</small>
+                  <strong dir="ltr">{printingInv.supplierPhone}</strong>
+                </div>
+              )}
+              <div>
+                <small>تاريخ الفاتورة</small>
+                <strong dir="ltr">{printingInv.date}</strong>
+              </div>
+              <div>
+                <small>سُجِّلت بواسطة</small>
+                <strong>{printingInv.user}</strong>
+              </div>
+            </div>
+
+            <table className="pur-print-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>الصنف</th>
+                  <th>الوحدة</th>
+                  <th>الكمية</th>
+                  <th>إجمالي الوحدات</th>
+                  <th>تكلفة الوحدة</th>
+                  <th>الإجمالي</th>
+                </tr>
+              </thead>
+              <tbody>
+                {printingInv.items.map((it, idx) => (
+                  <tr key={`${it.productId}-${idx}`}>
+                    <td>{idx + 1}</td>
+                    <td>{it.name}</td>
+                    <td>
+                      {it.mode === "box"
+                        ? `صندوق ×${it.boxSize || 1}`
+                        : it.mode === "weight"
+                          ? "كجم"
+                          : "قطعة"}
+                    </td>
+                    <td>{it.qtyEntered}</td>
+                    <td>
+                      {it.unit === "weight"
+                        ? formatQty(it.totalUnits, "weight")
+                        : `${it.totalUnits} قطعة`}
+                    </td>
+                    <td>{money(it.unitCost)}</td>
+                    <td>
+                      <strong>{money(it.lineTotal)}</strong>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            <div className="pur-print-totals">
+              <div>
+                <span>إجمالي الفاتورة</span>
+                <strong>{money(printingInv.total)}</strong>
+              </div>
+              {printingInv.supplierTotal && printingInv.supplierTotal > 0 && (
+                <div>
+                  <span>إجمالي فاتورة المورد</span>
+                  <strong>
+                    {money(printingInv.supplierTotal)}
+                    {rec.status !== "match" && (
+                      <> ({rec.diff > 0 ? `+${rec.diff.toFixed(2)}` : rec.diff.toFixed(2)} د.ل)</>
+                    )}
+                  </strong>
+                </div>
+              )}
+              <div>
+                <span>المدفوع للمورد</span>
+                <strong>
+                  {money(printingInv.paid)}
+                  {(printingInv.cashPaid || printingInv.cardPaid) ? (
+                    <small>
+                      {" "}
+                      (كاش {money(printingInv.cashPaid ?? 0)} / بطاقة{" "}
+                      {money(printingInv.cardPaid ?? 0)})
+                    </small>
+                  ) : null}
+                </strong>
+              </div>
+              <div className={rem > 0.004 ? "is-due" : ""}>
+                <span>المتبقي آجل للمورد</span>
+                <strong>{money(rem)}</strong>
+              </div>
+            </div>
+
+            {printingInv.payments && printingInv.payments.length > 0 && (
+              <div className="pur-print-payments">
+                <h3>سجل الدفعات</h3>
+                <table className="pur-print-table">
+                  <thead>
+                    <tr>
+                      <th>التاريخ</th>
+                      <th>المبلغ</th>
+                      <th>الطريقة</th>
+                      <th>بواسطة</th>
+                      <th>ملاحظة</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {printingInv.payments.map((pp, i) => (
+                      <tr key={i}>
+                        <td dir="ltr">{dateText(pp.date)}</td>
+                        <td>{money(pp.amount)}</td>
+                        <td>{pp.method === "card" ? "بطاقة" : "كاش"}</td>
+                        <td>{pp.user}</td>
+                        <td>{pp.note || "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {printingInv.note && (
+              <div className="pur-print-note">
+                <strong>ملاحظات:</strong> {printingInv.note}
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </section>
   );
 }

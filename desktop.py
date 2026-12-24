@@ -159,6 +159,7 @@ class StoreAPI:
                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
             ''')
             self._ensure_sales_schema(db)
+            self._ensure_stocktake_schema(db)
             empty = dict(
                 products=[],
                 moves=[],
@@ -253,7 +254,7 @@ class StoreAPI:
             'details': details,
         }
         state['authAuditLog'] = [entry] + list(state.get('authAuditLog', []))[:199]
-        data = {k: v for k, v in state.items() if k != 'sales'}
+        data = self._strip_meta(state)
         db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
         if self._rev == rev:
             self._rev += 1
@@ -1128,7 +1129,7 @@ class StoreAPI:
                     'status': 'open',
                 }
                 state['shifts'] = [shift] + shifts
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -1179,7 +1180,7 @@ class StoreAPI:
                 if note:
                     expense['note'] = note
                 state['expenses'] = [expense] + list(state.get('expenses', []))
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -1259,7 +1260,7 @@ class StoreAPI:
                     state['authAuditLog'] = [audit_entry] + list(state.get('authAuditLog', []))[:199]
                 shifts[idx] = target
                 state['shifts'] = shifts
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -1321,7 +1322,7 @@ class StoreAPI:
                 target['editLog'] = list(target.get('editLog', [])) + [log_entry]
                 shifts[idx] = target
                 state['shifts'] = shifts
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -1362,7 +1363,7 @@ class StoreAPI:
                 if note:
                     customer['note'] = note
                 state['customers'] = [customer] + customers
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -2355,7 +2356,7 @@ class StoreAPI:
                 if _is_num(expiry_days) and float(expiry_days) >= 0:
                     prod['expiryAlertDays'] = int(round(float(expiry_days)))
                 state['products'].insert(0, prod)
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -2521,7 +2522,7 @@ class StoreAPI:
                 state['purchases'] = [inv] + purchases
                 # Wholesale purchases are inventory acquisitions, NOT operating expenses.
                 # Cost of goods sold is already deducted from profit when items are sold.
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -2653,7 +2654,7 @@ class StoreAPI:
                     old_inv.pop('note', None)
                 purchases[idx] = old_inv
                 state['purchases'] = purchases
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -2727,7 +2728,7 @@ class StoreAPI:
                 purchases[idx] = inv
                 state['purchases'] = purchases
                 # Wholesale supplier payments affect cash/liquidity only, never operating profit.
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -2915,7 +2916,7 @@ class StoreAPI:
                                 next_id += 1
                                 added += 1
                         state['customers'] = custs
-                    data = {k: v for k, v in state.items() if k != 'sales'}
+                    data = self._strip_meta(state)
                     db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                     db.commit()
                     self._rev += 1
@@ -2933,6 +2934,1286 @@ class StoreAPI:
                     except Exception:
                         pass
                     return {'ok': False, 'error': 'تعذّر إتمام الاستيراد: ' + str(exc)}
+
+
+    # --- Stocktake / جلسة الجرد ---
+    def _ensure_stocktake_schema(self, db):
+        db.executescript('''
+            CREATE TABLE IF NOT EXISTS count_sessions(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                status TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                scope TEXT NOT NULL DEFAULT 'all',
+                category_ids TEXT NOT NULL DEFAULT '[]',
+                blind INTEGER NOT NULL DEFAULT 1,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                applied_by TEXT,
+                applied_at TEXT,
+                cancelled_by TEXT,
+                cancelled_at TEXT,
+                note TEXT NOT NULL DEFAULT '',
+                unknown_barcodes TEXT NOT NULL DEFAULT '[]',
+                apply_summary TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_count_one_open
+                ON count_sessions(status) WHERE status='open';
+            CREATE TABLE IF NOT EXISTS count_lines(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id INTEGER NOT NULL,
+                product_id INTEGER NOT NULL,
+                product_name TEXT NOT NULL,
+                product_code TEXT NOT NULL DEFAULT '',
+                category_id INTEGER NOT NULL DEFAULT 0,
+                unit TEXT NOT NULL DEFAULT 'piece',
+                box_size INTEGER NOT NULL DEFAULT 0,
+                cost_snapshot REAL NOT NULL DEFAULT 0,
+                counted_qty_milli INTEGER,
+                system_qty_milli INTEGER,
+                diff_milli INTEGER,
+                recount_requested INTEGER NOT NULL DEFAULT 0,
+                recount_note TEXT NOT NULL DEFAULT '',
+                recount_by TEXT NOT NULL DEFAULT '',
+                recount_at TEXT NOT NULL DEFAULT '',
+                selected_for_apply INTEGER NOT NULL DEFAULT 1,
+                counted_by TEXT,
+                counted_by_id INTEGER,
+                counted_by_role TEXT,
+                counted_at TEXT,
+                applied INTEGER NOT NULL DEFAULT 0,
+                applied_from_milli INTEGER,
+                applied_to_milli INTEGER,
+                apply_status TEXT,
+                history TEXT NOT NULL DEFAULT '[]',
+                UNIQUE(session_id, product_id),
+                FOREIGN KEY(session_id) REFERENCES count_sessions(id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_count_lines_session
+                ON count_lines(session_id);
+        ''')
+
+    def _can_count_stocktake(self):
+        return bool(self._role) and (
+            self._role == ADMIN or bool(self._permissions.get('canInventory'))
+        )
+
+    def _stocktake_actor(self):
+        return str(self._actor_name or self._role or '').strip() or 'نظام'
+
+    def _parse_iso_utc(self, ts_str):
+        try:
+            dt = datetime.fromisoformat(str(ts_str).replace('Z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except Exception:
+            return None
+
+    def _milli_to_num(self, m, unit='piece'):
+        if m is None:
+            return None
+        if unit == 'weight':
+            return _round_qty(m / 1000)
+        if m % 1000 == 0:
+            return int(m // 1000)
+        return _round_qty(m / 1000)
+
+    def _diff_value_dinar(self, diff_milli, cost):
+        if diff_milli is None:
+            return 0.0
+        cost_cents = round(float(cost or 0) * 100)
+        prod = diff_milli * cost_cents
+        if prod >= 0:
+            return ((prod + 500) // 1000) / 100
+        return -(((-prod) + 500) // 1000) / 100
+
+    def _sum_sold_between_milli(self, db, product_id, start_iso, end_iso):
+        start_dt = self._parse_iso_utc(start_iso)
+        end_dt = self._parse_iso_utc(end_iso)
+        if start_dt is None or end_dt is None or end_dt < start_dt:
+            return 0, 0, 0, 0
+        from datetime import timedelta
+        start_day = (start_dt.astimezone().date() - timedelta(days=2)).isoformat()
+        sold_m = 0
+        sales_count = 0
+        ret_m = 0
+        ret_older_m = 0
+        for (raw,) in db.execute('SELECT data FROM sales WHERE date_day >= ?', (start_day,)):
+            try:
+                s = json.loads(raw)
+            except Exception:
+                continue
+            sale_dt = self._parse_iso_utc(s.get('date', ''))
+            for r in s.get('returns') or []:
+                if r.get('productId') != product_id:
+                    continue
+                rdt = self._parse_iso_utc(r.get('date', ''))
+                if rdt is not None and start_dt < rdt <= end_dt:
+                    rq = _qty_milli(r.get('qty', 0))
+                    ret_m += rq
+                    if sale_dt is None or sale_dt <= start_dt:
+                        ret_older_m += rq
+            if s.get('voided'):
+                continue
+            if sale_dt is None or not (start_dt < sale_dt <= end_dt):
+                continue
+            matched = False
+            for it in s.get('items') or []:
+                if it.get('id') == product_id:
+                    sold_m += _qty_milli(it.get('qty', 0))
+                    matched = True
+            if matched:
+                sales_count += 1
+        return sold_m, sales_count, ret_m, ret_older_m
+
+    def _stocktake_session_dict(self, row, include_unknown=True):
+        try:
+            cat_ids = json.loads(row[4] or '[]')
+        except Exception:
+            cat_ids = []
+        try:
+            unknowns = json.loads(row[13] or '[]')
+        except Exception:
+            unknowns = []
+        try:
+            apply_summary = json.loads(row[14]) if row[14] else None
+        except Exception:
+            apply_summary = None
+        out = {
+            'id': row[0],
+            'status': row[1],
+            'title': row[2] or '',
+            'scope': row[3] or 'all',
+            'categoryIds': cat_ids if isinstance(cat_ids, list) else [],
+            'blind': bool(row[5]),
+            'createdBy': row[6] or '',
+            'createdAt': row[7] or '',
+            'appliedBy': row[8],
+            'appliedAt': row[9],
+            'cancelledBy': row[10],
+            'cancelledAt': row[11],
+            'note': row[12] or '',
+            'unknownCount': sum(int(u.get('count', 1)) for u in unknowns if isinstance(u, dict)),
+            'applySummary': apply_summary,
+        }
+        if include_unknown:
+            out['unknownBarcodes'] = unknowns if isinstance(unknowns, list) else []
+        return out
+
+    def _stocktake_select_session_sql(self):
+        return (
+            'SELECT id, status, title, scope, category_ids, blind, created_by, created_at, '
+            'applied_by, applied_at, cancelled_by, cancelled_at, note, unknown_barcodes, apply_summary '
+            'FROM count_sessions'
+        )
+
+    def _stocktake_select_lines_sql(self):
+        return (
+            'SELECT id, session_id, product_id, product_name, product_code, category_id, unit, '
+            'box_size, cost_snapshot, counted_qty_milli, system_qty_milli, diff_milli, '
+            'recount_requested, recount_note, recount_by, recount_at, selected_for_apply, '
+            'counted_by, counted_by_id, counted_by_role, counted_at, '
+            'applied, applied_from_milli, applied_to_milli, apply_status, history '
+            'FROM count_lines'
+        )
+
+    def _sanitize_history_for_count(self, raw_history, blind):
+        try:
+            events = json.loads(raw_history or '[]')
+        except Exception:
+            events = []
+        if not isinstance(events, list):
+            return []
+        safe = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            item = {
+                'action': ev.get('action', ''),
+                'qty': ev.get('qty'),
+                'prevQty': ev.get('prevQty'),
+                'newQty': ev.get('newQty'),
+                'by': ev.get('by', ''),
+                'role': ev.get('role', ''),
+                'at': ev.get('at', ''),
+            }
+            if ev.get('action') == 'add':
+                item['soldBetween'] = ev.get('soldBetween', 0)
+                item['salesBetweenCount'] = ev.get('salesBetweenCount', 0)
+                item['returnedBetween'] = ev.get('returnedBetween', 0)
+                if not blind:
+                    item['stockDeltaBetween'] = ev.get('stockDeltaBetween', 0)
+            if ev.get('note'):
+                item['note'] = ev.get('note')
+            safe.append(item)
+        return safe
+
+    def _format_count_line(self, row, blind, live_prod=None):
+        unit = row[6] or 'piece'
+        counted_m = row[9]
+        sys_m = row[10]
+        diff_m = row[11]
+        is_counted = counted_m is not None
+        live_box_size = int(live_prod.get('boxSize') or 0) if (live_prod and unit != 'weight') else int(row[7] or 0)
+        out = {
+            'id': row[0],
+            'sessionId': row[1],
+            'productId': row[2],
+            'name': (live_prod.get('name') if live_prod else None) or row[3],
+            'code': (live_prod.get('code') if live_prod else None) if live_prod is not None else (row[4] or ''),
+            'categoryId': int(live_prod.get('cat', row[5]) if live_prod else row[5]) if (live_prod or row[5] is not None) else 0,
+            'unit': unit,
+            'boxSize': live_box_size if unit != 'weight' else 0,
+            'counted': is_counted,
+            'countedQty': self._milli_to_num(counted_m, unit),
+            'recountRequested': bool(row[12]),
+            'recountNote': row[13] or '',
+            'recountBy': row[14] or '',
+            'recountAt': row[15] or '',
+            'countedBy': row[17],
+            'countedById': row[18],
+            'countedByRole': row[19],
+            'countedAt': row[20],
+            'history': self._sanitize_history_for_count(row[25], blind),
+            'unavailable': (live_prod is None) or bool(live_prod.get('hidden')),
+            'pic': (live_prod.get('pic') or '') if live_prod else '',
+        }
+        # Strict blind-mode guarantee: never send systemQty or diff when blind is enabled.
+        if not blind:
+            out['systemQty'] = self._milli_to_num(sys_m, unit) if is_counted else (
+                _round_qty(live_prod.get('stock', 0)) if live_prod else None
+            )
+            out['diff'] = self._milli_to_num(diff_m, unit) if is_counted else None
+        return out
+
+    def _stocktake_progress(self, rows):
+        total = len(rows)
+        recount = sum(1 for r in rows if r[12])
+        counted = sum(1 for r in rows if r[9] is not None and not r[12])
+        return {
+            'total': total,
+            'counted': counted,
+            'remaining': total - counted,
+            'recount': recount,
+        }
+
+    def get_stocktake_overview(self):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._can_count_stocktake():
+                return {'ok': False, 'error': 'ليس لديك صلاحية الجرد'}
+            is_admin = self._role == ADMIN
+            s_row = db.execute(
+                self._stocktake_select_session_sql() + " WHERE status='open' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if not s_row:
+                return {
+                    'ok': True,
+                    'session': None,
+                    'lines': [],
+                    'progress': {'total': 0, 'counted': 0, 'remaining': 0, 'recount': 0},
+                    'isAdmin': is_admin,
+                    'canCount': True,
+                }
+            session = self._stocktake_session_dict(s_row, include_unknown=is_admin)
+            blind = bool(session['blind'])
+            _, store_data = db.execute('SELECT revision, data FROM store WHERE id=1').fetchone()
+            state = json.loads(store_data)
+            live_by_id = {p['id']: p for p in state.get('products', []) if isinstance(p, dict) and 'id' in p}
+            rows = db.execute(
+                self._stocktake_select_lines_sql() + ' WHERE session_id=? ORDER BY product_name COLLATE NOCASE ASC',
+                (session['id'],),
+            ).fetchall()
+            lines = [self._format_count_line(r, blind, live_by_id.get(r[2])) for r in rows]
+            return {
+                'ok': True,
+                'session': session,
+                'lines': lines,
+                'progress': self._stocktake_progress(rows),
+                'isAdmin': is_admin,
+                'canCount': True,
+            }
+
+    def create_stocktake_session(self, payload=None):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'بدء جلسة الجرد متاح للأدمن فقط'}
+            p = payload if isinstance(payload, dict) else {}
+            title = str(p.get('title') or '').strip()
+            scope = 'categories' if p.get('scope') == 'categories' else 'all'
+            raw_cats = p.get('categoryIds') or []
+            cat_ids = []
+            if scope == 'categories':
+                if not isinstance(raw_cats, list):
+                    return {'ok': False, 'error': 'قائمة الأقسام غير صالحة'}
+                for c in raw_cats:
+                    if type(c) is int or (isinstance(c, str) and c.strip().isdigit()):
+                        val = int(c)
+                        if val not in cat_ids:
+                            cat_ids.append(val)
+                if not cat_ids:
+                    return {'ok': False, 'error': 'اختر قسماً واحداً على الأقل أو اختر كل المحل'}
+            blind = 0 if p.get('blind') is False else 1
+            note = str(p.get('note') or '').strip()
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                existing = db.execute("SELECT id FROM count_sessions WHERE status='open' LIMIT 1").fetchone()
+                if existing:
+                    db.rollback()
+                    return {
+                        'ok': False,
+                        'error': f'توجد جلسة جرد مفتوحة بالفعل (#{existing[0]}). اعتمدها أو ألغها أولاً.',
+                    }
+                _, raw_store = db.execute('SELECT revision, data FROM store WHERE id=1').fetchone()
+                state = json.loads(raw_store)
+                active_prods = [x for x in state.get('products', []) if isinstance(x, dict) and not x.get('hidden')]
+                if scope == 'categories':
+                    cat_set = set(cat_ids)
+                    selected = [x for x in active_prods if int(x.get('cat') or 0) in cat_set]
+                else:
+                    selected = active_prods
+                if not selected:
+                    db.rollback()
+                    return {'ok': False, 'error': 'لا توجد أصناف نشطة ضمن النطاق المختار'}
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                actor = self._stocktake_actor()
+                cur = db.execute(
+                    '''INSERT INTO count_sessions(
+                        status, title, scope, category_ids, blind, created_by, created_at, note, unknown_barcodes
+                    ) VALUES ('open', ?, ?, ?, ?, ?, ?, ?, '[]')''',
+                    (title, scope, json.dumps(cat_ids), blind, actor, now_iso, note),
+                )
+                session_id = cur.lastrowid
+                line_rows = []
+                for prod in selected:
+                    unit = 'weight' if prod.get('unit') == 'weight' else 'piece'
+                    bs = int(prod.get('boxSize') or 0) if unit != 'weight' else 0
+                    line_rows.append((
+                        session_id,
+                        int(prod['id']),
+                        str(prod.get('name') or ''),
+                        str(prod.get('code') or ''),
+                        int(prod.get('cat') or 0),
+                        unit,
+                        bs,
+                        float(prod.get('cost') or 0),
+                    ))
+                db.executemany(
+                    '''INSERT INTO count_lines(
+                        session_id, product_id, product_name, product_code, category_id,
+                        unit, box_size, cost_snapshot
+                    ) VALUES (?,?,?,?,?,?,?,?)''',
+                    line_rows,
+                )
+                db.commit()
+                s_row = db.execute(
+                    self._stocktake_select_session_sql() + ' WHERE id=?', (session_id,)
+                ).fetchone()
+                session = self._stocktake_session_dict(s_row, include_unknown=True)
+                live_by_id = {x['id']: x for x in active_prods}
+                rows = db.execute(
+                    self._stocktake_select_lines_sql() + ' WHERE session_id=? ORDER BY product_name COLLATE NOCASE ASC',
+                    (session_id,),
+                ).fetchall()
+                return {
+                    'ok': True,
+                    'session': session,
+                    'lines': [self._format_count_line(r, bool(blind), live_by_id.get(r[2])) for r in rows],
+                    'progress': self._stocktake_progress(rows),
+                }
+            except sqlite3.IntegrityError:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'توجد جلسة جرد مفتوحة بالفعل'}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر بدء جلسة الجرد: ' + str(exc)}
+
+    def set_stocktake_blind(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'تغيير وضع الجرد الأعمى متاح للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات غير صالحة'}
+            session_id = payload.get('sessionId')
+            blind = 1 if payload.get('blind', True) else 0
+            if type(session_id) is not int:
+                return {'ok': False, 'error': 'معرّف الجلسة غير صالح'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute('SELECT status FROM count_sessions WHERE id=?', (session_id,)).fetchone()
+                if not row or row[0] != 'open':
+                    db.rollback()
+                    return {'ok': False, 'error': 'الجلسة غير مفتوحة'}
+                db.execute('UPDATE count_sessions SET blind=? WHERE id=?', (blind, session_id))
+                db.commit()
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': str(exc)}
+        return self.get_stocktake_overview()
+
+    def save_stocktake_count(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._can_count_stocktake():
+                return {'ok': False, 'error': 'ليس لديك صلاحية تنفيذ الجرد'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات العدّ غير صالحة'}
+            session_id = payload.get('sessionId')
+            product_id = payload.get('productId')
+            mode = str(payload.get('mode') or 'set')
+            note = str(payload.get('note') or '').strip()
+            if type(session_id) is not int or type(product_id) is not int:
+                return {'ok': False, 'error': 'معرّف الجلسة أو الصنف غير صالح'}
+            if mode not in ('set', 'replace', 'add'):
+                return {'ok': False, 'error': 'وضع حفظ العدّة غير صالح'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                s_row = db.execute(
+                    self._stocktake_select_session_sql() + ' WHERE id=?', (session_id,)
+                ).fetchone()
+                if not s_row:
+                    db.rollback()
+                    return {'ok': False, 'error': 'جلسة الجرد غير موجودة'}
+                if s_row[1] != 'open':
+                    db.rollback()
+                    return {'ok': False, 'error': 'جلسة الجرد مغلقة ولا يمكن تعديلها'}
+                blind = bool(s_row[5])
+                line_row = db.execute(
+                    self._stocktake_select_lines_sql() + ' WHERE session_id=? AND product_id=?',
+                    (session_id, product_id),
+                ).fetchone()
+                if not line_row:
+                    db.rollback()
+                    return {'ok': False, 'error': 'هذا الصنف غير مدرج في جلسة الجرد الحالية'}
+
+                _, raw_store = db.execute('SELECT revision, data FROM store WHERE id=1').fetchone()
+                state = json.loads(raw_store)
+                prod = next(
+                    (p for p in state.get('products', []) if isinstance(p, dict) and p.get('id') == product_id),
+                    None,
+                )
+                if not prod or prod.get('hidden'):
+                    db.rollback()
+                    return {'ok': False, 'error': 'هذا الصنف محذوف أو مخفي حالياً — راجع الأدمن'}
+
+                unit = 'weight' if prod.get('unit') == 'weight' else (line_row[6] or 'piece')
+                box_size = int(prod.get('boxSize') or 0) if unit != 'weight' else 0
+                raw_boxes = payload.get('boxes')
+                raw_loose = payload.get('loose')
+                has_box_split = unit != 'weight' and (raw_boxes is not None or raw_loose is not None)
+                if has_box_split:
+                    try:
+                        b_num = 0 if (raw_boxes is None or raw_boxes == '') else float(raw_boxes)
+                        l_num = 0 if (raw_loose is None or raw_loose == '') else float(raw_loose)
+                    except (TypeError, ValueError):
+                        db.rollback()
+                        return {'ok': False, 'error': 'أدخل أعداداً صحيحة للصناديق والفرط'}
+                    if not (math.isfinite(b_num) and math.isfinite(l_num)) or b_num < 0 or l_num < 0:
+                        db.rollback()
+                        return {'ok': False, 'error': 'الكمية لا يمكن أن تكون سالبة'}
+                    if b_num != int(b_num) or l_num != int(l_num):
+                        db.rollback()
+                        return {'ok': False, 'error': 'الصناديق والفرط يجب أن تكون أرقاماً صحيحة'}
+                    boxes = int(b_num)
+                    loose = int(l_num)
+                    if boxes > 0 and box_size < 2:
+                        db.rollback()
+                        return {'ok': False, 'error': 'هذا الصنف ليس له حجم صندوق محدد'}
+                    entry_milli = (boxes * box_size + loose) * 1000
+                else:
+                    raw_qty = payload.get('qty')
+                    if raw_qty is None or raw_qty == '' or isinstance(raw_qty, bool):
+                        db.rollback()
+                        return {'ok': False, 'error': 'أدخل الكمية المعدودة'}
+                    try:
+                        qty_val = float(raw_qty)
+                    except (TypeError, ValueError):
+                        db.rollback()
+                        return {'ok': False, 'error': 'الكمية غير صالحة'}
+                    if not math.isfinite(qty_val) or qty_val < 0:
+                        db.rollback()
+                        return {'ok': False, 'error': 'الكمية يجب أن تكون 0 أو أكثر'}
+                    if unit == 'weight':
+                        entry_milli = _qty_milli(qty_val)
+                        if abs(qty_val * 1000 - entry_milli) > 1e-5:
+                            db.rollback()
+                            return {'ok': False, 'error': 'الوزن يقبل حتى 3 خانات عشرية فقط'}
+                    else:
+                        if abs(qty_val - round(qty_val)) > 1e-9:
+                            db.rollback()
+                            return {'ok': False, 'error': 'الكمية لهذا الصنف يجب أن تكون رقماً صحيحاً'}
+                        entry_milli = int(round(qty_val)) * 1000
+
+                if entry_milli > 1_000_000_000:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الكمية المدخلة كبيرة جداً — تأكد من عدم مسح الباركود داخل حقل الكمية'}
+
+                prev_counted_m = line_row[9]
+                prev_sys_m = line_row[10]
+                recount_req = bool(line_row[12])
+                prev_counted_at = line_row[20]
+                live_sys_m = _qty_milli(prod.get('stock', 0))
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                actor = self._stocktake_actor()
+                try:
+                    history = json.loads(line_row[25] or '[]')
+                    if not isinstance(history, list):
+                        history = []
+                except Exception:
+                    history = []
+
+                if prev_counted_m is not None and not recount_req and mode == 'set':
+                    db.rollback()
+                    return {
+                        'ok': False,
+                        'needsChoice': True,
+                        'productId': product_id,
+                        'previousCounted': self._milli_to_num(prev_counted_m, unit),
+                        'previousBy': line_row[17] or '',
+                        'previousAt': prev_counted_at or '',
+                        'message': 'تم عدّ هذا الصنف سابقاً — تجمع أو تصحح؟',
+                    }
+
+                sold_between_m = 0
+                sales_between_cnt = 0
+                ret_between_m = 0
+                stock_delta_between_m = 0
+                if mode == 'add' and prev_counted_m is not None and not recount_req:
+                    if entry_milli <= 0:
+                        db.rollback()
+                        return {'ok': False, 'error': 'أدخل كمية أكبر من صفر للإضافة على العدّة السابقة'}
+                    sold_between_m, sales_between_cnt, ret_between_m, _ = self._sum_sold_between_milli(
+                        db, product_id, prev_counted_at, now_iso
+                    )
+                    # Anchor system_qty_milli at the first count snapshot (S1):
+                    # Because S2 = S1 - sold + returns + purchases - voids, keeping S1 as baseline
+                    # yields diff = (C1 + delta) - S1 == ((C1 - sold) + delta) - S2 when only sales occur,
+                    # AND stays accurate even if purchases/returns/voids happened between the two counts.
+                    base_sys_m = prev_sys_m if prev_sys_m is not None else live_sys_m
+                    stock_delta_between_m = live_sys_m - base_sys_m
+                    new_counted_m = prev_counted_m + entry_milli
+                    new_sys_m = base_sys_m
+                    new_diff_m = new_counted_m - new_sys_m
+                    action = 'add'
+                    ev = {
+                        'action': action,
+                        'qty': self._milli_to_num(entry_milli, unit),
+                        'prevQty': self._milli_to_num(prev_counted_m, unit),
+                        'newQty': self._milli_to_num(new_counted_m, unit),
+                        'by': actor,
+                        'byId': self._actor_id,
+                        'role': self._role,
+                        'at': now_iso,
+                        'soldBetween': self._milli_to_num(sold_between_m, unit),
+                        'salesBetweenCount': sales_between_cnt,
+                        'returnedBetween': self._milli_to_num(ret_between_m, unit),
+                        'stockDeltaBetween': self._milli_to_num(stock_delta_between_m, unit),
+                    }
+                else:
+                    new_counted_m = entry_milli
+                    new_sys_m = live_sys_m
+                    new_diff_m = new_counted_m - new_sys_m
+                    action = 'recount' if recount_req else ('replace' if prev_counted_m is not None else 'first')
+                    ev = {
+                        'action': action,
+                        'qty': self._milli_to_num(entry_milli, unit),
+                        'prevQty': self._milli_to_num(prev_counted_m, unit),
+                        'newQty': self._milli_to_num(new_counted_m, unit),
+                        'by': actor,
+                        'byId': self._actor_id,
+                        'role': self._role,
+                        'at': now_iso,
+                    }
+                if note:
+                    ev['note'] = note
+                history.append(ev)
+                selected_flag = 1 if new_diff_m != 0 else 0
+                db.execute(
+                    '''UPDATE count_lines SET
+                        product_name=?, product_code=?, category_id=?, unit=?, box_size=?,
+                        cost_snapshot=?, counted_qty_milli=?, system_qty_milli=?, diff_milli=?,
+                        recount_requested=0, selected_for_apply=?,
+                        counted_by=?, counted_by_id=?, counted_by_role=?, counted_at=?,
+                        history=?
+                    WHERE id=?''',
+                    (
+                        str(prod.get('name') or line_row[3]),
+                        str(prod.get('code') or ''),
+                        int(prod.get('cat') or 0),
+                        unit,
+                        box_size,
+                        float(prod.get('cost') or 0),
+                        new_counted_m,
+                        new_sys_m,
+                        new_diff_m,
+                        selected_flag,
+                        actor,
+                        self._actor_id,
+                        self._role,
+                        now_iso,
+                        json.dumps(history, ensure_ascii=False),
+                        line_row[0],
+                    ),
+                )
+                db.commit()
+                updated_row = db.execute(
+                    self._stocktake_select_lines_sql() + ' WHERE id=?', (line_row[0],)
+                ).fetchone()
+                all_rows = db.execute(
+                    self._stocktake_select_lines_sql() + ' WHERE session_id=?', (session_id,)
+                ).fetchall()
+                resp = {
+                    'ok': True,
+                    'action': action,
+                    'line': self._format_count_line(updated_row, blind, prod),
+                    'progress': self._stocktake_progress(all_rows),
+                }
+                if action == 'add':
+                    resp['soldBetween'] = self._milli_to_num(sold_between_m, unit)
+                    resp['salesBetweenCount'] = sales_between_cnt
+                return resp
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر حفظ العدّة: ' + str(exc)}
+
+    def record_unknown_barcode(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._can_count_stocktake():
+                return {'ok': False, 'error': 'ليس لديك صلاحية الجرد'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات غير صالحة'}
+            session_id = payload.get('sessionId')
+            code = str(payload.get('barcode') or '').strip()
+            if type(session_id) is not int or not code:
+                return {'ok': False, 'error': 'الباركود فارغ'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    'SELECT status, unknown_barcodes FROM count_sessions WHERE id=?',
+                    (session_id,),
+                ).fetchone()
+                if not row or row[0] != 'open':
+                    db.rollback()
+                    return {'ok': False, 'error': 'جلسة الجرد غير مفتوحة'}
+                try:
+                    items = json.loads(row[1] or '[]')
+                    if not isinstance(items, list):
+                        items = []
+                except Exception:
+                    items = []
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                actor = self._stocktake_actor()
+                found = next((x for x in items if isinstance(x, dict) and x.get('code') == code), None)
+                if found:
+                    found['count'] = int(found.get('count', 1)) + 1
+                    found['lastBy'] = actor
+                    found['lastAt'] = now_iso
+                else:
+                    if len(items) >= 200:
+                        items = items[:199]
+                    items.insert(0, {
+                        'code': code,
+                        'count': 1,
+                        'lastBy': actor,
+                        'lastAt': now_iso,
+                    })
+                db.execute(
+                    'UPDATE count_sessions SET unknown_barcodes=? WHERE id=?',
+                    (json.dumps(items, ensure_ascii=False), session_id),
+                )
+                db.commit()
+                out = {
+                    'ok': True,
+                    'unknownCount': sum(int(u.get('count', 1)) for u in items if isinstance(u, dict)),
+                }
+                if self._role == ADMIN:
+                    out['unknownBarcodes'] = items
+                return out
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': str(exc)}
+
+    def clear_unknown_barcode(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه العملية للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات غير صالحة'}
+            session_id = payload.get('sessionId')
+            code = payload.get('code')
+            if type(session_id) is not int:
+                return {'ok': False, 'error': 'معرّف الجلسة غير صالح'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute(
+                    'SELECT unknown_barcodes FROM count_sessions WHERE id=?',
+                    (session_id,),
+                ).fetchone()
+                if not row:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الجلسة غير موجودة'}
+                try:
+                    items = json.loads(row[0] or '[]')
+                except Exception:
+                    items = []
+                if code:
+                    items = [x for x in items if isinstance(x, dict) and x.get('code') != str(code)]
+                else:
+                    items = []
+                db.execute(
+                    'UPDATE count_sessions SET unknown_barcodes=? WHERE id=?',
+                    (json.dumps(items, ensure_ascii=False), session_id),
+                )
+                db.commit()
+                return {'ok': True, 'unknownBarcodes': items}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': str(exc)}
+
+    def request_stocktake_recount(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'طلب إعادة العدّ متاح للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات غير صالحة'}
+            session_id = payload.get('sessionId')
+            product_id = payload.get('productId')
+            note = str(payload.get('note') or '').strip()
+            if type(session_id) is not int or type(product_id) is not int:
+                return {'ok': False, 'error': 'معرّف الجلسة أو الصنف غير صالح'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                s_row = db.execute('SELECT status FROM count_sessions WHERE id=?', (session_id,)).fetchone()
+                if not s_row or s_row[0] != 'open':
+                    db.rollback()
+                    return {'ok': False, 'error': 'الجلسة غير مفتوحة'}
+                line_row = db.execute(
+                    'SELECT id, history FROM count_lines WHERE session_id=? AND product_id=?',
+                    (session_id, product_id),
+                ).fetchone()
+                if not line_row:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الصنف غير موجود في الجلسة'}
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                actor = self._stocktake_actor()
+                try:
+                    history = json.loads(line_row[1] or '[]')
+                    if not isinstance(history, list):
+                        history = []
+                except Exception:
+                    history = []
+                history.append({
+                    'action': 'recount_request',
+                    'by': actor,
+                    'byId': self._actor_id,
+                    'role': self._role,
+                    'at': now_iso,
+                    'note': note or 'طلب إعادة عدّ من الأدمن',
+                })
+                db.execute(
+                    '''UPDATE count_lines SET
+                        recount_requested=1, recount_note=?, recount_by=?, recount_at=?,
+                        selected_for_apply=0, history=?
+                    WHERE id=?''',
+                    (note, actor, now_iso, json.dumps(history, ensure_ascii=False), line_row[0]),
+                )
+                db.commit()
+                return {'ok': True}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': str(exc)}
+
+    def toggle_stocktake_selection(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه العملية للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات غير صالحة'}
+            session_id = payload.get('sessionId')
+            product_ids = payload.get('productIds')
+            selected = 1 if payload.get('selected') else 0
+            if type(session_id) is not int or not isinstance(product_ids, list):
+                return {'ok': False, 'error': 'بيانات التحديد غير صالحة'}
+            clean_ids = [int(x) for x in product_ids if type(x) is int]
+            if not clean_ids:
+                return {'ok': True}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                s_row = db.execute('SELECT status FROM count_sessions WHERE id=?', (session_id,)).fetchone()
+                if not s_row or s_row[0] != 'open':
+                    db.rollback()
+                    return {'ok': False, 'error': 'الجلسة غير مفتوحة'}
+                placeholders = ','.join('?' for _ in clean_ids)
+                db.execute(
+                    f'UPDATE count_lines SET selected_for_apply=? WHERE session_id=? AND product_id IN ({placeholders})',
+                    (selected, session_id, *clean_ids),
+                )
+                db.commit()
+                return {'ok': True}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': str(exc)}
+
+    def get_stocktake_review(self, session_id=None):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'صفحة المراجعة متاحة للأدمن فقط'}
+            if session_id is None:
+                s_row = db.execute(
+                    self._stocktake_select_session_sql() + " WHERE status='open' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if not s_row:
+                    s_row = db.execute(
+                        self._stocktake_select_session_sql() + ' ORDER BY id DESC LIMIT 1'
+                    ).fetchone()
+            else:
+                if type(session_id) is not int:
+                    return {'ok': False, 'error': 'معرّف الجلسة غير صالح'}
+                s_row = db.execute(
+                    self._stocktake_select_session_sql() + ' WHERE id=?', (session_id,)
+                ).fetchone()
+            if not s_row:
+                return {'ok': True, 'session': None, 'lines': [], 'summary': None}
+            session = self._stocktake_session_dict(s_row, include_unknown=True)
+            is_open = session['status'] == 'open'
+            _, raw_store = db.execute('SELECT revision, data FROM store WHERE id=1').fetchone()
+            state = json.loads(raw_store)
+            live_by_id = {p['id']: p for p in state.get('products', []) if isinstance(p, dict) and 'id' in p}
+            rows = db.execute(
+                self._stocktake_select_lines_sql() + ' WHERE session_id=? ORDER BY product_name COLLATE NOCASE ASC',
+                (session['id'],),
+            ).fetchall()
+            now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+            lines = []
+            short_cnt = 0
+            short_val_c = 0
+            over_cnt = 0
+            over_val_c = 0
+            match_cnt = 0
+            uncounted_cnt = 0
+            blocked_cnt = 0
+            recount_cnt = 0
+            for r in rows:
+                pid = r[2]
+                unit = r[6] or 'piece'
+                live_prod = live_by_id.get(pid)
+                counted_m = r[9]
+                sys_m = r[10]
+                diff_m = r[11]
+                recount_req = bool(r[12])
+                if recount_req:
+                    recount_cnt += 1
+                is_counted = counted_m is not None
+                cost = float(live_prod.get('cost', r[8]) if live_prod else (r[8] or 0))
+                diff_val = self._diff_value_dinar(diff_m, cost) if is_counted else 0.0
+                diff_val_c = round(diff_val * 100)
+                live_m = _qty_milli(live_prod.get('stock', 0)) if live_prod is not None else None
+                projected_m = (live_m + diff_m) if (is_counted and live_m is not None and diff_m is not None) else None
+                issues = []
+                if is_open:
+                    if live_prod is None:
+                        issues.append('deleted')
+                    elif live_prod.get('hidden'):
+                        issues.append('hidden')
+                    if is_counted and projected_m is not None and projected_m < 0:
+                        issues.append('negative')
+                    if recount_req:
+                        issues.append('recount')
+                else:
+                    if r[24] == 'blocked_deleted':
+                        issues.append('deleted')
+                    elif r[24] == 'blocked_hidden':
+                        issues.append('hidden')
+                    elif r[24] == 'blocked_negative':
+                        issues.append('negative')
+                if not is_counted:
+                    category = 'uncounted'
+                    uncounted_cnt += 1
+                elif diff_m < 0:
+                    category = 'short'
+                    short_cnt += 1
+                    short_val_c += diff_val_c
+                elif diff_m > 0:
+                    category = 'over'
+                    over_cnt += 1
+                    over_val_c += diff_val_c
+                else:
+                    category = 'match'
+                    match_cnt += 1
+                try:
+                    history = json.loads(r[25] or '[]')
+                    if not isinstance(history, list):
+                        history = []
+                except Exception:
+                    history = []
+                had_add_sales = any(
+                    isinstance(ev, dict)
+                    and ev.get('action') == 'add'
+                    and (float(ev.get('soldBetween') or 0) > 0 or float(ev.get('stockDeltaBetween') or 0) != 0)
+                    for ev in history
+                )
+                first_count_at = next(
+                    (ev.get('at') for ev in reversed(history) if isinstance(ev, dict) and ev.get('action') in ('first', 'replace', 'recount')),
+                    r[20],
+                )
+                sold_after_m = 0
+                if is_open and is_counted and first_count_at:
+                    sold_after_m, _, _, _ = self._sum_sold_between_milli(db, pid, first_count_at, now_iso)
+                blocking_issues = [x for x in issues if x in ('deleted', 'hidden', 'negative')]
+                can_apply = bool(is_open and is_counted and diff_m != 0 and not blocking_issues)
+                if is_open and is_counted and blocking_issues:
+                    blocked_cnt += 1
+                elif not is_open and r[24] in ('blocked_deleted', 'blocked_hidden', 'blocked_negative'):
+                    blocked_cnt += 1
+                lines.append({
+                    'id': r[0],
+                    'sessionId': r[1],
+                    'productId': pid,
+                    'name': (live_prod.get('name') if live_prod else None) or r[3],
+                    'code': (live_prod.get('code') if live_prod else None) if live_prod is not None else (r[4] or ''),
+                    'categoryId': int(live_prod.get('cat', r[5]) if live_prod else (r[5] or 0)),
+                    'unit': unit,
+                    'boxSize': int(live_prod.get('boxSize') or 0) if (live_prod and unit != 'weight') else int(r[7] or 0),
+                    'cost': round(cost * 100) / 100,
+                    'counted': is_counted,
+                    'countedQty': self._milli_to_num(counted_m, unit),
+                    'systemQty': self._milli_to_num(sys_m, unit),
+                    'diff': self._milli_to_num(diff_m, unit),
+                    'diffValue': diff_val,
+                    'liveStock': self._milli_to_num(live_m, unit),
+                    'projectedStock': self._milli_to_num(projected_m, unit),
+                    'category': category,
+                    'recountRequested': recount_req,
+                    'recountNote': r[13] or '',
+                    'recountBy': r[14] or '',
+                    'recountAt': r[15] or '',
+                    'selected': bool(r[16]) if can_apply and not recount_req else False,
+                    'canApply': can_apply,
+                    'issues': issues,
+                    'countedBy': r[17],
+                    'countedAt': r[20],
+                    'firstCountedAt': first_count_at,
+                    'soldAfterCount': self._milli_to_num(sold_after_m, unit),
+                    'hadAddBetweenSales': had_add_sales,
+                    'applied': bool(r[21]),
+                    'appliedFrom': self._milli_to_num(r[22], unit),
+                    'appliedTo': self._milli_to_num(r[23], unit),
+                    'applyStatus': r[24],
+                    'history': history,
+                })
+            summary = {
+                'total': len(rows),
+                'counted': len(rows) - uncounted_cnt,
+                'shortCount': short_cnt,
+                'shortValue': short_val_c / 100,
+                'overCount': over_cnt,
+                'overValue': over_val_c / 100,
+                'netDiffValue': (short_val_c + over_val_c) / 100,
+                'matchCount': match_cnt,
+                'uncountedCount': uncounted_cnt,
+                'blockedCount': blocked_cnt,
+                'recountCount': recount_cnt,
+            }
+            return {'ok': True, 'session': session, 'lines': lines, 'summary': summary}
+
+    def list_stocktake_sessions(self):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'سجل جلسات الجرد متاح للأدمن فقط'}
+            s_rows = db.execute(
+                self._stocktake_select_session_sql() + ' ORDER BY id DESC'
+            ).fetchall()
+            out = []
+            for s_row in s_rows:
+                sess = self._stocktake_session_dict(s_row, include_unknown=False)
+                agg = db.execute(
+                    '''SELECT
+                        COUNT(*),
+                        SUM(CASE WHEN counted_qty_milli IS NOT NULL THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN recount_requested = 1 THEN 1 ELSE 0 END)
+                    FROM count_lines WHERE session_id=?''',
+                    (sess['id'],),
+                ).fetchone()
+                sess['totalItems'] = int(agg[0] or 0)
+                sess['countedItems'] = int(agg[1] or 0)
+                sess['recountItems'] = int(agg[2] or 0)
+                out.append(sess)
+            return {'ok': True, 'sessions': out}
+
+    def cancel_stocktake_session(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'إلغاء جلسة الجرد متاح للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات غير صالحة'}
+            session_id = payload.get('sessionId')
+            note = str(payload.get('note') or '').strip()
+            if type(session_id) is not int:
+                return {'ok': False, 'error': 'معرّف الجلسة غير صالح'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute('SELECT status FROM count_sessions WHERE id=?', (session_id,)).fetchone()
+                if not row:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الجلسة غير موجودة'}
+                if row[0] != 'open':
+                    db.rollback()
+                    return {'ok': False, 'error': 'لا يمكن إلغاء جلسة مغلقة أو معتمدة'}
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                db.execute(
+                    '''UPDATE count_sessions SET
+                        status='cancelled', cancelled_by=?, cancelled_at=?, note=?
+                    WHERE id=?''',
+                    (self._stocktake_actor(), now_iso, note, session_id),
+                )
+                db.commit()
+                return {'ok': True}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر إلغاء الجلسة: ' + str(exc)}
+
+    def apply_stocktake_session(self, payload):
+        with self._lock:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'اعتماد جلسة الجرد متاح للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات الاعتماد غير صالحة'}
+            session_id = payload.get('sessionId')
+            raw_ids = payload.get('productIds')
+            note = str(payload.get('note') or '').strip()
+            if type(session_id) is not int:
+                return {'ok': False, 'error': 'معرّف الجلسة غير صالح'}
+            if not isinstance(raw_ids, list):
+                return {'ok': False, 'error': 'قائمة الأصناف المحددة غير صالحة'}
+            selected_ids = []
+            for x in raw_ids:
+                if type(x) is int and x not in selected_ids:
+                    selected_ids.append(x)
+            if not selected_ids:
+                return {'ok': False, 'error': 'اختر صنفاً واحداً على الأقل للاعتماد، أو استخدم إلغاء الجلسة'}
+            selected_set = set(selected_ids)
+
+            # Quick pre-check before taking safety backup
+            with closing(sqlite3.connect(self._path)) as check_db:
+                pre_row = check_db.execute(
+                    'SELECT status FROM count_sessions WHERE id=?', (session_id,)
+                ).fetchone()
+                if not pre_row:
+                    return {'ok': False, 'error': 'جلسة الجرد غير موجودة'}
+                if pre_row[0] != 'open':
+                    return {'ok': False, 'error': 'لا يمكن اعتماد هذه الجلسة لأنها ليست مفتوحة (ربما تم اعتمادها مسبقاً)'}
+
+            # Mandatory auto-backup BEFORE applying — abort if backup fails.
+            try:
+                safety = self._create_auto_backup(prefix='NIVO-pre-stocktake')
+            except Exception as exc:
+                return {
+                    'ok': False,
+                    'error': 'فشل أخذ النسخة الاحتياطية التلقائية قبل الاعتماد — لم يتم تغيير أي رصيد: ' + str(exc),
+                }
+
+            with closing(sqlite3.connect(self._path)) as db:
+                try:
+                    db.execute('BEGIN IMMEDIATE')
+                    s_row = db.execute(
+                        self._stocktake_select_session_sql() + ' WHERE id=?', (session_id,)
+                    ).fetchone()
+                    if not s_row or s_row[1] != 'open':
+                        db.rollback()
+                        return {'ok': False, 'error': 'الجلسة لم تعد مفتوحة — لا يمكن اعتمادها مرتين'}
+                    rev, state = self._read(db)
+                    if self._rev != rev:
+                        db.rollback()
+                        return {'ok': False, 'error': 'تغيرت البيانات في قاعدة البيانات — أعد تسجيل الدخول أو حدّث الشاشة'}
+
+                    prod_by_id = {
+                        p['id']: p
+                        for p in state.get('products', [])
+                        if isinstance(p, dict) and 'id' in p
+                    }
+                    line_rows = db.execute(
+                        self._stocktake_select_lines_sql() + ' WHERE session_id=?', (session_id,)
+                    ).fetchall()
+                    now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                    actor = self._stocktake_actor()
+                    applied_count = 0
+                    unchanged_count = 0
+                    skipped_count = 0
+                    uncounted_count = 0
+                    blocked = []
+                    applied_value_c = 0
+                    short_applied_c = 0
+                    over_applied_c = 0
+
+                    for r in line_rows:
+                        line_id = r[0]
+                        pid = r[2]
+                        line_name = r[3]
+                        unit = r[6] or 'piece'
+                        cost_snap = float(r[8] or 0)
+                        counted_m = r[9]
+                        diff_m = r[11]
+                        if counted_m is None or diff_m is None:
+                            uncounted_count += 1
+                            db.execute(
+                                "UPDATE count_lines SET apply_status='uncounted' WHERE id=?",
+                                (line_id,),
+                            )
+                            continue
+                        if pid not in selected_set:
+                            skipped_count += 1
+                            db.execute(
+                                "UPDATE count_lines SET apply_status='skipped' WHERE id=?",
+                                (line_id,),
+                            )
+                            continue
+                        prod = prod_by_id.get(pid)
+                        if prod is None:
+                            blocked.append({'productId': pid, 'name': line_name, 'reason': 'deleted'})
+                            db.execute(
+                                "UPDATE count_lines SET apply_status='blocked_deleted' WHERE id=?",
+                                (line_id,),
+                            )
+                            continue
+                        if prod.get('hidden'):
+                            blocked.append({'productId': pid, 'name': prod.get('name', line_name), 'reason': 'hidden'})
+                            db.execute(
+                                "UPDATE count_lines SET apply_status='blocked_hidden' WHERE id=?",
+                                (line_id,),
+                            )
+                            continue
+                        if diff_m == 0:
+                            unchanged_count += 1
+                            db.execute(
+                                "UPDATE count_lines SET apply_status='unchanged' WHERE id=?",
+                                (line_id,),
+                            )
+                            continue
+                        live_m = _qty_milli(prod.get('stock', 0))
+                        new_m = live_m + diff_m
+                        if new_m < 0:
+                            blocked.append({
+                                'productId': pid,
+                                'name': prod.get('name', line_name),
+                                'reason': 'negative',
+                                'liveStock': self._milli_to_num(live_m, unit),
+                                'diff': self._milli_to_num(diff_m, unit),
+                                'projectedStock': self._milli_to_num(new_m, unit),
+                            })
+                            db.execute(
+                                "UPDATE count_lines SET apply_status='blocked_negative' WHERE id=?",
+                                (line_id,),
+                            )
+                            continue
+
+                        old_stock = prod['stock']
+                        if prod.get('unit') == 'weight':
+                            new_stock = _round_qty(new_m / 1000)
+                        elif new_m % 1000 == 0:
+                            new_stock = int(new_m // 1000)
+                        else:
+                            new_stock = _round_qty(new_m / 1000)
+
+                        # Update ONLY the stock value — never add new keys to product dict!
+                        prod['stock'] = new_stock
+                        state['moves'].insert(0, {
+                            'date': now_iso,
+                            'name': prod.get('name', line_name),
+                            'from': old_stock,
+                            'to': new_stock,
+                            'reason': f'جرد — جلسة #{session_id}',
+                        })
+                        val_c = round(self._diff_value_dinar(diff_m, float(prod.get('cost', cost_snap) or 0)) * 100)
+                        applied_value_c += val_c
+                        if diff_m < 0:
+                            short_applied_c += val_c
+                        else:
+                            over_applied_c += val_c
+                        applied_count += 1
+                        db.execute(
+                            '''UPDATE count_lines SET
+                                applied=1, applied_from_milli=?, applied_to_milli=?, apply_status='applied',
+                                recount_requested=0
+                            WHERE id=?''',
+                            (live_m, new_m, line_id),
+                        )
+
+                    if applied_count == 0 and blocked:
+                        db.rollback()
+                        return {
+                            'ok': False,
+                            'error': 'تعذّر اعتماد الأصناف المحددة لأنها سالبة أو محذوفة أو مخفية — راجع قائمة المشاكل',
+                            'blocked': blocked,
+                        }
+
+                    summary = {
+                        'appliedCount': applied_count,
+                        'unchangedCount': unchanged_count,
+                        'skippedCount': skipped_count,
+                        'uncountedCount': uncounted_count,
+                        'blockedCount': len(blocked),
+                        'blocked': blocked,
+                        'shortValue': short_applied_c / 100,
+                        'overValue': over_applied_c / 100,
+                        'netDiffValue': applied_value_c / 100,
+                        'backupFileName': safety.name,
+                    }
+                    db.execute(
+                        '''UPDATE count_sessions SET
+                            status='applied', applied_by=?, applied_at=?, note=CASE WHEN ?!='' THEN ? ELSE note END,
+                            apply_summary=?
+                        WHERE id=?''',
+                        (actor, now_iso, note, note, json.dumps(summary, ensure_ascii=False), session_id),
+                    )
+                    data = self._strip_meta(state)
+                    db.execute(
+                        'UPDATE store SET revision=revision+1,data=? WHERE id=1',
+                        (json.dumps(data, ensure_ascii=False),),
+                    )
+                    db.commit()
+                    self._rev += 1
+                    state['sales'] = self._load_hot_sales(db, state)
+                    new_s_row = db.execute(
+                        self._stocktake_select_session_sql() + ' WHERE id=?', (session_id,)
+                    ).fetchone()
+                    return {
+                        'ok': True,
+                        'state': state,
+                        'session': self._stocktake_session_dict(new_s_row, include_unknown=True),
+                        'summary': summary,
+                        'backupFileName': safety.name,
+                    }
+                except Exception as exc:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    return {'ok': False, 'error': 'تعذّر اعتماد جلسة الجرد: ' + str(exc)}
 
 
 if __name__ == '__main__':

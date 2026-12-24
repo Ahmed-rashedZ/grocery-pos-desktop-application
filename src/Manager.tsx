@@ -44,6 +44,7 @@ import {
   ChevronDown,
   FileSpreadsheet,
   RotateCcw,
+  ClipboardList,
 } from "lucide-react";
 import {
   applyBoxPricingChange,
@@ -54,6 +55,7 @@ import ReportsPanel from "./ReportsPanel";
 import { TouchKeyboardButton } from "./TouchKeyboard";
 import CashiersSettings from "./CashiersSettings";
 import ImportWizard from "./ImportWizard";
+import StocktakePanel from "./StocktakePanel";
 import {
   calcMargin,
   cleanNonNegativeInt,
@@ -101,6 +103,7 @@ type Props = {
   user: string;
   save: (s: Store) => Promise<boolean>;
   onRestore: (s: Store) => void;
+  onUpdateStore?: (s: Store) => void;
   notify: (s: string) => void;
   openReceipt: (s: Sale) => void;
   onRequestCloseShift?: (sh: Shift) => void;
@@ -193,7 +196,7 @@ function makeDraft(p: Product): Draft {
     minStock: p.minStock !== undefined ? String(p.minStock) : "",
     expiryAlertDays:
       p.expiryAlertDays !== undefined ? String(p.expiryAlertDays) : "",
-    reason: "جرد",
+    reason: "توريد",
   };
 }
 
@@ -263,6 +266,7 @@ export default function Manager({
   title,
   save,
   onRestore,
+  onUpdateStore,
   notify,
   admin,
   user,
@@ -1230,6 +1234,10 @@ export default function Manager({
     if (!confirm) return;
     const next = { ...db };
     if ("items" in confirm) {
+      if (!db.sales.some((s) => s.id === confirm.id)) {
+        ask(null);
+        return notify("لا يمكن إلغاء هذه الفاتورة لأنها خارج القائمة النشطة — حدّث الصفحة");
+      }
       next.sales = db.sales.map((s) =>
         s.id === confirm.id ? { ...s, voided: true } : s,
       );
@@ -1309,12 +1317,23 @@ export default function Manager({
       <div className="heading">
         <h1>{title}</h1>
         <div className="flex items-center gap-3 flex-wrap">
-          {inventory && admin && (
+          {inventory && (
             <button
-              className="secondary"
+              type="button"
+              className={mode === "جلسة الجرد" ? "stk-btn stk-btn-outline" : "stk-btn stk-btn-primary"}
+              onClick={() => choose(mode === "جلسة الجرد" ? "الكل" : "جلسة الجرد")}
+            >
+              <ClipboardList size={18} />
+              {mode === "جلسة الجرد" ? "العودة لقائمة المخزون" : "جلسة الجرد"}
+            </button>
+          )}
+          {inventory && admin && mode !== "جلسة الجرد" && (
+            <button
+              type="button"
+              className="stk-btn stk-btn-outline"
               onClick={() => setBulkOpen(true)}
             >
-              <SlidersHorizontal size={18} />
+              <SlidersHorizontal size={17} />
               إعدادات التنبيه العامة
             </button>
           )}
@@ -1797,7 +1816,7 @@ export default function Manager({
         </form>
       ) : (
         <>
-          {(inventory || page === 2) && (
+          {(page === 2 || (inventory && mode !== "جلسة الجرد")) && (
             <div className="metrics alert-metrics">
               <button
                 type="button"
@@ -1900,10 +1919,18 @@ export default function Manager({
               db={db}
               admin={admin}
               user={user}
-              onUpdateStore={onRestore}
+              onUpdateStore={onUpdateStore ?? onRestore}
               notify={notify}
               openReceipt={openReceipt}
               onRequestCloseShift={onRequestCloseShift}
+            />
+          ) : inventory && mode === "جلسة الجرد" ? (
+            <StocktakePanel
+              db={db}
+              admin={admin}
+              user={user}
+              onUpdateStore={onUpdateStore ?? onRestore}
+              notify={notify}
             />
           ) : (
             <>
@@ -1999,7 +2026,7 @@ export default function Manager({
                     ["مخزون منخفض", alerts.lowStock + alerts.outOfStock],
                     ["الصلاحية", alerts.expiringSoon + alerts.expired],
                     ["منتهي الصلاحية", alerts.expired],
-                    ["سجل الجرد", db.moves.length],
+                    ["سجل الحركات", db.moves.length],
                   ].map(([a, count]) => (
                     <button
                       key={a as string}
@@ -2007,7 +2034,7 @@ export default function Manager({
                       onClick={() => choose(a as string)}
                     >
                       {a}
-                      {typeof count === "number" && count > 0 && a !== "الكل" && a !== "سجل الجرد" && (
+                      {typeof count === "number" && count > 0 && a !== "الكل" && a !== "سجل الحركات" && (
                         <em className="filter-count">{count}</em>
                       )}
                     </button>
@@ -2243,7 +2270,7 @@ export default function Manager({
                       ))}
                     </tbody>
                   </table>
-                ) : mode === "سجل الجرد" ? (
+                ) : mode === "سجل الحركات" ? (
                   <table>
                     <thead>
                       <tr>
@@ -2378,7 +2405,7 @@ export default function Manager({
                             <td>
                               <button className="green" onClick={() => openEdit(p)}>
                                 <Pencil />
-                                جرد / تعديل
+                                تعديل الرصيد
                               </button>
                             </td>
                           </tr>
@@ -2747,7 +2774,7 @@ export default function Manager({
               <div className="flex items-center gap-3 flex-wrap">
                 <h2>
                   {inventory
-                    ? `جرد وتعديل: ${edit.name}`
+                    ? `تعديل الرصيد: ${edit.name}`
                     : edit.id
                       ? `تعديل: ${edit.name}`
                       : draftIsWeight
@@ -2790,10 +2817,9 @@ export default function Manager({
                   <label>
                     نوع الحركة
                     <select
-                      value={draft.reason}
+                      value={draft.reason === "تالف" ? "تالف" : "توريد"}
                       onChange={(e) => updateDraft({ reason: e.target.value })}
                     >
-                      <option>جرد</option>
                       <option>توريد</option>
                       <option>تالف</option>
                     </select>

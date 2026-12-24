@@ -1159,8 +1159,10 @@ export default function App() {
     let paidTotal = total;
 
     if (method === "نقدي") {
-      cashReceived = amount ? round(+amount) : total;
-      if (cashReceived < total) return notify("المبلغ المستلم أقل من الإجمالي");
+      cashReceived = amount.trim() ? round(Number(amount)) : total;
+      if (!Number.isFinite(cashReceived) || cashReceived < total) {
+        return notify("المبلغ المستلم أقل من الإجمالي");
+      }
       cashPaid = total;
       paidTotal = cashReceived;
     } else if (method === "بطاقة") {
@@ -1305,6 +1307,8 @@ export default function App() {
     if (
       await save({
         ...db,
+        nextSaleId: nextSaleId + 1,
+        totalSalesCount: (db.totalSalesCount ?? db.sales.length) + 1,
         sales: [s, ...db.sales],
         products: db.products.map((p) => ({
           ...p,
@@ -2289,6 +2293,7 @@ export default function App() {
             {...{ db, page, admin, save, notify, openReceipt }}
             user={actorName || user}
             onRequestCloseShift={(sh) => openCloseShiftModal(sh)}
+            onUpdateStore={(next) => setDb(migrateStore(next, demo))}
             onRestore={(next) => {
               setDb(migrateStore(next, demo));
               clear();

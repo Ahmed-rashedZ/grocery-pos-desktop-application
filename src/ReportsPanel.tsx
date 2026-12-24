@@ -738,21 +738,6 @@ export default function ReportsPanel({
               </strong>
               <small className="report-kpi-sub">إجمالي الربح − المصروفات التشغيلية</small>
             </div>
-            <div className="report-kpi">
-              <span className="report-kpi-label">إجمالي المشتريات وحركة السيولة</span>
-              <strong className="report-kpi-value">
-                {money(purchaseSummary.totalSpend)}
-              </strong>
-              <small className="report-kpi-sub">
-                مدفوع: {money(purchaseSummary.totalPaid)} • صافي السيولة:{" "}
-                <b className={periodCashFlow < 0 ? "red" : "green"}>
-                  {money(periodCashFlow)}
-                </b>
-              </small>
-            </div>
-          </div>
-          <div className="analytics-footnote">
-            فواتير المشتريات (الجملة) لا تُخصم من صافي الربح لأنها بضاعة مخزّنة؛ تُخصم تكلفة كل قطعة فقط عند بيعها. السيولة = المحصّل − المشتريات المدفوعة − المصروفات التشغيلية.
           </div>
 
           {expByCat.length > 0 && (
@@ -943,6 +928,22 @@ export default function ReportsPanel({
                 {money(purchaseSummary.totalPayable)}
               </strong>
             </div>
+            <div className="report-kpi">
+              <span className="report-kpi-label">صافي السيولة</span>
+              <strong
+                className={
+                  "report-kpi-value " + (periodCashFlow < 0 ? "red" : "green")
+                }
+              >
+                {money(periodCashFlow)}
+              </strong>
+              <small className="report-kpi-sub">
+                المحصّل − المشتريات المدفوعة − المصروفات التشغيلية
+              </small>
+            </div>
+          </div>
+          <div className="analytics-footnote">
+            فواتير المشتريات (الجملة) لا تُخصم من صافي الربح لأنها بضاعة مخزّنة؛ تُخصم تكلفة كل قطعة فقط عند بيعها.
           </div>
 
           <div className="report-view-switch">
