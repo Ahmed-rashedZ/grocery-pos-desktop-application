@@ -2733,6 +2733,7 @@ export default function Manager({
         >
           <form
             className={"dialog " + (inventory ? "dialog-medium" : "dialog-wizard")}
+            noValidate
             onSubmit={(e) => {
               e.preventDefault();
               if (!inventory && wizardStep < 3) {
@@ -3448,17 +3449,24 @@ export default function Manager({
 
                   {wizardStep < 3 ? (
                     <button
+                      key="wizard-next-step"
                       type="button"
                       className="primary"
-                      onClick={() =>
-                        goToWizardStep((wizardStep + 1) as 1 | 2 | 3)
-                      }
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        goToWizardStep((wizardStep + 1) as 1 | 2 | 3);
+                      }}
                     >
                       التالي:{" "}
                       {wizardStep === 1 ? "السعر والمخزون" : "الصلاحية والتنبيهات"}
                     </button>
                   ) : (
-                    <button type="submit" className="primary">
+                    <button
+                      key="wizard-save-submit"
+                      type="submit"
+                      className="primary"
+                    >
                       <Check size={17} />
                       {edit.id ? "حفظ التغييرات" : "حفظ وإضافة المنتج"}
                     </button>
