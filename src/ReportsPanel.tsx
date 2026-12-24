@@ -116,9 +116,22 @@ export default function ReportsPanel({
     () => summarizePurchasesInRange(db.purchases, { from, to }),
     [db.purchases, from, to],
   );
+  const todayPurchaseSummary = useMemo(
+    () => summarizePurchasesInRange(db.purchases, todayRange),
+    [db.purchases, todayRange.from, todayRange.to],
+  );
+  const monthPurchaseSummary = useMemo(
+    () => summarizePurchasesInRange(db.purchases, monthRange),
+    [db.purchases, monthRange.from, monthRange.to],
+  );
   const allPurchaseSummary = useMemo(
     () => summarizePurchasesInRange(db.purchases, {}),
     [db.purchases],
+  );
+  const periodCashFlow = round(
+    periodSummary.totalCollected -
+      purchaseSummary.totalPaid -
+      periodSummary.expensesTotal,
   );
   const openShift = useMemo(
     () => (db.shifts ?? []).find((s) => s.status === "open") ?? null,
@@ -127,9 +140,15 @@ export default function ReportsPanel({
   const openShiftMetrics = useMemo(
     () =>
       openShift
-        ? calcShiftMetrics(openShift, db.sales, expenses, debtPayments)
+        ? calcShiftMetrics(
+            openShift,
+            db.sales,
+            expenses,
+            debtPayments,
+            db.purchases ?? [],
+          )
         : null,
-    [openShift, db.sales, expenses, debtPayments],
+    [openShift, db.sales, expenses, debtPayments, db.purchases],
   );
   const recentMoves = useMemo(
     () =>
@@ -365,6 +384,14 @@ export default function ReportsPanel({
                       {money(openShiftMetrics.cashExpenses)}
                     </b>
                   </div>
+                  {openShiftMetrics.cashPurchases > 0 && (
+                    <div className="report-kv">
+                      <span>مشتريات جملة من الدرج</span>
+                      <b className="red">
+                        {money(openShiftMetrics.cashPurchases)}
+                      </b>
+                    </div>
+                  )}
                   <div className="report-kv is-highlight">
                     <span>النقد المتوقع في الدرج</span>
                     <b className="green">{money(openShiftMetrics.expectedCash)}</b>
@@ -405,11 +432,19 @@ export default function ReportsPanel({
                   </b>
                 </div>
                 <div className="report-kv">
+                  <span>مشتريات اليوم (توريد بضاعة)</span>
+                  <b>{money(todayPurchaseSummary.totalSpend)}</b>
+                </div>
+                <div className="report-kv">
                   <span>مبيعات هذا الشهر</span>
                   <b>{money(monthSummary.revenue)}</b>
                 </div>
                 <div className="report-kv">
-                  <span>مصروفات هذا الشهر</span>
+                  <span>مشتريات هذا الشهر (بضاعة)</span>
+                  <b>{money(monthPurchaseSummary.totalSpend)}</b>
+                </div>
+                <div className="report-kv">
+                  <span>مصروفات تشغيلية هذا الشهر</span>
                   <b className={monthSummary.expensesTotal > 0 ? "red" : ""}>
                     {money(monthSummary.expensesTotal)}
                   </b>
@@ -552,20 +587,20 @@ export default function ReportsPanel({
       {/* TAB 3: Expenses & Net Profit */}
       {tab === "expenses" && (
         <div className="reports-body">
-          <div className="reports-kpi-grid reports-kpi-3">
+          <div className="reports-kpi-grid">
             <div className="report-kpi">
               <span className="report-kpi-label">إجمالي الربح (قبل المصروفات)</span>
               <strong className="report-kpi-value">
                 {money(periodSummary.grossProfit)}
               </strong>
-              <small className="report-kpi-sub">المبيعات − تكلفة البضاعة</small>
+              <small className="report-kpi-sub">المبيعات − تكلفة البضاعة المباعة</small>
             </div>
             <div className="report-kpi is-danger">
-              <span className="report-kpi-label">إجمالي المصروفات</span>
+              <span className="report-kpi-label">المصروفات التشغيلية</span>
               <strong className="report-kpi-value red">
                 {money(periodSummary.expensesTotal)}
               </strong>
-              <small className="report-kpi-sub">{periodSummary.expensesCount} قيد</small>
+              <small className="report-kpi-sub">{periodSummary.expensesCount} قيد (بدون الجملة)</small>
             </div>
             <div
               className={
@@ -582,8 +617,23 @@ export default function ReportsPanel({
               >
                 {money(periodSummary.netProfit)}
               </strong>
-              <small className="report-kpi-sub">الربح − المصروفات</small>
+              <small className="report-kpi-sub">إجمالي الربح − المصروفات التشغيلية</small>
             </div>
+            <div className="report-kpi">
+              <span className="report-kpi-label">إجمالي المشتريات وحركة السيولة</span>
+              <strong className="report-kpi-value">
+                {money(purchaseSummary.totalSpend)}
+              </strong>
+              <small className="report-kpi-sub">
+                مدفوع: {money(purchaseSummary.totalPaid)} • صافي السيولة:{" "}
+                <b className={periodCashFlow < 0 ? "red" : "green"}>
+                  {money(periodCashFlow)}
+                </b>
+              </small>
+            </div>
+          </div>
+          <div className="analytics-footnote">
+            فواتير المشتريات (الجملة) لا تُخصم من صافي الربح لأنها بضاعة مخزّنة؛ تُخصم تكلفة كل قطعة فقط عند بيعها. السيولة = المحصّل − المشتريات المدفوعة − المصروفات التشغيلية.
           </div>
 
           {expByCat.length > 0 && (

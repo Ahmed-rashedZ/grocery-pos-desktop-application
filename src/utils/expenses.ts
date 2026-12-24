@@ -69,13 +69,22 @@ export function getPeriodRange(
   return { from: "", to: "" };
 }
 
+/**
+ * Legacy wholesale purchase rows stored inside expenses must NOT be treated
+ * as operating expenses (cost of goods sold is already deducted on each sale).
+ */
+export function isWholesalePurchaseExpense(e: Pick<Expense, "category" | "purchaseId">): boolean {
+  return e.purchaseId != null || e.category === "مشتريات جملة";
+}
+
 export function filterExpenses(
   expenses: Expense[],
-  opts: DateRange & { category?: string; query?: string },
+  opts: DateRange & { category?: string; query?: string; includePurchases?: boolean },
 ): Expense[] {
   const term = (opts.query ?? "").trim();
   const cat = (opts.category ?? "").trim();
   return expenses.filter((e) => {
+    if (!opts.includePurchases && isWholesalePurchaseExpense(e)) return false;
     const d = localDayISO(e.date);
     if (opts.from && d < opts.from) return false;
     if (opts.to && d > opts.to) return false;

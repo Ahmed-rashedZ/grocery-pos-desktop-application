@@ -1,7 +1,7 @@
-import type { DebtPayment, Expense, Sale, Shift, ShiftEditLog, ShiftType, Store } from "../data";
+import type { DebtPayment, Expense, PurchaseInvoice, Sale, Shift, ShiftEditLog, ShiftType, Store } from "../data";
 import { round2 } from "./inventory";
 import { getSalePaymentSplit } from "./sales";
-import { localDayISO, monthStartISO, todayISO } from "./expenses";
+import { isWholesalePurchaseExpense, localDayISO, monthStartISO, todayISO } from "./expenses";
 
 export const SHIFT_TYPE_LABELS: Record<ShiftType, string> = {
   morning: "صباحية",
@@ -29,6 +29,7 @@ export type ShiftMetrics = {
   splitCardSales: number;
   cashRefunds: number;
   cashExpenses: number;
+  cashPurchases: number;
   debtCashCollected: number;
   debtCardCollected: number;
   expectedCash: number;
@@ -127,6 +128,7 @@ export function calcShiftMetrics(
   sales: Sale[],
   expenses: Expense[],
   debtPayments: DebtPayment[] = [],
+  purchases: PurchaseInvoice[] = [],
 ): ShiftMetrics {
   let salesCount = 0;
   let cashSales = 0;
@@ -159,10 +161,27 @@ export function calcShiftMetrics(
 
   let cashExpenses = 0;
   for (const e of expenses) {
+    if (isWholesalePurchaseExpense(e)) continue;
     if (!isExpenseInShift(e, shift)) continue;
     if ((e.paymentMethod ?? "cash") !== "cash") continue;
     if (Number.isFinite(e.amount) && e.amount > 0) {
       cashExpenses += e.amount;
+    }
+  }
+
+  let cashPurchases = 0;
+  const shiftStartMs = Date.parse(shift.openedAt);
+  const shiftEndMs = shift.closedAt ? Date.parse(shift.closedAt) : Date.now() + 60000;
+  for (const inv of purchases) {
+    for (const p of inv.payments ?? []) {
+      if (!p.fromDrawer || p.method !== "cash") continue;
+      if (!Number.isFinite(p.amount) || p.amount <= 0) continue;
+      const pMs = Date.parse(p.date);
+      const match =
+        typeof p.shiftId === "number"
+          ? p.shiftId === shift.id
+          : Number.isFinite(pMs) && pMs >= shiftStartMs && pMs <= shiftEndMs;
+      if (match) cashPurchases += p.amount;
     }
   }
 
@@ -187,6 +206,7 @@ export function calcShiftMetrics(
   splitCardSales = round2(splitCardSales);
   cashRefunds = round2(cashRefunds);
   cashExpenses = round2(cashExpenses);
+  cashPurchases = round2(cashPurchases);
   debtCashCollected = round2(debtCashCollected);
   debtCardCollected = round2(debtCardCollected);
   const grossCashSales = round2(cashSales + cashRefunds);
@@ -194,7 +214,8 @@ export function calcShiftMetrics(
     (Number.isFinite(shift.openingCash) ? shift.openingCash : 0) +
       cashSales +
       debtCashCollected -
-      cashExpenses,
+      cashExpenses -
+      cashPurchases,
   );
 
   return {
@@ -207,6 +228,7 @@ export function calcShiftMetrics(
     splitCardSales,
     cashRefunds,
     cashExpenses,
+    cashPurchases,
     debtCashCollected,
     debtCardCollected,
     expectedCash,
@@ -452,6 +474,7 @@ export function closeShiftInStore(
     store.sales,
     store.expenses ?? [],
     store.debtPayments ?? [],
+    store.purchases ?? [],
   );
   const actualCash = round2(payload.actualCash);
   const variance = calcVariance(actualCash, m.expectedCash);
@@ -473,6 +496,7 @@ export function closeShiftInStore(
     splitCardSales: m.splitCardSales,
     cashRefunds: m.cashRefunds,
     cashExpenses: m.cashExpenses,
+    cashPurchases: m.cashPurchases,
     debtCashCollected: m.debtCashCollected,
     debtCardCollected: m.debtCardCollected,
     salesCount: m.salesCount,

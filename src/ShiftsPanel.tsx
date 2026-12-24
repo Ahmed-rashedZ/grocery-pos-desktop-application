@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { TouchKeyboardButton } from "./TouchKeyboard";
 import { Clock3, Pencil, ShieldAlert, X, Search } from "lucide-react";
 import { Shift, Store, dateText, desktop, api, money } from "./data";
 import { getPeriodRange, todayISO } from "./utils/expenses";
@@ -150,6 +151,7 @@ export default function ShiftsPanel({
             onChange={(e) => setCashierFilter(e.target.value)}
             list="shift-cashiers-list"
           />
+          <TouchKeyboardButton label="لوحة المفاتيح للبحث" />
           <datalist id="shift-cashiers-list">
             {cashierNames.map((n) => (
               <option key={n} value={n} />
@@ -315,6 +317,7 @@ export default function ShiftsPanel({
                         db.sales,
                         expenses,
                         db.debtPayments ?? [],
+                        db.purchases ?? [],
                       );
                   const debtCash = isClosed
                     ? sh.debtCashCollected ?? 0
@@ -340,6 +343,9 @@ export default function ShiftsPanel({
                   const cashExp = isClosed
                     ? sh.cashExpenses ?? 0
                     : live!.cashExpenses;
+                  const cashPur = isClosed
+                    ? sh.cashPurchases ?? 0
+                    : live!.cashPurchases;
                   const expected = isClosed
                     ? sh.expectedCash ?? 0
                     : live!.expectedCash;
@@ -419,8 +425,13 @@ export default function ShiftsPanel({
                           </small>
                         )}
                       </td>
-                      <td className={cashExp > 0 ? "red" : ""}>
+                      <td className={cashExp > 0 || cashPur > 0 ? "red" : ""}>
                         {money(cashExp)}
+                        {cashPur > 0 && (
+                          <small className="block-note red">
+                            مشتريات درج: {money(cashPur)}
+                          </small>
+                        )}
                       </td>
                       <td>
                         <b>{money(expected)}</b>

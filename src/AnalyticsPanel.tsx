@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { TouchKeyboardButton } from "./TouchKeyboard";
 import {
   Search,
   Sparkles,
@@ -225,6 +226,7 @@ export default function AnalyticsPanel({ db }: Props) {
               value={itemQuery}
               onChange={(e) => setItemQuery(e.target.value)}
             />
+            <TouchKeyboardButton label="لوحة المفاتيح للبحث" />
           </label>
           <div className="analytics-chips">
             {filteredProducts.map((p) => (

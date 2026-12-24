@@ -229,11 +229,12 @@ function syncClosedShiftAfterDebtChange(
   expenses: Store["expenses"],
   debtPayments: DebtPayment[],
   meta: { user: string; reason: string; nowIso: string },
+  purchases?: Store["purchases"],
 ): Shift[] | undefined {
   if (!shiftId || !Array.isArray(shifts)) return shifts;
   return shifts.map((sh) => {
     if (sh.id !== shiftId || sh.status !== "closed") return sh;
-    const m = calcShiftMetrics(sh, sales, expenses ?? [], debtPayments);
+    const m = calcShiftMetrics(sh, sales, expenses ?? [], debtPayments, purchases ?? []);
     const prevActual = sh.actualCash ?? 0;
     const prevVar = sh.variance ?? calcVariance(prevActual, sh.expectedCash ?? 0);
     const newVar = calcVariance(prevActual, m.expectedCash);
@@ -497,6 +498,7 @@ export function editDebtPaymentInStore(
     store.expenses,
     nextPayments,
     { user: payload.user, reason: cleanReason, nowIso },
+    store.purchases,
   );
 
   return {
@@ -564,6 +566,7 @@ export function deleteDebtPaymentInStore(
     store.expenses,
     nextPayments,
     { user: payload.user, reason: cleanReason, nowIso },
+    store.purchases,
   );
 
   return {

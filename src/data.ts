@@ -184,6 +184,8 @@ export type PurchasePaymentRecord = {
   amount: number;
   method: "cash" | "card";
   note?: string;
+  fromDrawer?: boolean;
+  shiftId?: number;
 };
 export type PurchaseInvoice = {
   id: number;
@@ -226,6 +228,7 @@ export type Shift = {
   splitCardSales?: number;
   cashRefunds?: number;
   cashExpenses?: number;
+  cashPurchases?: number;
   debtCashCollected?: number;
   debtCardCollected?: number;
   salesCount?: number;
@@ -286,6 +289,8 @@ export type Store = {
   debtAuditLog?: DebtAuditEntry[];
   purchases?: PurchaseInvoice[];
   authAuditLog?: AuthAuditEntry[];
+  totalSalesCount?: number;
+  nextSaleId?: number;
   categories?: Category[];
   scaleConfig?: ScaleBarcodeConfig;
   name: string;

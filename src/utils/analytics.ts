@@ -1,6 +1,6 @@
 import type { Expense, Product, Sale } from "../data";
 import { round2, splitStock } from "./inventory";
-import { localDayISO, sumExpenses, todayISO } from "./expenses";
+import { isWholesalePurchaseExpense, localDayISO, sumExpenses, todayISO } from "./expenses";
 import { calcLineTotal, formatQty, isWeighted, milliToQty, qtyToMilli, roundQty } from "./weight";
 
 export type AnalyticsPeriod = "today" | "7d" | "30d";
@@ -305,6 +305,7 @@ export function calcSalesAverages(
 
   const windowSales = filterSalesInRange(sales, from, to);
   const windowExpenses = expenses.filter((e) => {
+    if (isWholesalePurchaseExpense(e)) return false;
     const d = localDayISO(e.date);
     return Boolean(d && d >= from && d <= to);
   });

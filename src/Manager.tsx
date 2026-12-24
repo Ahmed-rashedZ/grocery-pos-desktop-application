@@ -43,8 +43,15 @@ import {
   Users,
   ChevronDown,
   FileSpreadsheet,
+  RotateCcw,
 } from "lucide-react";
+import {
+  applyBoxPricingChange,
+  formatPriceInput,
+  inferManualPiecePriceFlag,
+} from "./utils/boxPricing";
 import ReportsPanel from "./ReportsPanel";
+import { TouchKeyboardButton } from "./TouchKeyboard";
 import CashiersSettings from "./CashiersSettings";
 import ImportWizard from "./ImportWizard";
 import {
@@ -134,6 +141,7 @@ type Draft = {
   price: string;
   boxCost: string;
   boxPrice: string;
+  isPieceSalePriceManuallyEdited: boolean;
   expiryDate: string;
   minStock: string;
   expiryAlertDays: string;
@@ -177,6 +185,10 @@ function makeDraft(p: Product): Draft {
     price: p.id || p.price ? String(p.price) : "",
     boxCost: hasBox && p.boxCost !== undefined ? String(p.boxCost) : "",
     boxPrice: hasBox && p.boxPrice !== undefined ? String(p.boxPrice) : "",
+    isPieceSalePriceManuallyEdited:
+      hasBox && p.boxSize && p.boxPrice
+        ? inferManualPiecePriceFlag(p.boxPrice, p.boxSize, p.price)
+        : false,
     expiryDate: p.expiryDate ?? "",
     minStock: p.minStock !== undefined ? String(p.minStock) : "",
     expiryAlertDays:
@@ -286,6 +298,8 @@ export default function Manager({
     [scanFlash, setScanFlash] = useState(false),
     [scaleDraft, setScaleDraft] = useState(() => getScaleConfig(db)),
     [sampleScaleCode, setSampleScaleCode] = useState("2010018002509"),
+    [archiveSales, setArchiveSales] = useState<{ items: Sale[]; total: number } | null>(null),
+    [archiveLoading, setArchiveLoading] = useState(false),
     [working, setWorking] = useState(false);
   const demoRestoreInput = useRef<HTMLInputElement>(null);
   const barcodeInputRef = useRef<HTMLInputElement>(null);
@@ -595,13 +609,48 @@ export default function Manager({
     return true;
   });
 
-  const sales = db.sales.filter(
+  const hasArchivedSales =
+    desktop && (db.totalSalesCount ?? db.sales.length) > db.sales.length;
+
+  useEffect(() => {
+    if (page !== 1 || !hasArchivedSales) {
+      setArchiveSales(null);
+      return;
+    }
+    let alive = true;
+    setArchiveLoading(true);
+    const id = window.setTimeout(async () => {
+      try {
+        const res = await api().query_sales({
+          from,
+          to,
+          query: q.trim(),
+          limit: 150,
+          offset: 0,
+        });
+        if (alive && res?.ok && Array.isArray(res.items)) {
+          setArchiveSales({ items: res.items, total: Number(res.total) || res.items.length });
+        }
+      } catch (err) {
+        console.error("query_sales failed:", err);
+      } finally {
+        if (alive) setArchiveLoading(false);
+      }
+    }, 180);
+    return () => {
+      alive = false;
+      clearTimeout(id);
+    };
+  }, [page, hasArchivedSales, from, to, q, db.totalSalesCount]);
+
+  const localSales = db.sales.filter(
     (s) =>
       (!from || day(s.date) >= from) &&
       (!to || day(s.date) <= to) &&
       (!report || !s.voided) &&
       invoice(s.id).includes(q),
   ),
+    sales = page === 1 && archiveSales ? archiveSales.items : localSales,
     filteredExpenses = filterExpenses(allExpenses, {
       from,
       to,
@@ -853,21 +902,120 @@ export default function Manager({
   function onBoxSizeChange(val: string) {
     const newSize = cleanPositiveInt(val) ?? 0;
     const currentTotal = cleanNonNegativeInt(draft.stock) ?? 0;
-    if (newSize > 1) {
-      const split = splitStock(currentTotal, newSize);
-      updateDraft({
-        boxSize: val,
-        boxes: String(split.boxes),
-        loose: String(split.loose),
-        stock: String(split.total),
-      });
-    } else {
-      updateDraft({
-        boxSize: val,
-        boxes: "0",
-        loose: String(currentTotal),
-      });
-    }
+    setDraft((prev) => {
+      const next: Draft = { ...prev, boxSize: val };
+      if (newSize > 1) {
+        const split = splitStock(currentTotal, newSize);
+        next.boxes = String(split.boxes);
+        next.loose = String(split.loose);
+        next.stock = String(split.total);
+      } else {
+        next.boxes = "0";
+        next.loose = String(currentTotal);
+      }
+      if (prev.useBox && newSize > 0) {
+        const priced = applyBoxPricingChange(
+          {
+            boxSize: cleanPositiveInt(prev.boxSize) ?? 0,
+            boxCost: cleanNonNegativeMoney(prev.boxCost) ?? 0,
+            boxPrice: cleanNonNegativeMoney(prev.boxPrice) ?? 0,
+            pieceCost: cleanNonNegativeMoney(prev.cost) ?? 0,
+            piecePrice: cleanNonNegativeMoney(prev.price) ?? 0,
+            isPieceSalePriceManuallyEdited: prev.isPieceSalePriceManuallyEdited,
+          },
+          { field: "boxSize", value: newSize },
+        );
+        if (priced.boxCost > 0) next.cost = formatPriceInput(priced.pieceCost);
+        if (!prev.isPieceSalePriceManuallyEdited && priced.boxPrice > 0) {
+          next.price = formatPriceInput(priced.piecePrice);
+        }
+      }
+      return next;
+    });
+  }
+
+  function onBoxCostInputChange(val: string) {
+    setDraft((prev) => {
+      const size = prev.useBox ? cleanPositiveInt(prev.boxSize) ?? 0 : 0;
+      if (size <= 0) return { ...prev, boxCost: val };
+      const parsed = val.trim() === "" ? 0 : cleanNonNegativeMoney(val) ?? 0;
+      const priced = applyBoxPricingChange(
+        {
+          boxSize: size,
+          boxCost: cleanNonNegativeMoney(prev.boxCost) ?? 0,
+          boxPrice: cleanNonNegativeMoney(prev.boxPrice) ?? 0,
+          pieceCost: cleanNonNegativeMoney(prev.cost) ?? 0,
+          piecePrice: cleanNonNegativeMoney(prev.price) ?? 0,
+          isPieceSalePriceManuallyEdited: prev.isPieceSalePriceManuallyEdited,
+        },
+        { field: "boxCost", value: parsed },
+      );
+      return {
+        ...prev,
+        boxCost: val,
+        cost: val.trim() === "" ? prev.cost : formatPriceInput(priced.pieceCost),
+      };
+    });
+  }
+
+  function onBoxPriceInputChange(val: string) {
+    setDraft((prev) => {
+      const size = prev.useBox ? cleanPositiveInt(prev.boxSize) ?? 0 : 0;
+      if (size <= 0) return { ...prev, boxPrice: val };
+      const parsed = val.trim() === "" ? 0 : cleanNonNegativeMoney(val) ?? 0;
+      const priced = applyBoxPricingChange(
+        {
+          boxSize: size,
+          boxCost: cleanNonNegativeMoney(prev.boxCost) ?? 0,
+          boxPrice: cleanNonNegativeMoney(prev.boxPrice) ?? 0,
+          pieceCost: cleanNonNegativeMoney(prev.cost) ?? 0,
+          piecePrice: cleanNonNegativeMoney(prev.price) ?? 0,
+          isPieceSalePriceManuallyEdited: prev.isPieceSalePriceManuallyEdited,
+        },
+        { field: "boxPrice", value: parsed },
+      );
+      return {
+        ...prev,
+        boxPrice: val,
+        ...(prev.isPieceSalePriceManuallyEdited || val.trim() === ""
+          ? {}
+          : { price: formatPriceInput(priced.piecePrice) }),
+      };
+    });
+  }
+
+  function onPieceSaleInputChange(val: string) {
+    setDraft((prev) => {
+      // Independent manual edit: NEVER modify boxPrice!
+      return {
+        ...prev,
+        price: val,
+        isPieceSalePriceManuallyEdited: prev.useBox ? true : prev.isPieceSalePriceManuallyEdited,
+      };
+    });
+  }
+
+  function resetPieceSaleFromBox() {
+    setDraft((prev) => {
+      const size = prev.useBox ? cleanPositiveInt(prev.boxSize) ?? 0 : 0;
+      const bPrice = cleanNonNegativeMoney(prev.boxPrice) ?? 0;
+      const priced = applyBoxPricingChange(
+        {
+          boxSize: size,
+          boxCost: cleanNonNegativeMoney(prev.boxCost) ?? 0,
+          boxPrice: bPrice,
+          pieceCost: cleanNonNegativeMoney(prev.cost) ?? 0,
+          piecePrice: cleanNonNegativeMoney(prev.price) ?? 0,
+          isPieceSalePriceManuallyEdited: prev.isPieceSalePriceManuallyEdited,
+        },
+        { field: "resetPieceSaleFromBox" },
+      );
+      return {
+        ...prev,
+        isPieceSalePriceManuallyEdited: false,
+        ...(size > 0 && bPrice > 0 ? { price: formatPriceInput(priced.piecePrice) } : {}),
+      };
+    });
   }
 
   function onBoxesOrLooseChange(nextBoxes: string, nextLoose: string) {
@@ -1787,6 +1935,7 @@ export default function Manager({
                       value={q}
                       onChange={(e) => search(e.target.value)}
                     />
+                    <TouchKeyboardButton label="لوحة المفاتيح للبحث" />
                   </label>
                 )}
                 {expensesPage && (
@@ -1846,6 +1995,15 @@ export default function Manager({
                     >
                       كل الفترات
                     </button>
+                    {page === 1 && hasArchivedSales && (
+                      <small className="archive-count-note">
+                        {archiveLoading
+                          ? "جاري البحث في الأرشيف..."
+                          : archiveSales
+                            ? `عرض ${archiveSales.items.length} من ${archiveSales.total.toLocaleString("en-US")} (إجمالي الأرشيف: ${(db.totalSalesCount ?? 0).toLocaleString("en-US")})`
+                            : `إجمالي الأرشيف: ${(db.totalSalesCount ?? 0).toLocaleString("en-US")} فاتورة`}
+                      </small>
+                    )}
                   </>
                 )}
                 {inventory &&
@@ -2956,9 +3114,37 @@ export default function Manager({
                         />
                       </label>
                       <label>
-                        {draftIsWeight
-                          ? "سعر بيع الكيلو (د.ل/كجم)"
-                          : "سعر بيع القطعة"}
+                        <div className="field-label-row">
+                          <span>
+                            {draftIsWeight
+                              ? "سعر بيع الكيلو (د.ل/كجم)"
+                              : "سعر بيع القطعة"}
+                            {!draftIsWeight &&
+                              draft.useBox &&
+                              draftBoxSize > 0 &&
+                              draft.isPieceSalePriceManuallyEdited && (
+                                <>
+                                  {" "}
+                                  <em className="piece-manual-tag">يدوي</em>
+                                </>
+                              )}
+                          </span>
+                          {!draftIsWeight &&
+                            draft.useBox &&
+                            draftBoxSize > 0 &&
+                            draft.isPieceSalePriceManuallyEdited &&
+                            (cleanNonNegativeMoney(draft.boxPrice) ?? 0) > 0 && (
+                              <button
+                                type="button"
+                                className="recalc-piece-btn"
+                                title="إعادة حساب سعر بيع القطعة = سعر بيع الصندوق ÷ عدد القطع"
+                                onClick={resetPieceSaleFromBox}
+                              >
+                                <RotateCcw size={12} />
+                                إعادة حساب من الصندوق
+                              </button>
+                            )}
+                        </div>
                         <input
                           type="number"
                           min="0.01"
@@ -2966,7 +3152,9 @@ export default function Manager({
                           required
                           value={draft.price}
                           onChange={(e) =>
-                            updateDraft({ price: e.target.value })
+                            draftIsWeight
+                              ? updateDraft({ price: e.target.value })
+                              : onPieceSaleInputChange(e.target.value)
                           }
                         />
                       </label>
@@ -3066,7 +3254,7 @@ export default function Manager({
                         )}
                         <div className="grid-2">
                           <label>
-                            سعر شراء الصندوق (اختياري)
+                            سعر شراء الصندوق
                             <input
                               type="number"
                               min="0"
@@ -3078,12 +3266,18 @@ export default function Manager({
                               }
                               value={draft.boxCost}
                               onChange={(e) =>
-                                updateDraft({ boxCost: e.target.value })
+                                onBoxCostInputChange(e.target.value)
                               }
                             />
+                            {draftBoxSize > 0 &&
+                              (cleanNonNegativeMoney(draft.boxCost) ?? 0) > 0 && (
+                                <small className="piece-derived-sub">
+                                  تكلفة القطعة تلقائياً: {money(draftCost)}
+                                </small>
+                              )}
                           </label>
                           <label>
-                            سعر بيع الصندوق (اختياري)
+                            سعر بيع الصندوق
                             <input
                               type="number"
                               min="0"
@@ -3095,9 +3289,17 @@ export default function Manager({
                               }
                               value={draft.boxPrice}
                               onChange={(e) =>
-                                updateDraft({ boxPrice: e.target.value })
+                                onBoxPriceInputChange(e.target.value)
                               }
                             />
+                            {draftBoxSize > 0 &&
+                              (cleanNonNegativeMoney(draft.boxPrice) ?? 0) > 0 && (
+                                <small className="piece-derived-sub">
+                                  {draft.isPieceSalePriceManuallyEdited
+                                    ? "سعر القطعة مضبوط يدوياً (مستقل)"
+                                    : `بيع القطعة المقترح: ${money(draftPrice)}`}
+                                </small>
+                              )}
                           </label>
                         </div>
                         {draftBoxSize >= 1 && (

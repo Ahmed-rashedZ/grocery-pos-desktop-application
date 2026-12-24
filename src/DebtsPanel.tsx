@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import { TouchKeyboardButton } from "./TouchKeyboard";
 import {
   BookUser,
   Plus,
@@ -474,6 +475,7 @@ export default function DebtsPanel({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+          <TouchKeyboardButton label="لوحة المفاتيح للبحث" />
         </label>
         {(
           [

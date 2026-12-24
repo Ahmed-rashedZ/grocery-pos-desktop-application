@@ -17,7 +17,14 @@ import {
   PackagePlus,
   Layers,
   AlertCircle,
+  RotateCcw,
 } from "lucide-react";
+import {
+  applyBoxPricingChange,
+  calcPieceFromBox,
+  formatPriceInput,
+  inferManualPiecePriceFlag,
+} from "./utils/boxPricing";
 import {
   Product,
   PurchaseInvoice,
@@ -33,6 +40,7 @@ import {
 } from "./data";
 import { calcMargin, getStoreThresholds, migrateStore } from "./utils/inventory";
 import { todayISO } from "./utils/expenses";
+import { TouchKeyboardButton } from "./TouchKeyboard";
 import {
   formatQty,
   isWeighted,
@@ -63,6 +71,8 @@ type Props = {
 type DraftLine = PurchaseItem & {
   costEntered: number;
   saleEntered: number;
+  unitSaleEntered: number;
+  isPieceSalePriceManuallyEdited: boolean;
 };
 
 type PayMode = "cash" | "credit" | "split";
@@ -92,12 +102,39 @@ function toDraftLine(
   qty: number,
   costEntered: number,
   saleEntered: number,
+  unitSaleOverride?: number,
+  manualPieceFlag?: boolean,
 ): DraftLine {
-  const built = buildPurchaseItem(p, mode, qty, costEntered, saleEntered);
+  const effectiveBoxSize =
+    !isWeighted(p) && mode === "box" && p.boxSize && p.boxSize > 1 ? p.boxSize : 0;
+  const resolvedUnitSale =
+    effectiveBoxSize > 1
+      ? unitSaleOverride !== undefined
+        ? round(Math.max(0, unitSaleOverride))
+        : manualPieceFlag
+          ? round(Math.max(0, p.price || 0))
+          : calcPieceFromBox(saleEntered, effectiveBoxSize) ?? 0
+      : round(Math.max(0, saleEntered));
+  const isManual =
+    effectiveBoxSize > 1
+      ? manualPieceFlag !== undefined
+        ? manualPieceFlag
+        : inferManualPiecePriceFlag(saleEntered, effectiveBoxSize, resolvedUnitSale)
+      : false;
+  const built = buildPurchaseItem(
+    p,
+    mode,
+    qty,
+    costEntered,
+    saleEntered,
+    effectiveBoxSize > 1 ? resolvedUnitSale : undefined,
+  );
   return {
     ...built,
     costEntered: round(Math.max(0, costEntered)),
     saleEntered: built.salePriceEntered ?? round(Math.max(0, saleEntered)),
+    unitSaleEntered: resolvedUnitSale,
+    isPieceSalePriceManuallyEdited: isManual,
   };
 }
 
@@ -122,7 +159,7 @@ export default function PurchasesPanel({
   const [payMethod, setPayMethod] = useState<"cash" | "card">("cash");
   const [splitCash, setSplitCash] = useState("");
   const [splitCard, setSplitCard] = useState("");
-  const [recordExpense, setRecordExpense] = useState(true);
+  const [fromDrawer, setFromDrawer] = useState(false);
   const [note, setNote] = useState("");
   const [extraOpen, setExtraOpen] = useState(false);
 
@@ -142,6 +179,9 @@ export default function PurchasesPanel({
   const [qpBoxSize, setQpBoxSize] = useState("12");
   const [qpCost, setQpCost] = useState("");
   const [qpPrice, setQpPrice] = useState("");
+  const [qpPieceCost, setQpPieceCost] = useState("");
+  const [qpPiecePrice, setQpPiecePrice] = useState("");
+  const [qpIsPieceSaleManual, setQpIsPieceSaleManual] = useState(false);
   const [qpMinStock, setQpMinStock] = useState("");
   const [qpExpiryDate, setQpExpiryDate] = useState("");
   const [qpExpiryDays, setQpExpiryDays] = useState("");
@@ -156,6 +196,7 @@ export default function PurchasesPanel({
   const [payingInv, setPayingInv] = useState<PurchaseInvoice | null>(null);
   const [supPayAmount, setSupPayAmount] = useState("");
   const [supPayMethod, setSupPayMethod] = useState<"cash" | "card">("cash");
+  const [supPayFromDrawer, setSupPayFromDrawer] = useState(false);
   const [supPayNote, setSupPayNote] = useState("");
 
   // Shared error / busy state + incomplete invoice save confirmation
@@ -403,7 +444,7 @@ export default function PurchasesPanel({
     setPayMethod("cash");
     setSplitCash("");
     setSplitCard("");
-    setRecordExpense(true);
+    setFromDrawer(false);
     setNote("");
     setExtraOpen(false);
     setItems([]);
@@ -453,12 +494,32 @@ export default function PurchasesPanel({
         it.salePriceEntered !== undefined ? it.salePriceEntered : fallbackSale,
       );
       if (p) {
-        return toDraftLine(p, it.mode, it.qtyEntered, costEntered, saleEntered);
+        const effBs =
+          !isWeighted(p) && it.mode === "box" && p.boxSize && p.boxSize > 1
+            ? p.boxSize
+            : 0;
+        const unitSaleVal =
+          it.unitSalePrice !== undefined ? it.unitSalePrice : p.price;
+        const isManual =
+          effBs > 1
+            ? inferManualPiecePriceFlag(saleEntered, effBs, unitSaleVal)
+            : false;
+        return toDraftLine(
+          p,
+          it.mode,
+          it.qtyEntered,
+          costEntered,
+          saleEntered,
+          effBs > 1 ? unitSaleVal : undefined,
+          isManual,
+        );
       }
       return {
         ...it,
         costEntered,
         saleEntered,
+        unitSaleEntered: round(it.unitSalePrice ?? saleEntered),
+        isPieceSalePriceManuallyEdited: false,
         salePriceEntered: saleEntered,
         expectedProfit: round((saleEntered - costEntered) * it.qtyEntered),
       };
@@ -481,7 +542,14 @@ export default function PurchasesPanel({
 
   function addOrIncrementProduct(
     p: Product,
-    opts?: { mode?: "piece" | "box" | "weight"; qty?: number; cost?: number; sale?: number },
+    opts?: {
+      mode?: "piece" | "box" | "weight";
+      qty?: number;
+      cost?: number;
+      sale?: number;
+      unitSale?: number;
+      manualPiece?: boolean;
+    },
   ) {
     setError("");
     const mode = opts?.mode ?? defaultModeFor(p);
@@ -499,7 +567,31 @@ export default function PurchasesPanel({
         (it) => it.productId === p.id && it.mode === effectiveMode,
       );
       if (idx === -1) {
-        return [toDraftLine(p, effectiveMode, qtyToAdd, costEntered, saleEntered), ...prev];
+        const effBs = effectiveMode === "box" && p.boxSize && p.boxSize > 1 ? p.boxSize : 0;
+        const initManual =
+          opts?.manualPiece !== undefined
+            ? opts.manualPiece
+            : effBs > 1 && opts?.sale === undefined
+              ? inferManualPiecePriceFlag(saleEntered, effBs, p.price)
+              : false;
+        const initUnitSale =
+          opts?.unitSale !== undefined
+            ? opts.unitSale
+            : initManual
+              ? p.price
+              : undefined;
+        return [
+          toDraftLine(
+            p,
+            effectiveMode,
+            qtyToAdd,
+            costEntered,
+            saleEntered,
+            initUnitSale,
+            initManual,
+          ),
+          ...prev,
+        ];
       }
       const existing = prev[idx];
       const nextQty =
@@ -509,7 +601,15 @@ export default function PurchasesPanel({
       const keepCost = opts?.cost !== undefined ? opts.cost : existing.costEntered;
       const keepSale = opts?.sale !== undefined ? opts.sale : existing.saleEntered;
       const next = prev.slice();
-      next[idx] = toDraftLine(p, effectiveMode, nextQty, keepCost, keepSale);
+      next[idx] = toDraftLine(
+        p,
+        effectiveMode,
+        nextQty,
+        keepCost,
+        keepSale,
+        existing.unitSaleEntered,
+        existing.isPieceSalePriceManuallyEdited,
+      );
       return next;
     });
 
@@ -542,6 +642,8 @@ export default function PurchasesPanel({
       qtyEntered?: number;
       costEntered?: number;
       saleEntered?: number;
+      unitSaleEntered?: number;
+      resetPieceSaleFromBox?: boolean;
       mode?: "piece" | "box" | "weight";
     },
   ) {
@@ -554,18 +656,87 @@ export default function PurchasesPanel({
         patch.qtyEntered !== undefined ? patch.qtyEntered : target.qtyEntered;
       if (!Number.isFinite(nextQty) || nextQty <= 0) return prev;
 
-      let nextCost =
-        patch.costEntered !== undefined ? patch.costEntered : target.costEntered;
-      let nextSale =
-        patch.saleEntered !== undefined ? patch.saleEntered : target.saleEntered;
-
       if (p && patch.mode && patch.mode !== target.mode) {
-        nextCost = defaultCostFor(p, nextMode);
-        nextSale = defaultSalePriceFor(p, nextMode);
+        const nextCost = defaultCostFor(p, nextMode);
+        const nextSale = defaultSalePriceFor(p, nextMode);
+        const effBs = nextMode === "box" && p.boxSize && p.boxSize > 1 ? p.boxSize : 0;
+        const initManual =
+          effBs > 1 ? inferManualPiecePriceFlag(nextSale, effBs, p.price) : false;
+        const next = prev.slice();
+        next[idx] = toDraftLine(
+          p,
+          nextMode,
+          nextQty,
+          nextCost,
+          nextSale,
+          initManual ? p.price : undefined,
+          initManual,
+        );
+        return next;
       }
 
-      if (!Number.isFinite(nextCost) || nextCost < 0) nextCost = 0;
-      if (!Number.isFinite(nextSale) || nextSale < 0) nextSale = 0;
+      const effBs =
+        p && !isWeighted(p) && nextMode === "box" && p.boxSize && p.boxSize > 1
+          ? p.boxSize
+          : 0;
+
+      if (p && effBs > 1) {
+        let state = {
+          boxSize: effBs,
+          boxCost: target.costEntered,
+          boxPrice: target.saleEntered,
+          pieceCost: target.unitCost,
+          piecePrice: target.unitSaleEntered,
+          isPieceSalePriceManuallyEdited: target.isPieceSalePriceManuallyEdited,
+        };
+        if (patch.costEntered !== undefined) {
+          state = applyBoxPricingChange(state, {
+            field: "boxCost",
+            value: patch.costEntered,
+          });
+        }
+        if (patch.saleEntered !== undefined) {
+          state = applyBoxPricingChange(state, {
+            field: "boxPrice",
+            value: patch.saleEntered,
+          });
+        }
+        if (patch.unitSaleEntered !== undefined) {
+          state = applyBoxPricingChange(state, {
+            field: "piecePrice",
+            value: patch.unitSaleEntered,
+          });
+        }
+        if (patch.resetPieceSaleFromBox) {
+          state = applyBoxPricingChange(state, {
+            field: "resetPieceSaleFromBox",
+          });
+        }
+        const next = prev.slice();
+        next[idx] = toDraftLine(
+          p,
+          nextMode,
+          nextQty,
+          state.boxCost,
+          state.boxPrice,
+          state.piecePrice,
+          state.isPieceSalePriceManuallyEdited,
+        );
+        return next;
+      }
+
+      const nextCost = Math.max(
+        0,
+        Number.isFinite(patch.costEntered ?? target.costEntered)
+          ? (patch.costEntered ?? target.costEntered)
+          : 0,
+      );
+      const nextSale = Math.max(
+        0,
+        Number.isFinite(patch.saleEntered ?? target.saleEntered)
+          ? (patch.saleEntered ?? target.saleEntered)
+          : 0,
+      );
 
       const next = prev.slice();
       if (p) {
@@ -582,6 +753,8 @@ export default function PurchasesPanel({
           lineTotal,
           costEntered: round(nextCost),
           saleEntered: round(nextSale),
+          unitSaleEntered: round(nextSale),
+          isPieceSalePriceManuallyEdited: false,
           salePriceEntered: round(nextSale),
           unitSalePrice: round(nextSale),
           expectedProfit,
@@ -616,12 +789,102 @@ export default function PurchasesPanel({
     setQpBoxSize("12");
     setQpCost("");
     setQpPrice("");
+    setQpPieceCost("");
+    setQpPiecePrice("");
+    setQpIsPieceSaleManual(false);
     setQpMinStock("");
     setQpExpiryDate("");
     setQpExpiryDays("");
     setQpError("");
     setQpScanFlash(false);
     setQpOpen(true);
+  }
+
+  function handleQpBoxSizeChange(val: string) {
+    setQpBoxSize(val);
+    const sz = Math.round(Number(val));
+    if (qpUnitKind !== "box" || !Number.isFinite(sz) || sz <= 0) return;
+    const priced = applyBoxPricingChange(
+      {
+        boxSize: Number(qpBoxSize) || 0,
+        boxCost: Number(qpCost) || 0,
+        boxPrice: Number(qpPrice) || 0,
+        pieceCost: Number(qpPieceCost) || 0,
+        piecePrice: Number(qpPiecePrice) || 0,
+        isPieceSalePriceManuallyEdited: qpIsPieceSaleManual,
+      },
+      { field: "boxSize", value: sz },
+    );
+    if (qpCost.trim() !== "") setQpPieceCost(formatPriceInput(priced.pieceCost));
+    if (!qpIsPieceSaleManual && qpPrice.trim() !== "") {
+      setQpPiecePrice(formatPriceInput(priced.piecePrice));
+    }
+  }
+
+  function handleQpCostChange(val: string) {
+    setQpCost(val);
+    if (qpUnitKind !== "box") return;
+    const sz = Math.round(Number(qpBoxSize));
+    if (!Number.isFinite(sz) || sz <= 0) return;
+    if (val.trim() === "") {
+      setQpPieceCost("");
+      return;
+    }
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < 0) return;
+    const priced = applyBoxPricingChange(
+      {
+        boxSize: sz,
+        boxCost: Number(qpCost) || 0,
+        boxPrice: Number(qpPrice) || 0,
+        pieceCost: Number(qpPieceCost) || 0,
+        piecePrice: Number(qpPiecePrice) || 0,
+        isPieceSalePriceManuallyEdited: qpIsPieceSaleManual,
+      },
+      { field: "boxCost", value: num },
+    );
+    setQpPieceCost(formatPriceInput(priced.pieceCost));
+  }
+
+  function handleQpPriceChange(val: string) {
+    setQpPrice(val);
+    if (qpUnitKind !== "box" || qpIsPieceSaleManual) return;
+    const sz = Math.round(Number(qpBoxSize));
+    if (!Number.isFinite(sz) || sz <= 0) return;
+    if (val.trim() === "") {
+      setQpPiecePrice("");
+      return;
+    }
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < 0) return;
+    const priced = applyBoxPricingChange(
+      {
+        boxSize: sz,
+        boxCost: Number(qpCost) || 0,
+        boxPrice: Number(qpPrice) || 0,
+        pieceCost: Number(qpPieceCost) || 0,
+        piecePrice: Number(qpPiecePrice) || 0,
+        isPieceSalePriceManuallyEdited: false,
+      },
+      { field: "boxPrice", value: num },
+    );
+    setQpPiecePrice(formatPriceInput(priced.piecePrice));
+  }
+
+  function handleQpPiecePriceChange(val: string) {
+    setQpPiecePrice(val);
+    setQpIsPieceSaleManual(true);
+    // Independent manual edit: NEVER modify qpPrice (box sale price)!
+  }
+
+  function handleQpResetPiecePrice() {
+    const sz = Math.round(Number(qpBoxSize));
+    const bPrice = Number(qpPrice);
+    setQpIsPieceSaleManual(false);
+    if (Number.isFinite(sz) && sz > 0 && Number.isFinite(bPrice) && bPrice >= 0 && qpPrice.trim() !== "") {
+      const derived = calcPieceFromBox(bPrice, sz);
+      setQpPiecePrice(derived !== null ? formatPriceInput(derived) : "");
+    }
   }
 
   const qpPreviewMargin = useMemo(() => {
@@ -632,6 +895,16 @@ export default function PurchasesPanel({
     }
     return calcMargin(Math.max(0, c), Math.max(0, pr));
   }, [qpCost, qpPrice]);
+
+  const qpPiecePreviewMargin = useMemo(() => {
+    if (qpUnitKind !== "box") return null;
+    const c = Number(qpPieceCost);
+    const pr = Number(qpPiecePrice);
+    if (!Number.isFinite(c) || !Number.isFinite(pr) || (c <= 0 && pr <= 0)) {
+      return null;
+    }
+    return calcMargin(Math.max(0, c), Math.max(0, pr));
+  }, [qpUnitKind, qpPieceCost, qpPiecePrice]);
 
   async function submitQuickProduct() {
     setQpError("");
@@ -653,15 +926,40 @@ export default function PurchasesPanel({
     ) {
       return setQpError("أدخل أسعاراً صحيحة (0 أو أكثر)");
     }
-    const unitCost = isBox && boxSizeNum ? round(costRaw / boxSizeNum) : round(costRaw);
-    const unitPrice = isBox && boxSizeNum ? round(priceRaw / boxSizeNum) : round(priceRaw);
+    const pieceCostRaw = isBox
+      ? qpPieceCost.trim() !== ""
+        ? Number(qpPieceCost)
+        : calcPieceFromBox(costRaw, boxSizeNum!) ?? 0
+      : costRaw;
+    const piecePriceRaw = isBox
+      ? qpPiecePrice.trim() !== ""
+        ? Number(qpPiecePrice)
+        : calcPieceFromBox(priceRaw, boxSizeNum!) ?? 0
+      : priceRaw;
+    if (
+      !Number.isFinite(pieceCostRaw) ||
+      pieceCostRaw < 0 ||
+      !Number.isFinite(piecePriceRaw) ||
+      piecePriceRaw < 0
+    ) {
+      return setQpError("أدخل أسعار قطعة صحيحة (0 أو أكثر)");
+    }
+
+    const unitCost = round(pieceCostRaw);
+    const unitPrice = round(piecePriceRaw);
 
     const payload = {
       name: cleanName,
       code: qpCode.trim(),
       cat: qpCat,
       unit: (isWeight ? "weight" : "piece") as "piece" | "weight",
-      ...(isBox && boxSizeNum ? { boxSize: boxSizeNum } : {}),
+      ...(isBox && boxSizeNum
+        ? {
+            boxSize: boxSizeNum,
+            boxCost: round(costRaw),
+            boxPrice: round(priceRaw),
+          }
+        : {}),
       cost: unitCost,
       price: unitPrice,
       ...(qpMinStock.trim() !== "" ? { minStock: Number(qpMinStock) } : {}),
@@ -701,6 +999,9 @@ export default function PurchasesPanel({
         qty: 1,
         cost: costRaw,
         sale: priceRaw,
+        ...(isBox
+          ? { unitSale: unitPrice, manualPiece: qpIsPieceSaleManual }
+          : {}),
       });
       setQpOpen(false);
       setSearchTerm("");
@@ -731,7 +1032,13 @@ export default function PurchasesPanel({
     }
 
     const cleanItems: PurchaseItem[] = items.map(
-      ({ costEntered: _c, saleEntered: _s, ...rest }) => rest,
+      ({
+        costEntered: _c,
+        saleEntered: _s,
+        unitSaleEntered: _u,
+        isPieceSalePriceManuallyEdited: _m,
+        ...rest
+      }) => rest,
     );
 
     if (!editingInv) {
@@ -823,7 +1130,7 @@ export default function PurchasesPanel({
           cardPaid: cardVal,
           paymentMode: payMode,
           paymentMethod: cardVal > 0 && cashVal === 0 ? ("card" as const) : ("cash" as const),
-          recordAsExpense: recordExpense,
+          fromDrawer: cashVal > 0 && fromDrawer,
           note: note.trim(),
         };
         if (desktop) {
@@ -863,7 +1170,7 @@ export default function PurchasesPanel({
         purchaseId: payingInv.id,
         amount: amt,
         method: supPayMethod,
-        recordAsExpense: true,
+        fromDrawer: supPayMethod === "cash" && supPayFromDrawer,
         note: supPayNote.trim(),
       };
       if (desktop) {
@@ -878,6 +1185,7 @@ export default function PurchasesPanel({
       }
       setPayingInv(null);
       setSupPayAmount("");
+      setSupPayFromDrawer(false);
       setSupPayNote("");
       notify("تم تسجيل سداد المورد بنجاح");
     } catch (err) {
@@ -1066,6 +1374,7 @@ export default function PurchasesPanel({
                             onClick={() => {
                               setPayingInv(inv);
                               setSupPayAmount(rem.toFixed(2));
+                              setSupPayFromDrawer(false);
                               setError("");
                             }}
                           >
@@ -1265,14 +1574,16 @@ export default function PurchasesPanel({
                               <CreditCard size={16} /> بطاقة
                             </button>
                           </div>
-                          <label className="check-row pv2-check">
-                            <input
-                              type="checkbox"
-                              checked={recordExpense}
-                              onChange={(e) => setRecordExpense(e.target.checked)}
-                            />
-                            تسجيل المبلغ تلقائياً في سجل المصروفات (مشتريات جملة)
-                          </label>
+                          {payMethod === "cash" && (
+                            <label className="check-row pv2-check">
+                              <input
+                                type="checkbox"
+                                checked={fromDrawer}
+                                onChange={(e) => setFromDrawer(e.target.checked)}
+                              />
+                              خروج المبلغ من درج الكاشير الحالي (يُخصم من الدرج فقط، لا من صافي الربح)
+                            </label>
+                          )}
                         </div>
                       )}
 
@@ -1333,14 +1644,16 @@ export default function PurchasesPanel({
                               </span>
                             )}
                           </div>
-                          <label className="check-row pv2-check">
-                            <input
-                              type="checkbox"
-                              checked={recordExpense}
-                              onChange={(e) => setRecordExpense(e.target.checked)}
-                            />
-                            تسجيل المدفوع تلقائياً في سجل المصروفات (مشتريات جملة)
-                          </label>
+                          {Number(splitCash || 0) > 0 && (
+                            <label className="check-row pv2-check">
+                              <input
+                                type="checkbox"
+                                checked={fromDrawer}
+                                onChange={(e) => setFromDrawer(e.target.checked)}
+                              />
+                              خروج جزء الكاش من درج الكاشير الحالي (يُخصم من الدرج فقط، لا من صافي الربح)
+                            </label>
+                          )}
                         </div>
                       )}
 
@@ -1460,6 +1773,7 @@ export default function PurchasesPanel({
                     <span className="purchase-scan-badge" title="امسح الباركود لإضافة الصنف">
                       <ScanBarcode size={18} />
                     </span>
+                    <TouchKeyboardButton targetRef={searchInputRef} label="لوحة المفاتيح للبحث" />
                   </div>
 
                   <button
@@ -1585,11 +1899,18 @@ export default function PurchasesPanel({
                         );
                         const canBox =
                           p && !isWeighted(p) && p.boxSize && p.boxSize > 1;
+                        const isBoxLine = Boolean(canBox && it.mode === "box");
                         const lineMargin = calcMargin(it.costEntered, it.saleEntered);
+                        const pieceMargin = isBoxLine
+                          ? calcMargin(it.unitCost, it.unitSaleEntered)
+                          : null;
                         const priceChanged =
                           p !== undefined &&
-                          Math.round(it.saleEntered * 100) !==
-                          Math.round(defaultSalePriceFor(p, it.mode) * 100);
+                          (Math.round(it.saleEntered * 100) !==
+                            Math.round(defaultSalePriceFor(p, it.mode) * 100) ||
+                            (isBoxLine &&
+                              Math.round(it.unitSaleEntered * 100) !==
+                                Math.round(p.price * 100)));
                         const costLabel =
                           it.mode === "box"
                             ? "شراء الصندوق"
@@ -1691,9 +2012,14 @@ export default function PurchasesPanel({
                                   }
                                 }}
                               />
+                              {isBoxLine && (
+                                <small className="piece-derived-sub">
+                                  القطعة: <b>{money(it.unitCost)}</b>
+                                </small>
+                              )}
                             </label>
 
-                            <label className="pv2-col-num">
+                            <div className="pv2-col-num">
                               <span>
                                 {saleLabel}{" "}
                                 {priceChanged && (
@@ -1716,7 +2042,50 @@ export default function PurchasesPanel({
                                   }
                                 }}
                               />
-                            </label>
+                              {isBoxLine && (
+                                <div className="pv2-piece-subbox">
+                                  <div className="pv2-piece-subrow">
+                                    <small className="piece-derived-sub">قطعة:</small>
+                                    <input
+                                      className={
+                                        it.isPieceSalePriceManuallyEdited
+                                          ? "is-manual"
+                                          : ""
+                                      }
+                                      type="number"
+                                      inputMode="decimal"
+                                      min="0"
+                                      step="0.01"
+                                      title="سعر بيع القطعة (مستقل عند التعديل اليدوي)"
+                                      value={it.unitSaleEntered}
+                                      onChange={(e) => {
+                                        const v = Number(e.target.value);
+                                        if (Number.isFinite(v) && v >= 0) {
+                                          updateDraftLine(idx, {
+                                            unitSaleEntered: v,
+                                          });
+                                        }
+                                      }}
+                                    />
+                                  </div>
+                                  {it.isPieceSalePriceManuallyEdited && (
+                                    <button
+                                      type="button"
+                                      className="recalc-piece-btn"
+                                      title="إعادة حساب سعر بيع القطعة من سعر بيع الصندوق"
+                                      onClick={() =>
+                                        updateDraftLine(idx, {
+                                          resetPieceSaleFromBox: true,
+                                        })
+                                      }
+                                    >
+                                      <RotateCcw size={11} />
+                                      إعادة حساب من الصندوق
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
 
                             <div className="pv2-col-margin">
                               <span
@@ -1729,7 +2098,7 @@ export default function PurchasesPanel({
                                       : "is-zero")
                                 }
                               >
-                                {lineMargin.percent.toFixed(1)}%
+                                <bdi dir="ltr">{lineMargin.percent.toFixed(1)}%</bdi>
                               </span>
                               <small
                                 className={
@@ -1739,6 +2108,16 @@ export default function PurchasesPanel({
                                 {lineMargin.profit >= 0 ? "+" : ""}
                                 {money(it.expectedProfit ?? 0)}
                               </small>
+                              {pieceMargin && (
+                                <small
+                                  className={
+                                    "piece-derived-sub " +
+                                    (pieceMargin.isLoss ? "red" : "")
+                                  }
+                                >
+                                  قطعة: <bdi dir="ltr">{pieceMargin.percent.toFixed(1)}%</bdi>
+                                </small>
+                              )}
                             </div>
 
                             <div className="pv2-col-total">
@@ -1962,67 +2341,182 @@ export default function PurchasesPanel({
               </div>
             </div>
 
-            {qpUnitKind === "box" && (
-              <label>
-                عدد القطع داخل الصندوق الواحد *
-                <input
-                  type="number"
-                  min="2"
-                  step="1"
-                  value={qpBoxSize}
-                  onChange={(e) => setQpBoxSize(e.target.value)}
-                />
-              </label>
-            )}
+            {qpUnitKind === "box" ? (
+              <div className="qp-box-pricing-card">
+                <label>
+                  عدد القطع داخل الصندوق الواحد *
+                  <input
+                    type="number"
+                    min="2"
+                    step="1"
+                    value={qpBoxSize}
+                    onChange={(e) => handleQpBoxSizeChange(e.target.value)}
+                  />
+                </label>
 
-            <div className="pv2-grid-2">
-              <label>
-                {qpUnitKind === "box"
-                  ? "سعر شراء الصندوق (اختياري)"
-                  : qpUnitKind === "weight"
-                    ? "سعر شراء الكيلو (اختياري)"
-                    : "سعر شراء القطعة (اختياري)"}
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  min="0"
-                  step="0.01"
-                  placeholder="0.00"
-                  value={qpCost}
-                  onChange={(e) => setQpCost(e.target.value)}
-                />
-              </label>
-              <label>
-                {qpUnitKind === "box"
-                  ? "سعر بيع الصندوق (اختياري)"
-                  : qpUnitKind === "weight"
-                    ? "سعر بيع الكيلو (اختياري)"
-                    : "سعر بيع القطعة (اختياري)"}
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  min="0"
-                  step="0.01"
-                  placeholder="0.00"
-                  value={qpPrice}
-                  onChange={(e) => setQpPrice(e.target.value)}
-                />
-              </label>
-            </div>
+                <div className="pv2-grid-2">
+                  <label>
+                    سعر شراء الصندوق
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="0.01"
+                      placeholder="0.00"
+                      value={qpCost}
+                      onChange={(e) => handleQpCostChange(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    سعر بيع الصندوق
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="0.01"
+                      placeholder="0.00"
+                      value={qpPrice}
+                      onChange={(e) => handleQpPriceChange(e.target.value)}
+                    />
+                  </label>
+                </div>
 
-            {qpPreviewMargin && (
-              <div
-                className={
-                  "status-banner " +
-                  (qpPreviewMargin.isLoss ? "is-error" : "is-ok")
-                }
-              >
-                هامش الربح التلقائي:{" "}
-                <b>
-                  {qpPreviewMargin.profit >= 0 ? "+" : ""}
-                  {money(qpPreviewMargin.profit)} ({qpPreviewMargin.percent.toFixed(1)}%)
-                </b>
+                <div className="pv2-grid-2">
+                  <label>
+                    سعر شراء القطعة (تلقائي من الصندوق)
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="0.01"
+                      placeholder="0.00"
+                      value={qpPieceCost}
+                      onChange={(e) => setQpPieceCost(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    <div className="field-label-row">
+                      <span>
+                        سعر بيع القطعة{" "}
+                        {qpIsPieceSaleManual && (
+                          <em className="piece-manual-tag">يدوي</em>
+                        )}
+                      </span>
+                      {qpIsPieceSaleManual && qpPrice.trim() !== "" && (
+                        <button
+                          type="button"
+                          className="recalc-piece-btn"
+                          onClick={handleQpResetPiecePrice}
+                        >
+                          <RotateCcw size={11} />
+                          إعادة حساب من الصندوق
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="0.01"
+                      placeholder="0.00"
+                      value={qpPiecePrice}
+                      onChange={(e) => handleQpPiecePriceChange(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                {(qpPreviewMargin || qpPiecePreviewMargin) && (
+                  <div className="qp-margins-row">
+                    {qpPreviewMargin && (
+                      <div
+                        className={
+                          "qp-margin-mini " +
+                          (qpPreviewMargin.isLoss
+                            ? "is-loss"
+                            : qpPreviewMargin.profit > 0
+                              ? "is-ok"
+                              : "")
+                        }
+                      >
+                        <span>هامش ربح الصندوق</span>
+                        <b>
+                          {qpPreviewMargin.profit >= 0 ? "+" : ""}
+                          {money(qpPreviewMargin.profit)} (
+                          {qpPreviewMargin.percent.toFixed(1)}%)
+                        </b>
+                      </div>
+                    )}
+                    {qpPiecePreviewMargin && (
+                      <div
+                        className={
+                          "qp-margin-mini " +
+                          (qpPiecePreviewMargin.isLoss
+                            ? "is-loss"
+                            : qpPiecePreviewMargin.profit > 0
+                              ? "is-ok"
+                              : "")
+                        }
+                      >
+                        <span>هامش ربح القطعة</span>
+                        <b>
+                          {qpPiecePreviewMargin.profit >= 0 ? "+" : ""}
+                          {money(qpPiecePreviewMargin.profit)} (
+                          {qpPiecePreviewMargin.percent.toFixed(1)}%)
+                        </b>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
+            ) : (
+              <>
+                <div className="pv2-grid-2">
+                  <label>
+                    {qpUnitKind === "weight"
+                      ? "سعر شراء الكيلو (اختياري)"
+                      : "سعر شراء القطعة (اختياري)"}
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="0.01"
+                      placeholder="0.00"
+                      value={qpCost}
+                      onChange={(e) => setQpCost(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    {qpUnitKind === "weight"
+                      ? "سعر بيع الكيلو (اختياري)"
+                      : "سعر بيع القطعة (اختياري)"}
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="0.01"
+                      placeholder="0.00"
+                      value={qpPrice}
+                      onChange={(e) => setQpPrice(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                {qpPreviewMargin && (
+                  <div
+                    className={
+                      "status-banner " +
+                      (qpPreviewMargin.isLoss ? "is-error" : "is-ok")
+                    }
+                  >
+                    هامش الربح التلقائي:{" "}
+                    <b>
+                      {qpPreviewMargin.profit >= 0 ? "+" : ""}
+                      {money(qpPreviewMargin.profit)} (
+                      {qpPreviewMargin.percent.toFixed(1)}%)
+                    </b>
+                  </div>
+                )}
+              </>
             )}
 
             <div className="pv2-grid-3">
@@ -2226,6 +2720,16 @@ export default function PurchasesPanel({
                 </select>
               </label>
             </div>
+            {supPayMethod === "cash" && (
+              <label className="check-row pv2-check">
+                <input
+                  type="checkbox"
+                  checked={supPayFromDrawer}
+                  onChange={(e) => setSupPayFromDrawer(e.target.checked)}
+                />
+                خروج المبلغ من درج الكاشير الحالي (لا يُخصم من صافي الربح)
+              </label>
+            )}
             <input
               placeholder="ملاحظة (اختياري)"
               value={supPayNote}

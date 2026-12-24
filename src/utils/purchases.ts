@@ -20,6 +20,7 @@ export function buildPurchaseItem(
   qtyEntered: number,
   costEntered: number,
   salePriceOverride?: number,
+  unitSalePriceOverride?: number,
 ): PurchaseItem {
   const weighted = isWeighted(product);
   const effectiveMode: "piece" | "box" | "weight" = weighted
@@ -44,7 +45,13 @@ export function buildPurchaseItem(
   const lineTotal = round2(qty * safeCost);
   const unitCost = totalUnits > 0 ? round2(lineTotal / totalUnits) : 0;
   const unitSalePrice =
-    boxSize > 1 ? round2(salePriceEntered / boxSize) : salePriceEntered;
+    boxSize > 1
+      ? unitSalePriceOverride !== undefined &&
+        Number.isFinite(unitSalePriceOverride) &&
+        unitSalePriceOverride >= 0
+        ? round2(unitSalePriceOverride)
+        : round2(salePriceEntered / boxSize)
+      : salePriceEntered;
   const boxSalePrice = boxSize > 1 ? salePriceEntered : undefined;
   const expectedProfit = round2((salePriceEntered - safeCost) * qty);
 
@@ -179,6 +186,8 @@ export function createQuickProductInStore(
     boxSize?: number;
     cost?: number;
     price?: number;
+    boxCost?: number;
+    boxPrice?: number;
     minStock?: number;
     expiryDate?: string;
     expiryAlertDays?: number;
@@ -215,8 +224,14 @@ export function createQuickProductInStore(
     ...(boxSize
       ? {
           boxSize,
-          boxCost: round2(cost * boxSize),
-          boxPrice: round2(price * boxSize),
+          boxCost:
+            payload.boxCost !== undefined && Number.isFinite(payload.boxCost) && payload.boxCost >= 0
+              ? round2(payload.boxCost)
+              : round2(cost * boxSize),
+          boxPrice:
+            payload.boxPrice !== undefined && Number.isFinite(payload.boxPrice) && payload.boxPrice >= 0
+              ? round2(payload.boxPrice)
+              : round2(price * boxSize),
         }
       : {}),
     ...(payload.minStock !== undefined &&
@@ -292,7 +307,9 @@ export function createPurchaseInStore(
     cardPaid?: number;
     paymentMode?: "cash" | "credit" | "split";
     paymentMethod: "cash" | "card";
-    recordAsExpense: boolean;
+    recordAsExpense?: boolean;
+    fromDrawer?: boolean;
+    shiftId?: number;
     note?: string;
     user: string;
     now?: Date;
@@ -336,6 +353,12 @@ export function createPurchaseInStore(
     payload.items.reduce((s, it) => s + (it.expectedProfit ?? 0), 0),
   );
 
+  const openShiftId =
+    typeof payload.shiftId === "number"
+      ? payload.shiftId
+      : (store.shifts ?? []).find((s) => s.status === "open")?.id;
+  const cashFromDrawer = Boolean(payload.fromDrawer && cashPaid > 0);
+
   const payments: NonNullable<PurchaseInvoice["payments"]> = [];
   if (cashPaid > 0) {
     payments.push({
@@ -343,7 +366,10 @@ export function createPurchaseInStore(
       user: payload.user,
       amount: cashPaid,
       method: "cash",
-      note: "دفعة كاش عند تسجيل فاتورة الشراء",
+      note: cashFromDrawer
+        ? "دفعة كاش من درج الكاشير عند تسجيل فاتورة الشراء"
+        : "دفعة كاش عند تسجيل فاتورة الشراء",
+      ...(cashFromDrawer ? { fromDrawer: true, ...(openShiftId != null ? { shiftId: openShiftId } : {}) } : {}),
     });
   }
   if (cardPaid > 0) {
@@ -376,7 +402,7 @@ export function createPurchaseInStore(
     paymentStatus: status,
     paymentMode: mode,
     paymentMethod: cardPaid > 0 && cashPaid === 0 ? "card" : "cash",
-    linkedExpense: payload.recordAsExpense && paid > 0,
+    linkedExpense: false,
     ...(payload.note?.trim() ? { note: payload.note.trim() } : {}),
     user: payload.user,
     createdAt: nowIso,
@@ -410,44 +436,9 @@ export function createPurchaseInStore(
     };
   });
 
-  let nextExpenses: Expense[] = store.expenses ?? [];
-  if (payload.recordAsExpense && paid > 0) {
-    const baseTs = Date.now();
-    if (cashPaid > 0) {
-      nextExpenses = [
-        {
-          id: baseTs,
-          title: `شراء جملة (كاش): ${supplierName} (${invNo})`,
-          amount: cashPaid,
-          category: "مشتريات جملة",
-          date: inv.date,
-          note: payload.note?.trim() || undefined,
-          user: payload.user,
-          createdAt: nowIso,
-          paymentMethod: "cash",
-          purchaseId: newId,
-        },
-        ...nextExpenses,
-      ];
-    }
-    if (cardPaid > 0) {
-      nextExpenses = [
-        {
-          id: baseTs + 1,
-          title: `شراء جملة (بطاقة): ${supplierName} (${invNo})`,
-          amount: cardPaid,
-          category: "مشتريات جملة",
-          date: inv.date,
-          note: payload.note?.trim() || undefined,
-          user: payload.user,
-          createdAt: nowIso,
-          paymentMethod: "card",
-          purchaseId: newId,
-        },
-        ...nextExpenses,
-      ];
-    }
-  }
+  // Wholesale purchases are inventory/asset acquisitions, NOT operating expenses.
+  // Cost of goods sold is already deducted from profit when each item is sold.
+  const nextExpenses: Expense[] = store.expenses ?? [];
 
   return {
     ok: true,
@@ -580,7 +571,9 @@ export function payPurchaseSupplierInStore(
     purchaseId: number;
     amount: number;
     method: "cash" | "card";
-    recordAsExpense: boolean;
+    recordAsExpense?: boolean;
+    fromDrawer?: boolean;
+    shiftId?: number;
     note?: string;
     user: string;
     now?: Date;
@@ -600,6 +593,11 @@ export function payPurchaseSupplierInStore(
   const now = payload.now ?? new Date();
   const nowIso = now.toISOString();
   const nextPaid = round2((target.paid ?? 0) + amt);
+  const openShiftId =
+    typeof payload.shiftId === "number"
+      ? payload.shiftId
+      : (store.shifts ?? []).find((s) => s.status === "open")?.id;
+  const cashFromDrawer = Boolean(payload.fromDrawer && payload.method === "cash");
   const updated: PurchaseInvoice = {
     ...target,
     paid: nextPaid,
@@ -613,28 +611,15 @@ export function payPurchaseSupplierInStore(
         user: payload.user,
         amount: round2(amt),
         method: payload.method,
-        note: payload.note?.trim() || "سداد للمورد",
+        note:
+          payload.note?.trim() ||
+          (cashFromDrawer ? "سداد للمورد من درج الكاشير" : "سداد للمورد"),
+        ...(cashFromDrawer ? { fromDrawer: true, ...(openShiftId != null ? { shiftId: openShiftId } : {}) } : {}),
       },
     ],
   };
-  let nextExpenses: Expense[] = store.expenses ?? [];
-  if (payload.recordAsExpense) {
-    nextExpenses = [
-      {
-        id: Date.now(),
-        title: `سداد مورد: ${target.supplierName} (${target.invoiceNo})`,
-        amount: round2(amt),
-        category: "مشتريات جملة",
-        date: todayISO(now),
-        note: payload.note?.trim() || undefined,
-        user: payload.user,
-        createdAt: nowIso,
-        paymentMethod: payload.method,
-        purchaseId: target.id,
-      },
-      ...nextExpenses,
-    ];
-  }
+  // Wholesale supplier payments affect cash/liquidity only, never operating profit.
+  const nextExpenses: Expense[] = store.expenses ?? [];
   return {
     ok: true,
     invoice: updated,

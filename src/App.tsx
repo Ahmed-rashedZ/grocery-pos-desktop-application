@@ -92,6 +92,7 @@ import {
   roundQty,
 } from "./utils/weight";
 import Manager from "./Manager";
+import TouchKeyboard, { TouchKeyboardButton } from "./TouchKeyboard";
 import { NivoMark, NivoWordmark } from "./NivoLogo";
 import {
   SHIFT_TYPE_LABELS,
@@ -213,7 +214,7 @@ export default function App() {
     [receipt, view] = useState<Sale | null>(null);
   const [cart, setCart] = useState<Cart>(initialCart),
     [heldList, setHeldList] = useState<HeldInvoice[]>(loadHeld),
-    [cat, filter] = useState(0),
+    [cat, filter] = useState(QUICK_CAT),
     [q, search] = useState(""),
     [list, toggle] = useState(false),
     [discount, off] = useState(0),
@@ -314,6 +315,7 @@ export default function App() {
         db.sales,
         db.expenses ?? [],
         db.debtPayments ?? [],
+        db.purchases ?? [],
       )
       : null,
     debtSummaries = getCustomerDebtSummaries(
@@ -422,7 +424,6 @@ export default function App() {
       setLoginAccounts([
         { type: "admin", id: "admin", name: "أدمن" },
         ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
-        { type: "legacy_cashier", id: "cashier", name: "كاشير (عام)" },
       ]);
     }
     return () => clearInterval(id);
@@ -449,15 +450,15 @@ export default function App() {
       return;
     }
     const extras = loadDemoCashiers().filter((c) => c.enabled);
-    const list = [
-      { type: "admin", id: "admin", name: "أدمن" },
-      ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
-      {
-        type: "legacy_cashier",
-        id: "cashier",
-        name: extras.length ? "كاشير (عام)" : "كاشير",
-      },
-    ];
+    const list = extras.length
+      ? [
+          { type: "admin", id: "admin", name: "أدمن" },
+          ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
+        ]
+      : [
+          { type: "admin", id: "admin", name: "أدمن" },
+          { type: "legacy_cashier", id: "cashier", name: "كاشير" },
+        ];
     setLoginAccounts(list);
     if (!keepSelection) setSelectedAccountKey(`${list[0].type}:${list[0].id}`);
   }
@@ -1197,8 +1198,11 @@ export default function App() {
         }
         initPaid = round(parsed);
       }
+      const nextSaleId =
+        db.nextSaleId ??
+        db.sales.reduce((m, x) => Math.max(m, x.id), 0) + 1;
       const creditSale: Sale = {
-        id: db.sales.length + 1,
+        id: nextSaleId,
         user,
         date: new Date().toISOString(),
         items,
@@ -1276,8 +1280,11 @@ export default function App() {
       return;
     }
 
+    const nextSaleId =
+      db.nextSaleId ??
+      db.sales.reduce((m, x) => Math.max(m, x.id), 0) + 1;
     const s: Sale = {
-      id: db.sales.length + 1,
+      id: nextSaleId,
       user,
       date: new Date().toISOString(),
       items,
@@ -1447,7 +1454,7 @@ export default function App() {
     go(i);
     show("");
     search("");
-    filter(0);
+    filter(QUICK_CAT);
   };
   return (
     <>
@@ -2099,6 +2106,7 @@ export default function App() {
                     <kbd>F2</kbd>
                   )}
                   <ScanBarcode size={25} />
+                  <TouchKeyboardButton targetRef={input} label="لوحة المفاتيح للبحث" />
                 </label>
                 <button
                   type="button"
@@ -2329,6 +2337,8 @@ export default function App() {
                   </p>
                 ) : (
                   <select
+                    dir="rtl"
+                    className="login-account-select"
                     value={selectedAccountKey}
                     onChange={(e) => setSelectedAccountKey(e.target.value)}
                   >
@@ -2705,6 +2715,14 @@ export default function App() {
                           <b className={activeShiftMetrics.cashExpenses > 0 ? "red" : ""}>
                             {money(activeShiftMetrics.cashExpenses)}
                           </b>
+                          {activeShiftMetrics.cashPurchases > 0 && (
+                            <small>
+                              + مشتريات من الدرج:{" "}
+                              <b className="red">
+                                {money(activeShiftMetrics.cashPurchases)}
+                              </b>
+                            </small>
+                          )}
                         </div>
                       </div>
 
@@ -2723,7 +2741,11 @@ export default function App() {
                           {activeShiftMetrics.debtCashCollected > 0
                             ? ` + تحصيل ${money(activeShiftMetrics.debtCashCollected)}`
                             : ""}{" "}
-                          − {money(activeShiftMetrics.cashExpenses)})
+                          − {money(activeShiftMetrics.cashExpenses)}
+                          {activeShiftMetrics.cashPurchases > 0
+                            ? ` − مشتريات ${money(activeShiftMetrics.cashPurchases)}`
+                            : ""}
+                          )
                         </small>
                       </div>
 
@@ -3476,6 +3498,7 @@ export default function App() {
                         }
                       }}
                     />
+                    <TouchKeyboardButton label="لوحة المفاتيح للبحث عن الترجيع" />
                     {returnQuery && (
                       <button
                         type="button"
@@ -3834,6 +3857,7 @@ export default function App() {
         </div>
       )}
       {msg && <div className="toast">{msg}</div>}
+      <TouchKeyboard />
     </>
   );
 }

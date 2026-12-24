@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -97,7 +98,7 @@ def digest(pin, salt):
 
 
 def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
 def _round_qty(v):
@@ -129,10 +130,23 @@ class StoreAPI:
         self._pending_restore = None
         self._last_error = ''
         with closing(sqlite3.connect(path)) as db, db:
+            try:
+                db.execute('PRAGMA journal_mode=WAL')
+                db.execute('PRAGMA synchronous=NORMAL')
+            except Exception:
+                pass
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS users(role TEXT PRIMARY KEY, salt BLOB, token BLOB);
                 CREATE TABLE IF NOT EXISTS store(id INTEGER PRIMARY KEY, revision INTEGER, data TEXT);
-                CREATE TABLE IF NOT EXISTS sales(id INTEGER PRIMARY KEY, data TEXT);
+                CREATE TABLE IF NOT EXISTS sales(
+                    id INTEGER PRIMARY KEY,
+                    data TEXT,
+                    date_day TEXT,
+                    shift_id INTEGER,
+                    customer_id INTEGER,
+                    method TEXT,
+                    voided INTEGER DEFAULT 0
+                );
                 CREATE TABLE IF NOT EXISTS cashiers(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT UNIQUE NOT NULL,
@@ -144,6 +158,7 @@ class StoreAPI:
                 );
                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
             ''')
+            self._ensure_sales_schema(db)
             empty = dict(
                 products=[],
                 moves=[],
@@ -262,11 +277,14 @@ class StoreAPI:
                 {'type': 'cashier', 'id': r[0], 'name': r[1]}
                 for r in rows
             ]
-            legacy_label = f'{CASHIER} (عام)' if named else CASHIER
+            if named:
+                return [
+                    {'type': 'admin', 'id': 'admin', 'name': ADMIN},
+                    *named,
+                ]
             return [
                 {'type': 'admin', 'id': 'admin', 'name': ADMIN},
-                *named,
-                {'type': 'legacy_cashier', 'id': 'cashier', 'name': legacy_label},
+                {'type': 'legacy_cashier', 'id': 'cashier', 'name': CASHIER},
             ]
 
     def _read_cashiers(self, db):
@@ -405,11 +423,168 @@ class StoreAPI:
                     db.execute('INSERT OR REPLACE INTO users VALUES(?,?,?)', (CASHIER, salt, digest(c, salt)))
             return {'ok': True}
 
-    def _read(self, db):
+    def _sale_index_tuple(self, sale):
+        d = str(sale.get('date') or '')[:10]
+        if len(d) != 10 or d[4:5] != '-' or d[7:8] != '-':
+            d = ''
+        sid = sale.get('shiftId')
+        shift_id = int(sid) if isinstance(sid, int) and not isinstance(sid, bool) else None
+        cid = sale.get('customerId')
+        customer_id = int(cid) if isinstance(cid, int) and not isinstance(cid, bool) else None
+        method = str(sale.get('method') or '')
+        voided = 1 if sale.get('voided') else 0
+        return d, shift_id, customer_id, method, voided
+
+    def _ensure_sales_schema(self, db):
+        cols = {r[1] for r in db.execute('PRAGMA table_info(sales)').fetchall()}
+        for name, ctype in (
+            ('date_day', 'TEXT'),
+            ('shift_id', 'INTEGER'),
+            ('customer_id', 'INTEGER'),
+            ('method', 'TEXT'),
+            ('voided', 'INTEGER DEFAULT 0'),
+        ):
+            if name not in cols:
+                db.execute(f'ALTER TABLE sales ADD COLUMN {name} {ctype}')
+        db.executescript('''
+            CREATE INDEX IF NOT EXISTS idx_sales_day ON sales(date_day);
+            CREATE INDEX IF NOT EXISTS idx_sales_shift ON sales(shift_id);
+            CREATE INDEX IF NOT EXISTS idx_sales_customer ON sales(customer_id);
+            CREATE INDEX IF NOT EXISTS idx_sales_method_voided ON sales(method, voided);
+        ''')
+        # Backfill only legacy rows that lack indexed date_day
+        pending = db.execute('SELECT id, data FROM sales WHERE date_day IS NULL').fetchall()
+        if pending:
+            updates = []
+            for row_id, raw in pending:
+                try:
+                    s = json.loads(raw)
+                    d, sh_id, c_id, mth, v = self._sale_index_tuple(s)
+                except Exception:
+                    d, sh_id, c_id, mth, v = '', None, None, '', 0
+                updates.append((d, sh_id, c_id, mth, v, row_id))
+            db.executemany(
+                'UPDATE sales SET date_day=?, shift_id=?, customer_id=?, method=?, voided=? WHERE id=?',
+                updates,
+            )
+
+    def _insert_sale_row(self, db, sale):
+        d, sh_id, c_id, mth, v = self._sale_index_tuple(sale)
+        db.execute(
+            'INSERT INTO sales(id, data, date_day, shift_id, customer_id, method, voided) VALUES (?,?,?,?,?,?,?)',
+            (sale['id'], json.dumps(sale, ensure_ascii=False), d, sh_id, c_id, mth, v),
+        )
+
+    def _update_sale_row(self, db, sale):
+        d, sh_id, c_id, mth, v = self._sale_index_tuple(sale)
+        db.execute(
+            'UPDATE sales SET data=?, date_day=?, shift_id=?, customer_id=?, method=?, voided=? WHERE id=?',
+            (json.dumps(sale, ensure_ascii=False), d, sh_id, c_id, mth, v, sale['id']),
+        )
+
+    def _sales_stats(self, db):
+        row = db.execute('SELECT COUNT(*), COALESCE(MAX(id), 0) FROM sales').fetchone()
+        return int(row[0] or 0), int(row[1] or 0) + 1
+
+    def _load_hot_sales(self, db, state):
+        from datetime import timedelta
+        cutoff_day = (datetime.now() - timedelta(days=35)).strftime('%Y-%m-%d')
+        open_shift_ids = [
+            int(sh['id'])
+            for sh in state.get('shifts', [])
+            if isinstance(sh, dict) and sh.get('status') == 'open' and isinstance(sh.get('id'), int)
+        ]
+        # Hot working set: recent 35 days + latest 300 invoices + open shifts + active credit sales.
+        # Keeps memory & IPC tiny even with 400,000+ historical invoices in SQLite.
+        seen = {}
+        for row_id, raw in db.execute(
+            'SELECT id, data FROM sales WHERE date_day >= ?', (cutoff_day,)
+        ):
+            seen[row_id] = raw
+        for row_id, raw in db.execute(
+            'SELECT id, data FROM sales ORDER BY id DESC LIMIT 300'
+        ):
+            if row_id not in seen:
+                seen[row_id] = raw
+        for row_id, raw in db.execute(
+            "SELECT id, data FROM sales WHERE method = 'آجل' AND voided = 0"
+        ):
+            if row_id not in seen:
+                seen[row_id] = raw
+        if open_shift_ids:
+            placeholders = ','.join('?' for _ in open_shift_ids)
+            for row_id, raw in db.execute(
+                f'SELECT id, data FROM sales WHERE shift_id IN ({placeholders})',
+                tuple(open_shift_ids),
+            ):
+                if row_id not in seen:
+                    seen[row_id] = raw
+        sales = [json.loads(seen[k]) for k in sorted(seen.keys(), reverse=True)]
+        total_cnt, next_id = self._sales_stats(db)
+        state['totalSalesCount'] = total_cnt
+        state['nextSaleId'] = next_id
+        return sales
+
+    def _strip_meta(self, state):
+        return {k: v for k, v in state.items() if k not in ('sales', 'totalSalesCount', 'nextSaleId')}
+
+    def _read(self, db, all_sales=False):
         revision, data = db.execute('SELECT revision,data FROM store WHERE id=1').fetchone()
         state = json.loads(data)
-        state['sales'] = [json.loads(row[0]) for row in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+        if all_sales:
+            state['sales'] = [json.loads(row[0]) for row in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+            total_cnt, next_id = self._sales_stats(db)
+            state['totalSalesCount'] = total_cnt
+            state['nextSaleId'] = next_id
+        else:
+            state['sales'] = self._load_hot_sales(db, state)
         return revision, state
+
+    def query_sales(self, params=None):
+        """Indexed SQLite pagination/search across all historical invoices (supports 400k+ rows)."""
+        if not self._role:
+            return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+        p = params if isinstance(params, dict) else {}
+        date_from = str(p.get('from') or '').strip()
+        date_to = str(p.get('to') or '').strip()
+        query_txt = str(p.get('query') or '').strip().lstrip('#')
+        shift_id = p.get('shiftId')
+        customer_id = p.get('customerId')
+        try:
+            limit = max(1, min(500, int(p.get('limit') or 100)))
+            offset = max(0, int(p.get('offset') or 0))
+        except Exception:
+            limit, offset = 100, 0
+        clauses = []
+        args = []
+        if date_from:
+            clauses.append('date_day >= ?')
+            args.append(date_from)
+        if date_to:
+            clauses.append('date_day <= ?')
+            args.append(date_to)
+        if isinstance(shift_id, int) and not isinstance(shift_id, bool):
+            clauses.append('shift_id = ?')
+            args.append(shift_id)
+        if isinstance(customer_id, int) and not isinstance(customer_id, bool):
+            clauses.append('customer_id = ?')
+            args.append(customer_id)
+        if query_txt:
+            if query_txt.isdigit():
+                clauses.append('id = ?')
+                args.append(int(query_txt))
+            else:
+                clauses.append('data LIKE ?')
+                args.append(f'%{query_txt}%')
+        where_sql = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        with closing(sqlite3.connect(self._path)) as db:
+            total = int(db.execute(f'SELECT COUNT(*) FROM sales{where_sql}', tuple(args)).fetchone()[0] or 0)
+            rows = db.execute(
+                f'SELECT data FROM sales{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?',
+                tuple(args) + (limit, offset),
+            ).fetchall()
+            items = [json.loads(r[0]) for r in rows]
+        return {'ok': True, 'items': items, 'total': total}
 
     def login(self, role, pin):
         with self._lock, closing(sqlite3.connect(self._path)) as db:
@@ -475,7 +650,8 @@ class StoreAPI:
         return self._last_error
 
     def _sale(self, old, sale):
-        if sale['id'] != len(old['sales']) + 1:
+        expected_id = old.get('nextSaleId', len(old['sales']) + 1)
+        if sale['id'] != expected_id:
             self._last_error = 'رقم الفاتورة غير متطابق مع السجل — أعد تحميل البيانات'
             return False
         if sale['user'] != self._role:
@@ -563,7 +739,7 @@ class StoreAPI:
         old['sales'].insert(0, sale)
         return True
 
-    def _calc_shift_metrics(self, shift, sales, expenses, debt_payments=None):
+    def _calc_shift_metrics(self, shift, sales, expenses, debt_payments=None, purchases=None):
         def _cents(v):
             return round(float(v) * 100)
 
@@ -624,6 +800,8 @@ class StoreAPI:
 
         exp_c = 0
         for e in expenses or []:
+            if e.get('purchaseId') is not None or e.get('category') == 'مشتريات جملة':
+                continue
             if 'shiftId' in e and e['shiftId'] is not None:
                 match = e['shiftId'] == shift['id']
             else:
@@ -635,6 +813,21 @@ class StoreAPI:
             amt = float(e.get('amount', 0) or 0)
             if amt > 0:
                 exp_c += _cents(amt)
+
+        pur_cash_c = 0
+        for inv in purchases or []:
+            for pp in inv.get('payments') or []:
+                if not pp.get('fromDrawer') or pp.get('method') != 'cash':
+                    continue
+                if 'shiftId' in pp and pp['shiftId'] is not None:
+                    match = pp['shiftId'] == shift['id']
+                else:
+                    match = bool(pp.get('date')) and _in_window(pp.get('date'))
+                if not match:
+                    continue
+                amt = float(pp.get('amount', 0) or 0)
+                if amt > 0:
+                    pur_cash_c += _cents(amt)
 
         debt_cash_c = 0
         debt_card_c = 0
@@ -654,7 +847,7 @@ class StoreAPI:
                 debt_card_c += _cents(amt)
 
         open_c = _cents(shift.get('openingCash', 0) or 0)
-        expected_c = open_c + cash_c + debt_cash_c - exp_c
+        expected_c = open_c + cash_c + debt_cash_c - exp_c - pur_cash_c
         return {
             'salesCount': sales_count,
             'cashSales': cash_c / 100,
@@ -663,6 +856,7 @@ class StoreAPI:
             'splitCardSales': split_card_c / 100,
             'cashRefunds': refund_cash_c / 100,
             'cashExpenses': exp_c / 100,
+            'cashPurchases': pur_cash_c / 100,
             'debtCashCollected': debt_cash_c / 100,
             'debtCardCollected': debt_card_c / 100,
             'expectedCash': expected_c / 100,
@@ -817,6 +1011,7 @@ class StoreAPI:
                     state['sales'],
                     state.get('expenses', []),
                     state.get('debtPayments', []),
+                    state.get('purchases', []),
                 )
                 actual_val = round(float(actual) * 100) / 100
                 variance_val = round((actual_val - m['expectedCash']) * 100) / 100
@@ -1025,7 +1220,7 @@ class StoreAPI:
                     new_paid = (paid_c + take_c) / 100
                     s['creditPaid'] = new_paid
                     s['paid'] = new_paid
-                    db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), s['id']))
+                    self._update_sale_row(db, s)
                     allocations.append({'saleId': s['id'], 'amount': take_c / 100})
                     left_c -= take_c
 
@@ -1045,11 +1240,11 @@ class StoreAPI:
                 if note:
                     payment['note'] = note
                 state['debtPayments'] = [payment] + list(state.get('debtPayments', []))
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
-                state['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                state['sales'] = self._load_hot_sales(db, state)
                 return {'ok': True, 'state': state, 'payment': payment}
             except Exception as exc:
                 try:
@@ -1073,6 +1268,7 @@ class StoreAPI:
             state['sales'],
             state.get('expenses', []),
             state.get('debtPayments', []),
+            state.get('purchases', []),
         )
         sh.update(m)
         new_var = round((prev_actual - m['expectedCash']) * 100) / 100
@@ -1174,12 +1370,12 @@ class StoreAPI:
                         audit_entry['shiftId'] = shift_id
                     old['debtAuditLog'] = [audit_entry] + list(old.get('debtAuditLog', []))
 
-                db.execute('INSERT INTO sales VALUES (?,?)', (saved_sale['id'], json.dumps(saved_sale, ensure_ascii=False)))
-                data = {k: v for k, v in old.items() if k != 'sales'}
+                self._insert_sale_row(db, saved_sale)
+                data = self._strip_meta(old)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
-                old['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                old['sales'] = self._load_hot_sales(db, old)
                 return {'ok': True, 'state': old, 'sale': saved_sale, 'payment': payment}
             except Exception as exc:
                 try:
@@ -1268,7 +1464,7 @@ class StoreAPI:
 
                 for sid in touched_ids:
                     s = sales_by_id[sid]
-                    db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), sid))
+                    self._update_sale_row(db, s)
 
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                 prev_amount = float(target.get('amount', 0) or 0)
@@ -1310,11 +1506,11 @@ class StoreAPI:
 
                 self._sync_closed_shift_after_debt_change(state, target.get('shiftId'), reason, now_iso)
 
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
-                state['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                state['sales'] = self._load_hot_sales(db, state)
                 return {'ok': True, 'state': state, 'payment': target}
             except Exception as exc:
                 try:
@@ -1358,7 +1554,7 @@ class StoreAPI:
                     s['creditPaid'] = nv
                     s['paid'] = nv
                     touched_ids.add(s['id'])
-                    db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), s['id']))
+                    self._update_sale_row(db, s)
 
                 state['debtPayments'] = [p for p in payments if p.get('id') != payment_id]
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
@@ -1380,11 +1576,11 @@ class StoreAPI:
 
                 self._sync_closed_shift_after_debt_change(state, target.get('shiftId'), reason, now_iso)
 
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
-                state['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                state['sales'] = self._load_hot_sales(db, state)
                 return {'ok': True, 'state': state}
             except Exception as exc:
                 try:
@@ -1557,12 +1753,12 @@ class StoreAPI:
                     'reason': f'ترجيع فاتورة {inv_tag} ({reason})',
                 })
 
-                db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(sale, ensure_ascii=False), sale_id))
-                data = {k: v for k, v in state.items() if k != 'sales'}
+                self._update_sale_row(db, sale)
+                data = self._strip_meta(state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
-                state['sales'] = [json.loads(r[0]) for r in db.execute('SELECT data FROM sales ORDER BY id DESC')]
+                state['sales'] = self._load_hot_sales(db, state)
                 return {
                     'ok': True,
                     'state': state,
@@ -1606,11 +1802,11 @@ class StoreAPI:
                     # Ignore client-injected default keys missing from SQLite (e.g. migrateStore
                     # adding categories/scaleConfig) and server-managed authAuditLog so valid
                     # sales never fail state != old while any real field tamper stays blocked.
-                    client_default_keys = {'categories', 'scaleConfig'}
+                    client_default_keys = {'categories', 'scaleConfig', 'totalSalesCount', 'nextSaleId'}
                     all_keys = set(old.keys()) | set(state.keys())
                     bad_keys = []
                     for k in all_keys:
-                        if k == 'authAuditLog':
+                        if k in ('authAuditLog', 'totalSalesCount', 'nextSaleId'):
                             continue
                         if k in client_default_keys and k not in old:
                             continue
@@ -1619,7 +1815,7 @@ class StoreAPI:
                     if bad_keys:
                         self._last_error = f'تعارض في البيانات أثناء حفظ الفاتورة ({", ".join(sorted(bad_keys))})'
                         return False
-                    db.execute('INSERT INTO sales VALUES (?,?)', (sales[0]['id'], json.dumps(sales[0], ensure_ascii=False)))
+                    self._insert_sale_row(db, sales[0])
                     persist_state = old
                 elif self._role == ADMIN and len(sales) == len(old['sales']):
                     changed = [(a,b) for a,b in zip(old['sales'], sales) if a != b]
@@ -1627,11 +1823,11 @@ class StoreAPI:
                         self._last_error = 'لا يمكن تعديل محتوى فاتورة سابقة مباشرة'
                         return False
                     for _, s in changed:
-                        db.execute('UPDATE sales SET data=? WHERE id=?', (json.dumps(s, ensure_ascii=False), s['id']))
+                        self._update_sale_row(db, s)
                 else:
                     self._last_error = 'ليس لديك صلاحية تنفيذ هذا التعديل'
                     return False
-                data = {k:v for k,v in persist_state.items() if k != 'sales'}
+                data = self._strip_meta(persist_state)
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
                 self._rev += 1
@@ -1887,8 +2083,14 @@ class StoreAPI:
             cat = int(raw_cat) if _is_num(raw_cat) else 0
             raw_box = payload.get('boxSize')
             box_size = int(round(float(raw_box))) if (unit == 'piece' and _is_num(raw_box) and float(raw_box) >= 2) else 0
-            cost = round(max(0.0, float(payload.get('cost') or 0)) * 100) / 100
-            price = round(max(0.0, float(payload.get('price') or 0)) * 100) / 100
+            raw_cost = payload.get('cost', 0)
+            raw_price = payload.get('price', 0)
+            if raw_cost is not None and raw_cost != '' and (not _is_num(raw_cost) or float(raw_cost) < 0):
+                return {'ok': False, 'error': 'سعر الشراء يجب أن يكون رقماً صحيحاً (0 أو أكثر)'}
+            if raw_price is not None and raw_price != '' and (not _is_num(raw_price) or float(raw_price) < 0):
+                return {'ok': False, 'error': 'سعر البيع يجب أن يكون رقماً صحيحاً (0 أو أكثر)'}
+            cost = round(float(raw_cost or 0) * 100) / 100
+            price = round(float(raw_price or 0) * 100) / 100
             min_stock = payload.get('minStock')
             expiry_date = str(payload.get('expiryDate') or '').strip()
             expiry_days = payload.get('expiryAlertDays')
@@ -1920,8 +2122,10 @@ class StoreAPI:
                 }
                 if box_size >= 2:
                     prod['boxSize'] = box_size
-                    prod['boxCost'] = round(cost * box_size * 100) / 100
-                    prod['boxPrice'] = round(price * box_size * 100) / 100
+                    raw_bc = payload.get('boxCost')
+                    raw_bp = payload.get('boxPrice')
+                    prod['boxCost'] = round(max(0.0, float(raw_bc)) * 100) / 100 if _is_num(raw_bc) else round(cost * box_size * 100) / 100
+                    prod['boxPrice'] = round(max(0.0, float(raw_bp)) * 100) / 100 if _is_num(raw_bp) else round(price * box_size * 100) / 100
                 if _is_num(min_stock) and float(min_stock) >= 0:
                     prod['minStock'] = _round_qty(min_stock) if unit == 'weight' else int(round(float(min_stock)))
                 if expiry_date:
@@ -1959,7 +2163,7 @@ class StoreAPI:
             raw_cash = payload.get('cashPaid')
             raw_card = payload.get('cardPaid')
             pay_method = str(payload.get('paymentMethod') or 'cash')
-            record_expense = bool(payload.get('recordAsExpense', True))
+            from_drawer = bool(payload.get('fromDrawer', False))
             note = str(payload.get('note') or '').strip()
             raw_sup_total = payload.get('supplierTotal')
             sup_total = round(float(raw_sup_total) * 100) / 100 if (_is_num(raw_sup_total) and float(raw_sup_total) > 0) else None
@@ -2040,15 +2244,25 @@ class StoreAPI:
                 pay_mode = pay_mode_raw if pay_mode_raw in ('cash', 'credit', 'split') else (
                     'credit' if paid_c == 0 else ('split' if (cash_c > 0 and card_c > 0) else 'cash')
                 )
+                open_shift_id = next(
+                    (s.get('id') for s in state.get('shifts', []) if s.get('status') == 'open'),
+                    None,
+                )
+                cash_from_drawer = bool(from_drawer and cash_c > 0)
                 payments = []
                 if cash_c > 0:
-                    payments.append({
+                    pay_rec = {
                         'date': now_iso,
                         'user': self._actor_name or self._role,
                         'amount': cash_c / 100,
                         'method': 'cash',
-                        'note': 'دفعة كاش عند تسجيل فاتورة الشراء',
-                    })
+                        'note': 'دفعة كاش من درج الكاشير عند تسجيل فاتورة الشراء' if cash_from_drawer else 'دفعة كاش عند تسجيل فاتورة الشراء',
+                    }
+                    if cash_from_drawer:
+                        pay_rec['fromDrawer'] = True
+                        if open_shift_id is not None:
+                            pay_rec['shiftId'] = open_shift_id
+                    payments.append(pay_rec)
                 if card_c > 0:
                     payments.append({
                         'date': now_iso,
@@ -2071,7 +2285,7 @@ class StoreAPI:
                     'paymentStatus': status,
                     'paymentMode': pay_mode,
                     'paymentMethod': 'card' if (card_c > 0 and cash_c == 0) else 'cash',
-                    'linkedExpense': bool(record_expense and paid_c > 0),
+                    'linkedExpense': False,
                     'user': self._actor_name or self._role,
                     'createdAt': now_iso,
                     'payments': payments,
@@ -2083,40 +2297,8 @@ class StoreAPI:
                 if note:
                     inv['note'] = note
                 state['purchases'] = [inv] + purchases
-                if record_expense and paid_c > 0:
-                    base_id = int(time.time() * 1000)
-                    new_exps = []
-                    if cash_c > 0:
-                        exp_cash = {
-                            'id': base_id,
-                            'title': f'شراء جملة (كاش): {supplier_name} ({inv_no_final})',
-                            'amount': cash_c / 100,
-                            'category': 'مشتريات جملة',
-                            'date': inv_date,
-                            'user': self._actor_name or self._role,
-                            'createdAt': now_iso,
-                            'paymentMethod': 'cash',
-                            'purchaseId': new_id,
-                        }
-                        if note:
-                            exp_cash['note'] = note
-                        new_exps.append(exp_cash)
-                    if card_c > 0:
-                        exp_card = {
-                            'id': base_id + 1,
-                            'title': f'شراء جملة (بطاقة): {supplier_name} ({inv_no_final})',
-                            'amount': card_c / 100,
-                            'category': 'مشتريات جملة',
-                            'date': inv_date,
-                            'user': self._actor_name or self._role,
-                            'createdAt': now_iso,
-                            'paymentMethod': 'card',
-                            'purchaseId': new_id,
-                        }
-                        if note:
-                            exp_card['note'] = note
-                        new_exps.append(exp_card)
-                    state['expenses'] = new_exps + list(state.get('expenses', []))
+                # Wholesale purchases are inventory acquisitions, NOT operating expenses.
+                # Cost of goods sold is already deducted from profit when items are sold.
                 data = {k: v for k, v in state.items() if k != 'sales'}
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
@@ -2272,7 +2454,7 @@ class StoreAPI:
             purchase_id = payload.get('purchaseId')
             amount = payload.get('amount')
             method = str(payload.get('method') or 'cash')
-            record_expense = bool(payload.get('recordAsExpense', True))
+            from_drawer = bool(payload.get('fromDrawer', False))
             note = str(payload.get('note') or '').strip()
             if type(purchase_id) is not int or method not in ('cash', 'card') or not _is_num(amount) or amount <= 0:
                 return {'ok': False, 'error': 'تحقق من المبلغ ووسيلة الدفع'}
@@ -2303,27 +2485,26 @@ class StoreAPI:
                     inv['cashPaid'] = round(float(inv.get('cashPaid', 0) or 0) * 100 + amt_c) / 100
                 inv['paymentStatus'] = 'paid' if new_paid_c >= tot_c else 'partial'
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-                inv['payments'] = list(inv.get('payments', [])) + [{
+                open_shift_id = next(
+                    (s.get('id') for s in state.get('shifts', []) if s.get('status') == 'open'),
+                    None,
+                )
+                cash_from_drawer = bool(from_drawer and method == 'cash')
+                pay_rec = {
                     'date': now_iso,
                     'user': self._actor_name or self._role,
                     'amount': amt_c / 100,
                     'method': method,
-                    'note': note or 'سداد للمورد',
-                }]
+                    'note': note or ('سداد للمورد من درج الكاشير' if cash_from_drawer else 'سداد للمورد'),
+                }
+                if cash_from_drawer:
+                    pay_rec['fromDrawer'] = True
+                    if open_shift_id is not None:
+                        pay_rec['shiftId'] = open_shift_id
+                inv['payments'] = list(inv.get('payments', [])) + [pay_rec]
                 purchases[idx] = inv
                 state['purchases'] = purchases
-                if record_expense:
-                    state['expenses'] = [{
-                        'id': int(time.time() * 1000),
-                        'title': f"سداد مورد: {inv['supplierName']} ({inv['invoiceNo']})",
-                        'amount': amt_c / 100,
-                        'category': 'مشتريات جملة',
-                        'date': datetime.now().strftime('%Y-%m-%d'),
-                        'user': self._actor_name or self._role,
-                        'createdAt': now_iso,
-                        'paymentMethod': method,
-                        'purchaseId': purchase_id,
-                    }] + list(state.get('expenses', []))
+                # Wholesale supplier payments affect cash/liquidity only, never operating profit.
                 data = {k: v for k, v in state.items() if k != 'sales'}
                 db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
                 db.commit()
