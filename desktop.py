@@ -692,6 +692,7 @@ class StoreAPI:
                 db.execute(f'ALTER TABLE sales ADD COLUMN {name} {ctype}')
         db.executescript('''
             CREATE INDEX IF NOT EXISTS idx_sales_day ON sales(date_day);
+            CREATE INDEX IF NOT EXISTS idx_sales_day_voided ON sales(date_day, voided, id DESC);
             CREATE INDEX IF NOT EXISTS idx_sales_shift ON sales(shift_id);
             CREATE INDEX IF NOT EXISTS idx_sales_customer ON sales(customer_id);
             CREATE INDEX IF NOT EXISTS idx_sales_method_voided ON sales(method, voided);
@@ -1046,7 +1047,9 @@ class StoreAPI:
         today_str = datetime.now().strftime('%Y-%m-%d')
         month_start = today_str[:7] + '-01'
         with closing(sqlite3.connect(self._path)) as db:
-            _, state = self._read(db)
+            # Read lightweight store metadata directly (do NOT invoke _load_hot_sales!)
+            store_row = db.execute('SELECT data FROM store WHERE id=1').fetchone()
+            state = json.loads(store_row[0]) if store_row and store_row[0] else {}
             cashiers = self._list_report_cashiers(db, state)
             today_agg = self._sum_daily_stats(db, today_str, today_str)
             month_agg = self._sum_daily_stats(db, month_start, today_str)
@@ -2759,11 +2762,17 @@ class StoreAPI:
                 state = json.loads(store_row[1])
                 if not isinstance(state, dict) or not isinstance(state.get('products'), list):
                     return {'ok': False, 'error': 'بنية بيانات المنتجات داخل النسخة غير صالحة'}
-                sales_rows = src.execute('SELECT data FROM sales').fetchall()
-                for row in sales_rows:
-                    parsed = json.loads(row[0])
-                    if not isinstance(parsed, dict):
-                        return {'ok': False, 'error': 'بنية بيانات المبيعات داخل النسخة غير صالحة'}
+                sales_count = 0
+                cur = src.execute('SELECT data FROM sales')
+                while True:
+                    chunk = cur.fetchmany(2000)
+                    if not chunk:
+                        break
+                    for (raw_sale,) in chunk:
+                        parsed = json.loads(raw_sale)
+                        if not isinstance(parsed, dict):
+                            return {'ok': False, 'error': 'بنية بيانات المبيعات داخل النسخة غير صالحة'}
+                        sales_count += 1
                 expenses = state.get('expenses', [])
                 return {
                     'ok': True,
@@ -2771,20 +2780,30 @@ class StoreAPI:
                     'fileName': p.name,
                     'name': str(state.get('name') or 'NIVO'),
                     'productsCount': len([x for x in state['products'] if not x.get('hidden')]),
-                    'salesCount': len(sales_rows),
+                    'salesCount': sales_count,
                     'expensesCount': len(expenses) if isinstance(expenses, list) else 0,
                 }
         except (sqlite3.DatabaseError, json.JSONDecodeError, OSError, ValueError):
             return {'ok': False, 'error': 'الملف المختار ليس نسخة احتياطية صالحة لقاعدة البيانات'}
 
     def _create_auto_backup(self, prefix='NIVO'):
-        folder = Path.home() / 'Documents'
-        folder.mkdir(exist_ok=True)
         stamp = time.strftime('%Y%m%d-%H%M%S')
-        target = folder / f'{prefix}-{stamp}.sqlite'
-        with closing(sqlite3.connect(self._path)) as db, closing(sqlite3.connect(target)) as dest:
-            db.backup(dest)
-        return target
+        candidates = [
+            Path.home() / 'Documents',
+            Path(self._path).resolve().parent / 'backups',
+        ]
+        last_exc = None
+        for folder in candidates:
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / f'{prefix}-{stamp}.sqlite'
+                with closing(sqlite3.connect(self._path)) as db, closing(sqlite3.connect(str(target))) as dest:
+                    db.backup(dest)
+                return target
+            except (OSError, sqlite3.Error) as exc:
+                last_exc = exc
+                continue
+        raise last_exc or OSError('تعذّر إنشاء النسخة الاحتياطية التلقائية')
 
     def backup(self, target_path=None):
         with self._lock:
