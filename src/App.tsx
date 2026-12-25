@@ -111,7 +111,9 @@ import {
 import {
   DEFAULT_PERMISSIONS,
   DEMO_RECOVERY_KEY,
+  getDemoAdminName,
   loadDemoCashiers,
+  setDemoAdminName,
 } from "./CashiersSettings";
 import PurchasesPanel from "./PurchasesPanel";
 import { EXPENSE_CATEGORIES } from "./utils/expenses";
@@ -251,8 +253,7 @@ export default function App() {
       canInventory: true,
     }),
     [loginAccounts, setLoginAccounts] = useState<{ type: string; id: string | number; name: string }[]>([
-      { type: "admin", id: "admin", name: "أدمن" },
-      { type: "legacy_cashier", id: "cashier", name: "كاشير" },
+      { type: "admin", id: "admin", name: desktop ? "أدمن" : getDemoAdminName() },
     ]),
     [selectedAccountKey, setSelectedAccountKey] = useState("admin:admin"),
     [setupRecoveryKey, setSetupRecoveryKey] = useState(""),
@@ -284,7 +285,7 @@ export default function App() {
     input = useRef<HTMLInputElement>(null),
     lock = useRef(false);
   const admin = user === "أدمن",
-    shopName = db.name || "codex",
+    invoiceName = db.name || "NIVO",
     products = db.products.filter((p) => !p.hidden),
     storeAlerts = countStoreAlerts(products, db),
     anyOpenShift = getAnyOpenShift(db.shifts),
@@ -383,11 +384,8 @@ export default function App() {
     ),
     deltaUnits = padBuffer ? enteredNum : 1;
   useEffect(() => {
-    document.title =
-      shopName === "NIVO"
-        ? "NIVO | منظومة المبيعات والمخزون"
-        : `${shopName} | NIVO`;
-  }, [shopName]);
+    document.title = "NIVO | منظومة المبيعات والمخزون";
+  }, []);
   function notify(t: string) {
     say(t);
     clearTimeout(timer.current);
@@ -421,12 +419,11 @@ export default function App() {
       };
     }
     const extras = loadDemoCashiers().filter((c) => c.enabled);
-    if (extras.length) {
-      setLoginAccounts([
-        { type: "admin", id: "admin", name: "أدمن" },
-        ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
-      ]);
-    }
+    setActorName(getDemoAdminName());
+    setLoginAccounts([
+      { type: "admin", id: "admin", name: getDemoAdminName() },
+      ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
+    ]);
     return () => clearInterval(id);
   }, []);
   async function refreshLoginAccounts(keepSelection = false) {
@@ -451,15 +448,10 @@ export default function App() {
       return;
     }
     const extras = loadDemoCashiers().filter((c) => c.enabled);
-    const list = extras.length
-      ? [
-          { type: "admin", id: "admin", name: "أدمن" },
-          ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
-        ]
-      : [
-          { type: "admin", id: "admin", name: "أدمن" },
-          { type: "legacy_cashier", id: "cashier", name: "كاشير" },
-        ];
+    const list = [
+      { type: "admin", id: "admin", name: getDemoAdminName() },
+      ...extras.map((c) => ({ type: "cashier", id: c.id, name: c.name })),
+    ];
     setLoginAccounts(list);
     if (!keepSelection) setSelectedAccountKey(`${list[0].type}:${list[0].id}`);
   }
@@ -1340,13 +1332,15 @@ export default function App() {
       };
       if (desktop) {
         if (modal === "إعداد الحسابات") {
+          const rawAdminName = String(f.get("adminName") || "").trim() || "أدمن";
           const setupRes = await api().setup_with_recovery(
             pin,
-            String(f.get("cashier")),
+            "",
+            rawAdminName,
           );
           if (!setupRes?.ok) {
             return notify(
-              setupRes?.error || "اختر كلمتي مرور مختلفتين (4 خانات على الأقل)",
+              setupRes?.error || "اختر كلمة مرور للأدمن (4 خانات على الأقل)",
             );
           }
           const loginRes = await api().login_account("admin", "admin", pin);
@@ -1354,7 +1348,7 @@ export default function App() {
           const migrated = migrateStore(loginRes.state, demo);
           nextShifts = migrated.shifts;
           setDb(migrated);
-          setActorName("أدمن");
+          setActorName(loginRes.actorName || setupRes.adminName || rawAdminName);
           setPerms(nextPerms);
           setShowPin(false);
           setUser("أدمن");
@@ -1385,12 +1379,15 @@ export default function App() {
           role = "كاشير";
           displayName = found.name;
           nextPerms = { ...DEFAULT_PERMISSIONS, ...found.permissions };
-        } else {
-          role = accType === "admin" ? "أدمن" : "كاشير";
-          displayName = role;
+        } else if (accType === "admin") {
+          role = "أدمن";
+          displayName = getDemoAdminName();
           const pins = getDemoPins();
-          if (pin !== pins[role]) return notify("كلمة المرور غير صحيحة");
-          nextPerms = role === "أدمن" ? nextPerms : DEFAULT_PERMISSIONS;
+          if (pin !== pins["أدمن"]) return notify("كلمة المرور غير صحيحة");
+        } else {
+          return notify(
+            "الحساب الافتراضي تم إيقافه — اطلب من الأدمن إنشاء حساب كاشير خاص بك",
+          );
         }
       }
       setShowPin(false);
@@ -1565,11 +1562,11 @@ export default function App() {
             <ChevronDown size={16} />
           </button>
         </div>
-        <div className="brand" title={`${shopName} — NIVO`}>
+        <div className="brand" title="NIVO | منظومة المبيعات والمخزون">
           <span className="brand-logo">
             <NivoMark size={40} />
           </span>
-          <strong dir="auto">{shopName}</strong>
+          <strong dir="ltr">NIVO</strong>
         </div>
       </header>
       {user &&
@@ -2294,6 +2291,10 @@ export default function App() {
             user={actorName || user}
             onRequestCloseShift={(sh) => openCloseShiftModal(sh)}
             onUpdateStore={(next) => setDb(migrateStore(next, demo))}
+            onAdminNameChange={(nextName) => {
+              if (admin) setActorName(nextName);
+              if (!desktop) setDemoAdminName(nextName);
+            }}
             onRestore={(next) => {
               setDb(migrateStore(next, demo));
               clear();
@@ -2337,10 +2338,19 @@ export default function App() {
                   <NivoWordmark size={46} />
                 </div>
                 {modal === "إعداد الحسابات" ? (
-                  <p>
-                    أنشئ كلمة مرور مختلفة لكل حساب (4 خانات على الأقل — يمكنك
-                    استخدام 6 أو 8 أرقام أو أكثر)
-                  </p>
+                  <>
+                    <p>
+                      أنشئ حساب الأدمن (4 خانات على الأقل لكلمة المرور). يمكنك
+                      لاحقاً إضافة حسابات الكاشير يدوياً من الإعدادات.
+                    </p>
+                    <input
+                      type="text"
+                      name="adminName"
+                      maxLength={64}
+                      defaultValue="أدمن"
+                      placeholder="اسم الأدمن (مثال: أحمد)"
+                    />
+                  </>
                 ) : (
                   <select
                     dir="rtl"
@@ -2380,23 +2390,16 @@ export default function App() {
                     {showPin ? <EyeOff size={18} /> : <Eye size={18} />}
                   </button>
                 </div>
-                {modal === "إعداد الحسابات" && (
-                  <div className="password-field">
-                    <input
-                      type={showPin ? "text" : "password"}
-                      name="cashier"
-                      minLength={4}
-                      maxLength={128}
-                      required
-                      autoComplete="new-password"
-                      placeholder="كلمة مرور الكاشير (4 خانات أو أكثر)"
-                    />
-                  </div>
+                {modal === "تسجيل الدخول" && loginAccounts.length === 1 && (
+                  <small>
+                    لإضافة حساب كاشير، سجّل دخولك كأدمن ثم افتح الإعدادات ← حسابات
+                    المستخدمين ← «+ إضافة كاشير».
+                  </small>
                 )}
                 {!desktop && (
                   <small>
-                    العرض التجريبي الافتراضي: أدمن 1234 • كاشير 0000 (يمكن
-                    تغييرها لـ 6/8+ أرقام من الإعدادات)
+                    العرض التجريبي الافتراضي: أدمن 1234 (يمكن تعديل الاسم وكلمة
+                    المرور وإضافة الكاشيرين من الإعدادات)
                   </small>
                 )}
                 <button className="primary">دخول</button>
@@ -2501,7 +2504,7 @@ export default function App() {
             {modal === "الحساب" && (
               <>
                 <p>
-                  {shopName} • {actorName || user}
+                  NIVO • {actorName || user}
                 </p>
                 <button
                   className="secondary"
@@ -3765,7 +3768,7 @@ export default function App() {
               return (
                 <>
                   <div id="ticket" style={{ maxWidth: db.width - 10 + "mm" }}>
-                    <h2>{shopName}</h2>
+                    <h2>{invoiceName}</h2>
                     <p>
                       {receipt.voided ? "فاتورة ملغاة" : "فاتورة بيع"}{" "}
                       <bdi>{invoice(receipt.id)}</bdi>

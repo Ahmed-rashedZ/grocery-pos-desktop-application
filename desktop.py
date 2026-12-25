@@ -8,10 +8,12 @@ import os
 import re
 import secrets
 import sqlite3
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
 import zipfile
+from xml.sax.saxutils import escape as xml_escape
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import closing
@@ -93,6 +95,129 @@ def _parse_xlsx_rows(file_path):
         return headers, rows
 
 
+def _excel_col_letter(idx):
+    out = ''
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+_XML_BAD_RE = re.compile(r'[\x00-\x08\x0B\x0C\x0E-\x1F]')
+
+
+def _xml_safe_text(val):
+    return xml_escape(_XML_BAD_RE.sub('', str(val if val is not None else '')))
+
+
+def _write_xlsx_file(dest_path, sheet_name, headers, rows_iter):
+    """Minimal pure-Python RTL OpenXML (.xlsx) writer — zero external dependencies."""
+    clean_sheet = _XML_BAD_RE.sub('', str(sheet_name or 'Sheet1')).strip()
+    for ch in r'[]:*?/\\':
+        clean_sheet = clean_sheet.replace(ch, ' ')
+    clean_sheet = (clean_sheet or 'Sheet1')[:31]
+
+    def cell_xml(col_idx, row_num, val, style_idx=0):
+        ref = f'{_excel_col_letter(col_idx)}{row_num}'
+        s_attr = f' s="{style_idx}"' if style_idx else ''
+        if isinstance(val, bool):
+            txt = 'نعم' if val else 'لا'
+            return f'<c r="{ref}" t="inlineStr"{s_attr}><is><t xml:space="preserve">{txt}</t></is></c>'
+        if isinstance(val, (int, float)) and math.isfinite(float(val)):
+            return f'<c r="{ref}"{s_attr}><v>{val}</v></c>'
+        txt = _xml_safe_text(val)
+        return f'<c r="{ref}" t="inlineStr"{s_attr}><is><t xml:space="preserve">{txt}</t></is></c>'
+
+    # Write worksheet XML to a temp file so even large exports keep memory tiny.
+    count = 0
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', delete=False, suffix='.xml') as tmp_ws:
+        ws_path = tmp_ws.name
+        tmp_ws.write(
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetViews><sheetView rightToLeft="1" workbookViewId="0"/></sheetViews>'
+            '<sheetFormatPr defaultRowHeight="20"/>'
+            '<sheetData>'
+        )
+        hdr_cells = ''.join(cell_xml(ci, 1, h, style_idx=1) for ci, h in enumerate(headers))
+        tmp_ws.write(f'<row r="1" ht="24" customHeight="1">{hdr_cells}</row>')
+        row_num = 2
+        for row in rows_iter:
+            cells = ''.join(cell_xml(ci, row_num, v) for ci, v in enumerate(row))
+            tmp_ws.write(f'<row r="{row_num}">{cells}</row>')
+            row_num += 1
+            count += 1
+        tmp_ws.write('</sheetData></worksheet>')
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheets><sheet name="{_xml_safe_text(clean_sheet)}" sheetId="1" r:id="rId1"/></sheets>'
+        '</workbook>'
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '</Relationships>'
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2">'
+        '<font><sz val="11"/><name val="Arial"/></font>'
+        '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Arial"/></font>'
+        '</fonts>'
+        '<fills count="3">'
+        '<fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FF008961"/></patternFill></fill>'
+        '</fills>'
+        '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1">'
+        '<alignment horizontal="right" vertical="center"/></xf>'
+        '</cellXfs>'
+        '</styleSheet>'
+    )
+
+    try:
+        with zipfile.ZipFile(str(dest_path), 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('[Content_Types].xml', content_types)
+            zf.writestr('_rels/.rels', rels)
+            zf.writestr('xl/workbook.xml', wb_xml)
+            zf.writestr('xl/_rels/workbook.xml.rels', wb_rels)
+            zf.writestr('xl/styles.xml', styles_xml)
+            zf.write(ws_path, 'xl/worksheets/sheet1.xml')
+    finally:
+        try:
+            os.unlink(ws_path)
+        except Exception:
+            pass
+    return count
+
+
 def digest(pin, salt):
     return hashlib.pbkdf2_hmac('sha256', pin.encode(), salt, 600000)
 
@@ -164,7 +289,7 @@ class StoreAPI:
                 products=[],
                 moves=[],
                 expenses=[],
-                name='codex',
+                name='NIVO',
                 width=80,
                 auto=False,
                 lowStockThreshold=5,
@@ -259,31 +384,95 @@ class StoreAPI:
         if self._rev == rev:
             self._rev += 1
 
-    def setup(self, admin_pin, cashier_pin):
+    def _get_admin_display_name(self, db):
+        row = db.execute("SELECT value FROM meta WHERE key='admin_display_name'").fetchone()
+        name = str(row[0] or '').strip() if row else ''
+        return name or ADMIN
+
+    def _set_admin_display_name(self, db, name):
+        clean = str(name or '').strip() or ADMIN
+        db.execute(
+            'INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)',
+            ('admin_display_name', clean),
+        )
+        return clean
+
+    def get_admin_account(self):
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه البيانات متاحة للأدمن فقط'}
+            return {'ok': True, 'name': self._get_admin_display_name(db)}
+
+    def save_admin_account(self, payload):
+        with self._lock, closing(sqlite3.connect(self._path)) as db, db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'هذه العملية للأدمن فقط'}
+            if not isinstance(payload, dict):
+                return {'ok': False, 'error': 'بيانات حساب الأدمن غير صالحة'}
+            raw_name = str(payload.get('name') or '').strip()
+            pin = str(payload.get('pin') or '')
+            if not raw_name:
+                return {'ok': False, 'error': 'أدخل اسم الأدمن'}
+            if len(raw_name) > 64:
+                return {'ok': False, 'error': 'اسم الأدمن طويل جداً (الحد الأقصى 64 حرفاً)'}
+            if pin and (not pin.strip() or len(pin) < 4 or len(pin) > 128):
+                return {'ok': False, 'error': 'كلمة مرور الأدمن يجب أن تكون 4 خانات على الأقل'}
+            dup = db.execute(
+                'SELECT 1 FROM cashiers WHERE lower(trim(name)) = lower(?) LIMIT 1',
+                (raw_name,),
+            ).fetchone()
+            if dup:
+                return {'ok': False, 'error': 'هذا الاسم مستخدم لحساب كاشير — اختر اسماً آخر'}
+            old_name = self._get_admin_display_name(db)
+            name_changed = raw_name != old_name
+            pin_changed = bool(pin)
+            if not name_changed and not pin_changed:
+                return {'ok': False, 'error': 'لم يتم تغيير الاسم أو كلمة المرور'}
+            if name_changed:
+                self._set_admin_display_name(db, raw_name)
+                self._actor_name = raw_name
+            if pin_changed:
+                salt = os.urandom(16)
+                db.execute('INSERT OR REPLACE INTO users VALUES(?,?,?)', (ADMIN, salt, digest(pin, salt)))
+            details_parts = []
+            if name_changed:
+                details_parts.append(f'تعديل اسم الأدمن من "{old_name}" إلى "{raw_name}"')
+            if pin_changed:
+                details_parts.append('تحديث كلمة مرور الأدمن')
+            self._append_auth_audit(db, 'admin_updated', ' • '.join(details_parts), raw_name)
+            _, st = self._read(db)
+            return {'ok': True, 'adminName': raw_name, 'state': st}
+
+    def setup(self, admin_pin, cashier_pin=None):
         res = self.setup_with_recovery(admin_pin, cashier_pin)
         return bool(res.get('ok'))
 
-    def setup_with_recovery(self, admin_pin, cashier_pin):
+    def setup_with_recovery(self, admin_pin, cashier_pin=None, admin_name=''):
         with self._lock:
             admin_pin = str(admin_pin or '')
-            cashier_pin = str(cashier_pin or '')
+            clean_name = str(admin_name or '').strip() or ADMIN
+            if len(clean_name) > 64:
+                return {'ok': False, 'error': 'اسم الأدمن طويل جداً (الحد الأقصى 64 حرفاً)'}
             if (
                 self.configured()
                 or not admin_pin.strip()
-                or not cashier_pin.strip()
-                or admin_pin == cashier_pin
-                or min(len(admin_pin), len(cashier_pin)) < 4
-                or max(len(admin_pin), len(cashier_pin)) > 128
+                or len(admin_pin) < 4
+                or len(admin_pin) > 128
             ):
-                return {'ok': False, 'error': 'اختر كلمتي مرور مختلفتين (4 خانات على الأقل)'}
+                return {'ok': False, 'error': 'اختر كلمة مرور للأدمن (4 خانات على الأقل)'}
             recovery_key = _gen_recovery_key()
             with closing(sqlite3.connect(self._path)) as db, db:
-                for role, pin in [(ADMIN, admin_pin), (CASHIER, cashier_pin)]:
-                    salt = os.urandom(16)
-                    db.execute('INSERT INTO users VALUES(?,?,?)', (role, salt, digest(pin, salt)))
+                salt = os.urandom(16)
+                db.execute('INSERT INTO users VALUES(?,?,?)', (ADMIN, salt, digest(admin_pin, salt)))
+                self._set_admin_display_name(db, clean_name)
                 self._save_recovery_key(db, recovery_key)
-                self._append_auth_audit(db, 'recovery_key_regenerated', 'توليد مفتاح استعادة الأدمن عند الإعداد الأول', 'نظام')
-            return {'ok': True, 'recoveryKey': recovery_key}
+                self._append_auth_audit(
+                    db,
+                    'recovery_key_regenerated',
+                    f'إنشاء حساب الأدمن ({clean_name}) وتوليد مفتاح الاستعادة عند الإعداد الأول',
+                    'نظام',
+                )
+            return {'ok': True, 'recoveryKey': recovery_key, 'adminName': clean_name}
 
     def has_recovery_key(self):
         with closing(sqlite3.connect(self._path)) as db:
@@ -328,6 +517,7 @@ class StoreAPI:
 
     def list_login_accounts(self):
         with closing(sqlite3.connect(self._path)) as db:
+            admin_name = self._get_admin_display_name(db)
             rows = db.execute(
                 'SELECT id, name FROM cashiers WHERE enabled=1 ORDER BY id ASC'
             ).fetchall()
@@ -335,14 +525,9 @@ class StoreAPI:
                 {'type': 'cashier', 'id': r[0], 'name': r[1]}
                 for r in rows
             ]
-            if named:
-                return [
-                    {'type': 'admin', 'id': 'admin', 'name': ADMIN},
-                    *named,
-                ]
             return [
-                {'type': 'admin', 'id': 'admin', 'name': ADMIN},
-                {'type': 'legacy_cashier', 'id': 'cashier', 'name': CASHIER},
+                {'type': 'admin', 'id': 'admin', 'name': admin_name},
+                *named,
             ]
 
     def _read_cashiers(self, db):
@@ -382,8 +567,9 @@ class StoreAPI:
             enabled = 1 if payload.get('enabled', True) else 0
             raw_perms = payload.get('permissions') or {}
             perms = {k: bool(raw_perms.get(k, DEFAULT_CASHIER_PERMS[k])) for k in DEFAULT_CASHIER_PERMS}
-            if not name or name == ADMIN:
-                return {'ok': False, 'error': 'أدخل اسماً صالحاً للكاشير'}
+            admin_display = self._get_admin_display_name(db)
+            if not name or name.lower() in (ADMIN.lower(), admin_display.lower()):
+                return {'ok': False, 'error': 'أدخل اسماً صالحاً للكاشير (مختلفاً عن اسم الأدمن)'}
             try:
                 if cid:
                     row = db.execute('SELECT id FROM cashiers WHERE id=?', (int(cid),)).fetchone()
@@ -668,34 +854,226 @@ class StoreAPI:
             'returnedTotal': ret_c / 100,
         }
 
+    def _sale_cashier_label(self, s):
+        return str(s.get('cashierName') or s.get('user') or '').strip()
+
+    def _debt_payment_cashier_label(self, dp, shifts_by_id):
+        name = str(dp.get('cashierName') or '').strip()
+        if name:
+            return name
+        sid = dp.get('shiftId')
+        if sid is not None and sid in shifts_by_id:
+            sh = shifts_by_id[sid]
+            sh_label = str(sh.get('cashierName') or sh.get('user') or '').strip()
+            if sh_label:
+                return sh_label
+        return str(dp.get('user') or '').strip()
+
+    def _list_report_cashiers(self, db, state):
+        names = []
+        seen = set()
+
+        def _add(val):
+            clean = str(val or '').strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                names.append(clean)
+
+        _add(self._get_admin_display_name(db))
+        for (cname,) in db.execute('SELECT name FROM cashiers ORDER BY id ASC').fetchall():
+            _add(cname)
+        for sh in state.get('shifts', []) or []:
+            _add(sh.get('cashierName') or sh.get('user'))
+        for dp in state.get('debtPayments', []) or []:
+            _add(dp.get('cashierName') or dp.get('user'))
+        for (raw,) in db.execute('SELECT data FROM sales ORDER BY id DESC LIMIT 2000').fetchall():
+            try:
+                _add(self._sale_cashier_label(json.loads(raw)))
+            except Exception:
+                continue
+        return names
+
+    def _summarize_cashier_settlement(self, db, state, cashier_filter, date_from='', date_to=''):
+        where_sql, args, meta = self._build_sales_where({
+            'from': date_from,
+            'to': date_to,
+            'cashier': cashier_filter,
+            'excludeVoided': True,
+        })
+        acc = [0, 0, 0, 0, 0, 0, 0, 0]
+        credit_invoices = []
+        cur = db.execute(f'SELECT data FROM sales{where_sql} ORDER BY id DESC', tuple(args))
+        while True:
+            chunk = cur.fetchmany(1000)
+            if not chunk:
+                break
+            for (raw,) in chunk:
+                try:
+                    s = json.loads(raw)
+                except Exception:
+                    continue
+                if self._sale_cashier_label(s) != cashier_filter:
+                    continue
+                self._agg_sale_into(acc, s)
+                if not s.get('voided') and s.get('method') == 'آجل':
+                    tot_c = max(0, round(float(s.get('total', 0) or 0) * 100))
+                    paid_c = min(tot_c, max(0, round(float(s.get('creditPaid', 0) or 0) * 100)))
+                    rem_c = tot_c - paid_c
+                    if rem_c > 0 and len(credit_invoices) < 300:
+                        credit_invoices.append({
+                            'id': s.get('id'),
+                            'date': s.get('date'),
+                            'customerId': s.get('customerId'),
+                            'customerName': s.get('customerName') or 'زبون',
+                            'total': tot_c / 100,
+                            'creditPaid': paid_c / 100,
+                            'remaining': rem_c / 100,
+                        })
+        sc, rev_c, cost_c, cash_c, card_c, cr_c, cr_out_c, ret_c = acc
+
+        shifts = state.get('shifts', []) or []
+        shifts_by_id = {sh.get('id'): sh for sh in shifts if sh.get('id') is not None}
+
+        debt_cash_c = 0
+        debt_card_c = 0
+        debt_count = 0
+        for dp in state.get('debtPayments', []) or []:
+            dp_day = str(dp.get('date') or '')[:10]
+            if date_from and dp_day < date_from:
+                continue
+            if date_to and dp_day > date_to:
+                continue
+            if self._debt_payment_cashier_label(dp, shifts_by_id) != cashier_filter:
+                continue
+            amt_c = round(float(dp.get('amount', 0) or 0) * 100)
+            if amt_c <= 0:
+                continue
+            debt_count += 1
+            if dp.get('method') == 'cash':
+                debt_cash_c += amt_c
+            else:
+                debt_card_c += amt_c
+
+        # Match shifts belonging to this cashier in date range for cash expenses / drawer purchases
+        cashier_shift_ids = set()
+        shift_count = 0
+        open_shift_id = None
+        for sh in shifts:
+            sh_label = str(sh.get('cashierName') or sh.get('user') or '').strip()
+            if sh_label != cashier_filter:
+                continue
+            sh_day = str(sh.get('openedAt') or '')[:10]
+            if date_from and sh_day < date_from:
+                continue
+            if date_to and sh_day > date_to:
+                continue
+            if sh.get('id') is not None:
+                cashier_shift_ids.add(sh['id'])
+                shift_count += 1
+                if sh.get('status') == 'open':
+                    open_shift_id = sh['id']
+
+        shift_exp_c = 0
+        for e in state.get('expenses', []) or []:
+            if e.get('purchaseId') is not None or e.get('category') == 'مشتريات جملة':
+                continue
+            if (e.get('paymentMethod') or 'cash') != 'cash':
+                continue
+            if e.get('shiftId') not in cashier_shift_ids:
+                continue
+            amt_c = round(float(e.get('amount', 0) or 0) * 100)
+            if amt_c > 0:
+                shift_exp_c += amt_c
+
+        shift_pur_c = 0
+        for inv in state.get('purchases', []) or []:
+            for pp in inv.get('payments') or []:
+                if not pp.get('fromDrawer') or pp.get('method') != 'cash':
+                    continue
+                if pp.get('shiftId') not in cashier_shift_ids:
+                    continue
+                amt_c = round(float(pp.get('amount', 0) or 0) * 100)
+                if amt_c > 0:
+                    shift_pur_c += amt_c
+
+        period_agg = {
+            'salesCount': sc,
+            'revenue': rev_c / 100,
+            'cost': cost_c / 100,
+            'grossProfit': (rev_c - cost_c) / 100,
+            'cashTotal': cash_c / 100,
+            'cardTotal': card_c / 100,
+            'directCollectedTotal': (cash_c + card_c) / 100,
+            'creditSalesTotal': cr_c / 100,
+            'creditOutstandingTotal': cr_out_c / 100,
+            'returnedTotal': ret_c / 100,
+        }
+        settlement = {
+            'cashier': cashier_filter,
+            'salesCount': sc,
+            'revenue': rev_c / 100,
+            'grossProfit': (rev_c - cost_c) / 100,
+            'cashSales': cash_c / 100,
+            'cardSales': card_c / 100,
+            'returnedTotal': ret_c / 100,
+            'creditSalesTotal': cr_c / 100,
+            'creditPaidTotal': max(0, cr_c - cr_out_c) / 100,
+            'creditOutstandingTotal': cr_out_c / 100,
+            'creditInvoices': credit_invoices,
+            'debtPaymentsCount': debt_count,
+            'debtCashCollected': debt_cash_c / 100,
+            'debtCardCollected': debt_card_c / 100,
+            'debtCollectedTotal': (debt_cash_c + debt_card_c) / 100,
+            'shiftCount': shift_count,
+            'openShiftId': open_shift_id,
+            'shiftCashExpenses': shift_exp_c / 100,
+            'shiftCashPurchases': shift_pur_c / 100,
+            'cashToHandOver': (cash_c + debt_cash_c) / 100,
+            'netDrawerCash': (cash_c + debt_cash_c - shift_exp_c - shift_pur_c) / 100,
+        }
+        return period_agg, settlement
+
     def get_report_sales_summary(self, params=None):
-        """Returns exact full-history multi-year report totals from sales_daily_stats (<5ms)."""
+        """Returns exact full-history multi-year report totals from sales_daily_stats (<5ms), plus optional per-cashier settlement."""
         if not self._role:
             return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
         p = params if isinstance(params, dict) else {}
         date_from = str(p.get('from') or '').strip()
         date_to = str(p.get('to') or '').strip()
+        cashier = str(p.get('cashier') or '').strip()
+        if cashier == 'الكل':
+            cashier = ''
         today_str = datetime.now().strftime('%Y-%m-%d')
         month_start = today_str[:7] + '-01'
         with closing(sqlite3.connect(self._path)) as db:
-            period_agg = self._sum_daily_stats(db, date_from, date_to)
+            _, state = self._read(db)
+            cashiers = self._list_report_cashiers(db, state)
             today_agg = self._sum_daily_stats(db, today_str, today_str)
             month_agg = self._sum_daily_stats(db, month_start, today_str)
-            clauses = ['voided = 0']
-            args = []
-            if date_from:
-                clauses.append('date_day >= ?')
-                args.append(date_from)
-            if date_to:
-                clauses.append('date_day <= ?')
-                args.append(date_to)
-            where_sql = ' WHERE ' + ' AND '.join(clauses)
-            period_total = int(db.execute(f'SELECT COUNT(*) FROM sales{where_sql}', tuple(args)).fetchone()[0] or 0)
-            rows = db.execute(
-                f'SELECT data FROM sales{where_sql} ORDER BY id DESC LIMIT 150',
-                tuple(args),
-            ).fetchall()
-            period_sales = [json.loads(r[0]) for r in rows]
+            settlement = None
+            if cashier:
+                period_agg, settlement = self._summarize_cashier_settlement(
+                    db, state, cashier, date_from, date_to
+                )
+                period_total = period_agg['salesCount']
+                period_sales = []
+            else:
+                period_agg = self._sum_daily_stats(db, date_from, date_to)
+                clauses = ['voided = 0']
+                args = []
+                if date_from:
+                    clauses.append('date_day >= ?')
+                    args.append(date_from)
+                if date_to:
+                    clauses.append('date_day <= ?')
+                    args.append(date_to)
+                where_sql = ' WHERE ' + ' AND '.join(clauses)
+                period_total = int(db.execute(f'SELECT COUNT(*) FROM sales{where_sql}', tuple(args)).fetchone()[0] or 0)
+                rows = db.execute(
+                    f'SELECT data FROM sales{where_sql} ORDER BY id DESC LIMIT 150',
+                    tuple(args),
+                ).fetchall()
+                period_sales = [json.loads(r[0]) for r in rows]
         return {
             'ok': True,
             'period': period_agg,
@@ -703,6 +1081,8 @@ class StoreAPI:
             'month': month_agg,
             'periodSales': period_sales,
             'periodSalesTotal': period_total,
+            'cashiers': cashiers,
+            'cashierSettlement': settlement,
         }
 
     def _sales_stats(self, db):
@@ -763,23 +1143,21 @@ class StoreAPI:
             state['sales'] = self._load_hot_sales(db, state)
         return revision, state
 
-    def query_sales(self, params=None):
-        """Indexed SQLite pagination/search across all historical invoices (supports 400k+ rows)."""
-        if not self._role:
-            return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+    def _build_sales_where(self, params):
         p = params if isinstance(params, dict) else {}
         date_from = str(p.get('from') or '').strip()
         date_to = str(p.get('to') or '').strip()
         query_txt = str(p.get('query') or '').strip().lstrip('#')
+        cashier = str(p.get('cashier') or '').strip()
+        if cashier == 'الكل':
+            cashier = ''
         shift_id = p.get('shiftId')
         customer_id = p.get('customerId')
-        try:
-            limit = max(1, min(500, int(p.get('limit') or 100)))
-            offset = max(0, int(p.get('offset') or 0))
-        except Exception:
-            limit, offset = 100, 0
+        exclude_voided = bool(p.get('excludeVoided'))
         clauses = []
         args = []
+        if exclude_voided:
+            clauses.append('voided = 0')
         if date_from:
             clauses.append('date_day >= ?')
             args.append(date_from)
@@ -792,6 +1170,10 @@ class StoreAPI:
         if isinstance(customer_id, int) and not isinstance(customer_id, bool):
             clauses.append('customer_id = ?')
             args.append(customer_id)
+        if cashier:
+            like_term = cashier.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+            clauses.append("data LIKE ? ESCAPE '\\'")
+            args.append(f'%{like_term}%')
         if query_txt:
             if query_txt.isdigit():
                 clauses.append('id = ?')
@@ -800,14 +1182,298 @@ class StoreAPI:
                 clauses.append('data LIKE ?')
                 args.append(f'%{query_txt}%')
         where_sql = (' WHERE ' + ' AND '.join(clauses)) if clauses else ''
+        return where_sql, args, {
+            'date_from': date_from,
+            'date_to': date_to,
+            'query_txt': query_txt,
+            'cashier': cashier,
+            'shift_id': shift_id,
+            'customer_id': customer_id,
+        }
+
+    def _compute_sales_summary_for_where(self, db, where_sql, args, meta):
+        has_extra = bool(
+            meta['query_txt']
+            or meta['cashier']
+            or (isinstance(meta['shift_id'], int) and not isinstance(meta['shift_id'], bool))
+            or (isinstance(meta['customer_id'], int) and not isinstance(meta['customer_id'], bool))
+        )
+        if not has_extra:
+            return self._sum_daily_stats(db, meta['date_from'], meta['date_to'])
+        cashier_filter = meta['cashier']
+        acc = [0, 0, 0, 0, 0, 0, 0, 0]
+        cur = db.execute(f'SELECT data FROM sales{where_sql}', tuple(args))
+        while True:
+            chunk = cur.fetchmany(1000)
+            if not chunk:
+                break
+            for (raw,) in chunk:
+                try:
+                    s = json.loads(raw)
+                    if cashier_filter and self._sale_cashier_label(s) != cashier_filter:
+                        continue
+                    self._agg_sale_into(acc, s)
+                except Exception:
+                    continue
+        sc, rev_c, cost_c, cash_c, card_c, cr_c, cr_out_c, ret_c = acc
+        return {
+            'salesCount': sc,
+            'revenue': rev_c / 100,
+            'cost': cost_c / 100,
+            'grossProfit': (rev_c - cost_c) / 100,
+            'cashTotal': cash_c / 100,
+            'cardTotal': card_c / 100,
+            'directCollectedTotal': (cash_c + card_c) / 100,
+            'creditSalesTotal': cr_c / 100,
+            'creditOutstandingTotal': cr_out_c / 100,
+            'returnedTotal': ret_c / 100,
+        }
+
+    def _pick_export_path(self, default_name, target_path=None):
+        ext = '.xlsx'
+        clean_name = re.sub(r'[<>:"/\\|?*]', '-', str(default_name or f'NIVO-export{ext}')).strip()
+        if not clean_name.lower().endswith(ext):
+            clean_name = re.sub(r'\.(csv|xlsx)$', '', clean_name, flags=re.IGNORECASE) + ext
+        if target_path:
+            dest = Path(str(target_path))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            return dest, None
+        folder = Path.home() / 'Documents'
+        folder.mkdir(exist_ok=True)
+        if self._window is not None:
+            import webview
+            chosen = self._window.create_file_dialog(
+                webview.FileDialog.SAVE,
+                directory=str(folder),
+                save_filename=clean_name,
+                file_types=('Excel Workbook (*.xlsx)', 'All files (*.*)'),
+            )
+            if not chosen:
+                return None, {'ok': False, 'cancelled': True}
+            picked = chosen[0] if isinstance(chosen, (list, tuple)) else chosen
+            dest = Path(str(picked))
+            if dest.suffix.lower() != '.xlsx':
+                dest = dest.with_suffix(ext)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            return dest, None
+        return folder / clean_name, None
+
+    def query_sales(self, params=None):
+        """Indexed SQLite pagination/search across all historical invoices (supports 400k+ rows)."""
+        if not self._role:
+            return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+        p = params if isinstance(params, dict) else {}
+        try:
+            limit = max(1, min(500, int(p.get('limit') or 50)))
+            offset = max(0, int(p.get('offset') or 0))
+        except Exception:
+            limit, offset = 50, 0
+        where_sql, args, meta = self._build_sales_where(p)
+        include_summary = bool(p.get('includeSummary'))
+        cashier_filter = meta['cashier']
         with closing(sqlite3.connect(self._path)) as db:
-            total = int(db.execute(f'SELECT COUNT(*) FROM sales{where_sql}', tuple(args)).fetchone()[0] or 0)
-            rows = db.execute(
-                f'SELECT data FROM sales{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?',
-                tuple(args) + (limit, offset),
-            ).fetchall()
-            items = [json.loads(r[0]) for r in rows]
-        return {'ok': True, 'items': items, 'total': total}
+            if cashier_filter:
+                items = []
+                total = 0
+                acc = [0, 0, 0, 0, 0, 0, 0, 0]
+                cur = db.execute(f'SELECT data FROM sales{where_sql} ORDER BY id DESC', tuple(args))
+                while True:
+                    chunk = cur.fetchmany(1000)
+                    if not chunk:
+                        break
+                    for (raw,) in chunk:
+                        try:
+                            s = json.loads(raw)
+                        except Exception:
+                            continue
+                        if self._sale_cashier_label(s) != cashier_filter:
+                            continue
+                        if offset <= total < offset + limit:
+                            items.append(s)
+                        total += 1
+                        if include_summary:
+                            self._agg_sale_into(acc, s)
+                out = {'ok': True, 'items': items, 'total': total}
+                if include_summary:
+                    sc, rev_c, cost_c, cash_c, card_c, cr_c, cr_out_c, ret_c = acc
+                    out['summary'] = {
+                        'salesCount': sc,
+                        'revenue': rev_c / 100,
+                        'cost': cost_c / 100,
+                        'grossProfit': (rev_c - cost_c) / 100,
+                        'cashTotal': cash_c / 100,
+                        'cardTotal': card_c / 100,
+                        'directCollectedTotal': (cash_c + card_c) / 100,
+                        'creditSalesTotal': cr_c / 100,
+                        'creditOutstandingTotal': cr_out_c / 100,
+                        'returnedTotal': ret_c / 100,
+                    }
+            else:
+                total = int(db.execute(f'SELECT COUNT(*) FROM sales{where_sql}', tuple(args)).fetchone()[0] or 0)
+                rows = db.execute(
+                    f'SELECT data FROM sales{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?',
+                    tuple(args) + (limit, offset),
+                ).fetchall()
+                items = [json.loads(r[0]) for r in rows]
+                out = {'ok': True, 'items': items, 'total': total}
+                if include_summary:
+                    out['summary'] = self._compute_sales_summary_for_where(db, where_sql, args, meta)
+        return out
+
+    def export_sales(self, payload=None):
+        """Exports ALL sales matching current filters/search to RTL Excel (.xlsx) with NO LIMIT/OFFSET."""
+        if not self._role:
+            return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+        p = payload if isinstance(payload, dict) else {}
+        default_name = p.get('fileName') or f'NIVO-sales-{datetime.now().strftime("%Y-%m-%d")}.xlsx'
+        dest, err = self._pick_export_path(default_name, p.get('targetPath'))
+        if err:
+            return err
+        where_sql, args, meta = self._build_sales_where(p)
+        cashier_filter = meta['cashier']
+        headers = [
+            'رقم الفاتورة',
+            'التاريخ',
+            'المستخدم',
+            'طريقة الدفع',
+            'الزبون',
+            'الخصم',
+            'المرتجعات',
+            'الإجمالي',
+            'مدفوع كاش',
+            'مدفوع بطاقة',
+            'المسدد من الدين',
+            'الحالة',
+        ]
+        try:
+            with closing(sqlite3.connect(self._path)) as db:
+                cur = db.execute(f'SELECT id, data FROM sales{where_sql} ORDER BY id DESC', tuple(args))
+
+                def row_iter():
+                    while True:
+                        chunk = cur.fetchmany(1000)
+                        if not chunk:
+                            break
+                        for sid, raw in chunk:
+                            try:
+                                s = json.loads(raw)
+                            except Exception:
+                                continue
+                            if cashier_filter and self._sale_cashier_label(s) != cashier_filter:
+                                continue
+                            method = str(s.get('method') or '')
+                            tot = float(s.get('total', 0) or 0)
+                            if 'cashPaid' in s or 'cardPaid' in s:
+                                cash_p = float(s.get('cashPaid', 0) or 0)
+                                card_p = float(s.get('cardPaid', 0) or 0)
+                            elif method == 'بطاقة':
+                                cash_p, card_p = 0.0, tot
+                            elif method == 'آجل':
+                                cash_p, card_p = 0.0, 0.0
+                            else:
+                                cash_p, card_p = tot, 0.0
+                            dt_str = str(s.get('date') or '').replace('T', ' ')[:16]
+                            yield [
+                                f'#{str(sid).zfill(5)}',
+                                dt_str,
+                                str(s.get('cashierName') or s.get('user') or ''),
+                                method,
+                                str(s.get('customerName') or ''),
+                                round(float(s.get('discount', 0) or 0), 2),
+                                round(float(s.get('returnedTotal', 0) or 0), 2),
+                                round(tot, 2),
+                                round(cash_p, 2),
+                                round(card_p, 2),
+                                round(float(s.get('creditPaid', 0) or 0), 2),
+                                'ملغاة' if s.get('voided') else 'مكتملة',
+                            ]
+
+                count = _write_xlsx_file(dest, 'المبيعات', headers, row_iter())
+            return {'ok': True, 'path': str(dest), 'fileName': dest.name, 'count': count}
+        except Exception as exc:
+            return {'ok': False, 'error': 'تعذّر تصدير المبيعات: ' + str(exc)}
+
+    def export_table_rows(self, payload=None):
+        """Exports any full filtered dataset as RTL Excel (.xlsx)."""
+        if not self._role:
+            return {'ok': False, 'error': 'يرجى تسجيل الدخول'}
+        p = payload if isinstance(payload, dict) else {}
+        headers = p.get('headers')
+        rows = p.get('rows')
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            return {'ok': False, 'error': 'بيانات التصدير غير صالحة'}
+        sheet_name = str(p.get('sheetName') or 'البيانات')
+        default_name = p.get('fileName') or f'NIVO-export-{datetime.now().strftime("%Y-%m-%d")}.xlsx'
+        dest, err = self._pick_export_path(default_name, p.get('targetPath'))
+        if err:
+            return err
+        try:
+            count = _write_xlsx_file(dest, sheet_name, headers, rows)
+            return {'ok': True, 'path': str(dest), 'fileName': dest.name, 'count': count}
+        except Exception as exc:
+            return {'ok': False, 'error': 'تعذّر تصدير الملف: ' + str(exc)}
+
+    def void_sale(self, sale_id):
+        """Admin-only atomic void for any sale (hot OR archived historical row)."""
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'إلغاء الفاتورة متاح للأدمن فقط'}
+            try:
+                sid = int(sale_id)
+            except Exception:
+                return {'ok': False, 'error': 'رقم الفاتورة غير صالح'}
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute('SELECT data FROM sales WHERE id=?', (sid,)).fetchone()
+                if not row:
+                    db.rollback()
+                    return {'ok': False, 'error': 'الفاتورة غير موجودة'}
+                sale = json.loads(row[0])
+                if sale.get('voided'):
+                    db.rollback()
+                    return {'ok': False, 'error': 'الفاتورة ملغاة بالفعل'}
+                rev, state = self._read(db)
+                if self._rev != rev:
+                    db.rollback()
+                    return {'ok': False, 'error': 'تغيرت البيانات — أعد تحديث الشاشة'}
+                now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                prod_by_id = {p['id']: p for p in state.get('products', []) if isinstance(p, dict) and 'id' in p}
+                inv_tag = '#' + str(sid).zfill(5)
+                for line in sale.get('items') or []:
+                    pid = line.get('id')
+                    p = prod_by_id.get(pid)
+                    if not p:
+                        continue
+                    old_stock = p['stock']
+                    new_m = _qty_milli(old_stock) + _qty_milli(line.get('qty', 0))
+                    if p.get('unit') == 'weight':
+                        new_stock = _round_qty(new_m / 1000)
+                    elif new_m % 1000 == 0:
+                        new_stock = int(new_m // 1000)
+                    else:
+                        new_stock = _round_qty(new_m / 1000)
+                    p['stock'] = new_stock
+                    state['moves'].insert(0, {
+                        'date': now_iso,
+                        'name': p.get('name', line.get('name', '')),
+                        'from': old_stock,
+                        'to': new_stock,
+                        'reason': f'إلغاء فاتورة {inv_tag}',
+                    })
+                sale['voided'] = True
+                self._update_sale_row(db, sale)
+                data = self._strip_meta(state)
+                db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1', (json.dumps(data, ensure_ascii=False),))
+                db.commit()
+                self._rev += 1
+                state['sales'] = self._load_hot_sales(db, state)
+                return {'ok': True, 'state': state, 'sale': sale}
+            except Exception as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                return {'ok': False, 'error': 'تعذّر إلغاء الفاتورة: ' + str(exc)}
 
     def login(self, role, pin):
         with self._lock, closing(sqlite3.connect(self._path)) as db:
@@ -818,7 +1484,7 @@ class StoreAPI:
                 self._retry = time.monotonic() + 1
                 return None
             self._role = role
-            self._actor_name = role
+            self._actor_name = self._get_admin_display_name(db) if role == ADMIN else role
             self._actor_id = None
             self._permissions = (
                 {k: True for k in DEFAULT_CASHIER_PERMS}
@@ -855,11 +1521,12 @@ class StoreAPI:
                 self._permissions = perms
                 self._rev, state = self._read(db)
                 return {'ok': True, 'role': CASHIER, 'actorName': row[1], 'permissions': perms, 'state': state}
-            role = ADMIN if account_type == 'admin' else CASHIER
-            st = self.login(role, pin)
+            if account_type != 'admin':
+                return {'ok': False, 'error': 'الحساب الافتراضي "كاشير" تم إيقافه — اطلب من الأدمن إنشاء حساب كاشير خاص بك'}
+            st = self.login(ADMIN, pin)
             if st is None:
                 return {'ok': False, 'error': 'كلمة المرور غير صحيحة'}
-            return {'ok': True, 'role': role, 'actorName': role, 'permissions': self._permissions, 'state': st}
+            return {'ok': True, 'role': ADMIN, 'actorName': self._actor_name, 'permissions': self._permissions, 'state': st}
 
     def logout(self):
         with self._lock:
@@ -1452,6 +2119,7 @@ class StoreAPI:
                     'id': int(time.time() * 1000),
                     'date': now_iso,
                     'user': self._role,
+                    'cashierName': str(self._actor_name or self._role or '').strip(),
                     'customerId': customer_id,
                     'customerName': customer['name'],
                     'amount': amount_c / 100,
@@ -1567,6 +2235,7 @@ class StoreAPI:
                         'id': int(time.time() * 1000),
                         'date': now_iso,
                         'user': self._role,
+                        'cashierName': str(self._actor_name or self._role or '').strip(),
                         'customerId': customer['id'],
                         'customerName': customer['name'],
                         'amount': init_val,
@@ -2100,7 +2769,7 @@ class StoreAPI:
                     'ok': True,
                     'path': str(p.resolve()),
                     'fileName': p.name,
-                    'name': str(state.get('name') or 'codex'),
+                    'name': str(state.get('name') or 'NIVO'),
                     'productsCount': len([x for x in state['products'] if not x.get('hidden')]),
                     'salesCount': len(sales_rows),
                     'expensesCount': len(expenses) if isinstance(expenses, list) else 0,

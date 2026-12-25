@@ -2587,7 +2587,7 @@ header {
 
 .reports-tabs {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
   background: #f4f7f9;
   padding: 4px;
@@ -2597,12 +2597,12 @@ header {
 .reports-tabs button {
   min-height: 44px;
   border-radius: 9px;
-  padding: 0 10px;
-  font-size: 13.5px;
+  padding: 0 8px;
+  font-size: 13px;
   font-weight: 700;
   color: #516070;
   background: transparent;
-  gap: 7px;
+  gap: 6px;
   white-space: nowrap;
 }
 
@@ -2828,6 +2828,15 @@ header {
   border: 1px dashed var(--edge);
   border-radius: 12px;
   font-size: 13.5px;
+}
+
+.report-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: 100%;
 }
 
 .report-view-switch {
@@ -8435,413 +8444,591 @@ tr.row-danger td {
   }
 }
 
-/* Purchases Toolbar & Dedicated A4 Print Sheet */
-.pur-toolbar {
+
+/* =====================================================================
+   Reusable Pagination Bar (pg-*) & Export Menu (exp-*)
+   ===================================================================== */
+
+.pg-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  margin-top: 12px;
+  padding: 12px 16px;
+  background: #ffffff;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  box-shadow: 0 1px 3px rgba(20, 35, 50, 0.04);
 }
 
-.pur-search-box {
-  flex: 1 1 300px;
-  max-width: 480px;
-  height: 44px;
-}
-
-.pur-filter-chips {
+.pg-info {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  font-size: 13.5px;
+  color: #3d4d5d;
 }
 
-.purchase-print-sheet {
-  display: none;
+.pg-info strong {
+  color: #17232f;
+}
+
+.pg-sep {
+  color: #b4c0cb;
+}
+
+.pg-range {
+  color: var(--muted);
+  direction: ltr;
+}
+
+.pg-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pg-pages {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 40px;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid #d7e0e6;
+  background: #ffffff;
+  color: #2f3e4d;
+  font-size: 13.5px;
+  font-weight: 700;
+  flex: 0 0 auto;
+  width: auto !important;
+  margin: 0 !important;
+  touch-action: manipulation;
+}
+
+.pg-btn:hover:not(:disabled):not(.is-active) {
+  background: #f2faf6;
+  border-color: #8dd1b9;
+  color: var(--green);
+}
+
+.pg-btn.is-active {
+  background: var(--green);
+  border-color: var(--green);
+  color: #ffffff !important;
+}
+
+.pg-num {
+  padding: 0 10px;
+  direction: ltr;
+}
+
+.pg-dots {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  color: var(--muted);
+  font-weight: 800;
+}
+
+.pg-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-inline-start: 4px;
+}
+
+.pg-jump input {
+  width: 68px !important;
+  height: 40px !important;
+  margin: 0 !important;
+  padding: 0 8px !important;
+  border: 1px solid #d7e0e6 !important;
+  border-radius: 10px !important;
+  text-align: center;
+  font-weight: 700;
+  font-size: 13.5px;
+  background: #f8fafb !important;
+}
+
+.pg-jump-btn {
+  padding: 0 12px;
+  background: #f4f7f9;
+}
+
+.pg-size {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 7px;
+  font-size: 13px;
+  color: #4f5f6f;
+  font-weight: 600;
+}
+
+.pg-size select {
+  width: auto !important;
+  min-width: 72px;
+  height: 40px !important;
+  margin: 0 !important;
+  padding: 0 10px !important;
+  border-radius: 10px !important;
+  border: 1px solid #d7e0e6 !important;
+  background: #f8fafb !important;
+  font-weight: 700;
+  color: #17232f;
+}
+
+.sales-range-kpis {
+  margin-bottom: 14px;
+}
+
+/* Export CSV / Excel Dropdown Menu */
+.exp-menu {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.exp-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 42px;
+  padding: 0 15px !important;
+  border-radius: 11px;
+  border: 1.5px solid #8fd1ba;
+  background: #f2fbf7;
+  color: #087a56;
+  font-size: 13.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  width: auto !important;
+  margin: 0 !important;
+}
+
+.exp-trigger:hover:not(:disabled) {
+  background: #e2f7ee;
+  border-color: var(--green);
+  color: #066346;
+}
+
+.exp-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 230px;
+  background: #ffffff;
+  border: 1px solid var(--edge);
+  border-radius: 13px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  padding: 6px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.exp-item {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 10px;
+  width: 100% !important;
+  padding: 10px 12px !important;
+  border-radius: 9px;
+  border: none;
+  background: transparent;
+  color: #17232f;
+  text-align: right;
+  white-space: normal;
+}
+
+.exp-item:hover {
+  background: #effaf5;
+  color: var(--green);
+}
+
+.exp-item > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.3;
+}
+
+.exp-item strong {
+  font-size: 13.5px;
+}
+
+.exp-item small {
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 @media print {
-  body.printing-purchase #root > .manager {
-    display: block !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    background: #ffffff !important;
-  }
-
-  body.printing-purchase #root > :not(.manager),
-  body.printing-purchase .manager > :not(.purchase-print-sheet) {
+  .pg-bar,
+  .exp-menu {
     display: none !important;
   }
+}
 
-  body.printing-purchase .purchase-print-sheet {
-    display: block !important;
-    padding: 14mm;
-    color: #000000;
-    background: #ffffff;
-    font-size: 12.5px;
-    line-height: 1.5;
-  }
+/* =====================================================================
+   Cashier Report Filter & Settlement Card (cashier-*) + A4 Print Sheet
+   ===================================================================== */
 
-  body.printing-purchase .pur-print-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    border-bottom: 2px solid #222222;
-    padding-bottom: 10px;
-    margin-bottom: 14px;
-  }
-
-  body.printing-purchase .pur-print-head h1 {
-    font-size: 20px;
-    margin: 0;
-  }
-
-  body.printing-purchase .pur-print-invno {
-    text-align: left;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  body.printing-purchase .pur-print-meta {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 14px;
-    padding: 8px 10px;
-    border: 1px solid #cccccc;
-    border-radius: 6px;
-  }
-
-/* Purchases Toolbar & Dedicated A4 Print Sheet */
-.pur-toolbar {
+.cashier-filter-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  gap: 12px;
+  background: #ffffff;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  padding: 12px 16px;
 }
 
-.pur-search-box {
-  flex: 1 1 300px;
-  max-width: 480px;
-  height: 44px;
+.cashier-filter-label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 700;
+  color: #17232f;
+  margin: 0;
 }
 
-.pur-filter-chips {
-  display: flex;
+.cashier-filter-label select {
+  min-width: 220px;
+  min-height: 42px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.cashier-filter-actions {
+  display: inline-flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.purchase-print-sheet {
-  display: none;
-}
-
-@media print {
-  body.printing-purchase #root > .manager {
-    display: block !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    background: #ffffff !important;
-  }
-
-  body.printing-purchase #root > :not(.manager),
-  body.printing-purchase .manager > :not(.purchase-print-sheet) {
-    display: none !important;
-  }
-
-  body.printing-purchase .purchase-print-sheet {
-    display: block !important;
-    padding: 14mm;
-    color: #000000;
-    background: #ffffff;
-    font-size: 12.5px;
-    line-height: 1.5;
-  }
-
-  body.printing-purchase .pur-print-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    border-bottom: 2px solid #222222;
-    padding-bottom: 10px;
-    margin-bottom: 14px;
-  }
-
-  body.printing-purchase .pur-print-head h1 {
-    font-size: 20px;
-    margin: 0;
-  }
-
-  body.printing-purchase .pur-print-invno {
-    text-align: left;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  body.printing-purchase .pur-print-meta {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 14px;
-    padding: 8px 10px;
-    border: 1px solid #cccccc;
-    border-radius: 6px;
-  }
-
-  body.printing-purchase .pur-print-meta > div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  body.printing-purchase .pur-print-table {
-    width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 14px;
-    font-size: 11.5px;
-  }
-
-  body.printing-purchase .pur-print-table th,
-  body.printing-purchase .pur-print-table td {
-    border: 1px solid #bbbbbb;
-    padding: 6px 8px;
-    text-align: right;
-  }
-
-  body.printing-purchase .pur-print-table th {
-    background: #f2f2f2;
-  }
-
-  body.printing-purchase .pur-print-totals {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 14px;
-    justify-content: space-between;
-    border: 1.5px solid #222222;
-    border-radius: 6px;
-    padding: 10px 14px;
-    margin-bottom: 14px;
-  }
-
-  body.printing-purchase .pur-print-totals > div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  body.printing-purchase .pur-print-totals .is-due strong {
-    color: #b42318;
-  }
-
-  body.printing-purchase .pur-print-payments h3 {
-    font-size: 14px;
-    margin: 0 0 6px;
-  }
-
-  body.printing-purchase .pur-print-note {
-    border: 1px dashed #999999;
-    padding: 8px 10px;
-    border-radius: 6px;
-  }
-}
-
-  body.printing-purchase .pur-print-meta > div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  body.printing-purchase .pur-print-table {
-    width: 100%;
-    border-collapse: collapse;
-    margin-bottom: 14px;
-    font-size: 11.5px;
-  }
-
-  body.printing-purchase .pur-print-table th,
-  body.printing-purchase .pur-print-table td {
-    border: 1px solid #bbbbbb;
-    padding: 6px 8px;
-    text-align: right;
-  }
-
-  body.printing-purchase .pur-print-table th {
-    background: #f2f2f2;
-  }
-
-  body.printing-purchase .pur-print-totals {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 14px;
-    justify-content: space-between;
-    border: 1.5px solid #222222;
-    border-radius: 6px;
-    padding: 10px 14px;
-    margin-bottom: 14px;
-  }
-
-  body.printing-purchase .pur-print-totals > div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  body.printing-purchase .pur-print-totals .is-due strong {
-    color: #b42318;
-  }
-
-  body.printing-purchase .pur-print-payments h3 {
-    font-size: 14px;
-    margin: 0 0 6px;
-  }
-
-  body.printing-purchase .pur-print-note {
-    border: 1px dashed #999999;
-    padding: 8px 10px;
-    border-radius: 6px;
-  }
-}
-
-/* Purchases Toolbar & Dedicated A4 Print Sheet */
-.pur-toolbar {
-  display: flex;
+.cashier-print-btn {
+  display: inline-flex;
   align-items: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+.cashier-settlement-card {
+  background: #ffffff;
+  border: 1.5px solid #bfe8d7;
+  border-radius: 16px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 4px 16px rgba(0, 137, 97, 0.06);
+}
+
+.cashier-settle-head {
+  display: flex;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
 }
 
-.pur-search-box {
-  flex: 1 1 300px;
-  max-width: 480px;
-  height: 44px;
+.cashier-settle-head h3 {
+  margin: 0;
+  font-size: 17px;
+  color: #17232f;
 }
 
-.pur-filter-chips {
+.cashier-settle-head h3 span {
+  color: var(--green);
+}
+
+.cashier-settle-head small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.cashier-settle-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.cashier-settle-tile {
+  background: #f8fafc;
+  border: 1px solid #e6edf2;
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cashier-settle-tile span {
+  font-size: 12.5px;
+  color: #516070;
+  font-weight: 700;
+}
+
+.cashier-settle-tile b {
+  font-size: 19px;
+  color: #17232f;
+}
+
+.cashier-settle-tile small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.cashier-settle-tile.is-highlight {
+  background: #eefbf5;
+  border-color: #9fe0c4;
+}
+
+.cashier-settle-tile.is-danger {
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+
+.cashier-settle-tile.is-warn {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.cashier-credit-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-top: 1px solid #e6edf2;
+  padding-top: 12px;
+}
+
+.cashier-picker-empty {
+  background: #ffffff;
+  border: 1px dashed var(--edge);
+  border-radius: 16px;
+  padding: 42px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: #516070;
+}
+
+.cashier-picker-empty h3 {
+  margin: 0;
+  font-size: 18px;
+  color: #17232f;
+}
+
+.cashier-picker-empty p {
+  margin: 0;
+  max-width: 540px;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+.cashier-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.cashier-chip-btn {
+  min-width: 120px;
+  min-height: 44px;
+  padding: 0 20px;
+  font-weight: 700;
+}
+
+.cashier-settlement-head-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
   flex-wrap: wrap;
+  gap: 10px;
+  padding: 2px 4px;
 }
 
-.purchase-print-sheet {
+.cashier-settlement-head-bar h3 {
+  margin: 0;
+  font-size: 18px;
+  color: #17232f;
+}
+
+.cashier-settlement-head-bar h3 span {
+  color: var(--green);
+}
+
+.cashier-settlement-head-bar small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.cashier-drawer-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 18px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 13.5px;
+  color: #17232f;
+}
+
+.cashier-credit-card {
+  background: #ffffff;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cashier-table-title {
+  font-size: 15px;
+  color: #17232f;
+}
+
+.cashier-credit-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  background: #f8fafc;
+  border: 1px solid #e6edf2;
+  border-radius: 10px;
+  padding: 10px 14px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #17232f;
+}
+
+.cashier-print-sheet {
   display: none;
 }
 
 @media print {
-  body.printing-purchase #root > .manager {
-    display: block !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    background: #ffffff !important;
-  }
-
-  body.printing-purchase #root > :not(.manager),
-  body.printing-purchase .manager > :not(.purchase-print-sheet) {
+  body.printing-cashier-report #root {
     display: none !important;
   }
 
-  body.printing-purchase .purchase-print-sheet {
+  body.printing-cashier-report .cashier-print-sheet {
     display: block !important;
     padding: 14mm;
-    color: #000000;
     background: #ffffff;
+    color: #000000;
     font-size: 12.5px;
     line-height: 1.5;
   }
 
-  body.printing-purchase .pur-print-head {
+  body.printing-cashier-report .cps-head {
     display: flex;
-    align-items: flex-start;
     justify-content: space-between;
+    align-items: flex-start;
     border-bottom: 2px solid #222222;
     padding-bottom: 10px;
     margin-bottom: 14px;
   }
 
-  body.printing-purchase .pur-print-head h1 {
+  body.printing-cashier-report .cps-head h1 {
     font-size: 20px;
-    margin: 0;
+    margin: 0 0 2px;
   }
 
-  body.printing-purchase .pur-print-invno {
-    text-align: left;
+  body.printing-cashier-report .cps-meta-right {
     display: flex;
     flex-direction: column;
     gap: 2px;
+    text-align: left;
   }
 
-  body.printing-purchase .pur-print-meta {
+  body.printing-cashier-report .cps-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 14px;
-    padding: 8px 10px;
-    border: 1px solid #cccccc;
-    border-radius: 6px;
+    gap: 8px;
+    margin-bottom: 12px;
   }
 
-  body.printing-purchase .pur-print-meta > div {
+  body.printing-cashier-report .cps-grid > div {
+    border: 1px solid #bbbbbb;
+    border-radius: 6px;
+    padding: 8px 10px;
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
 
-  body.printing-purchase .pur-print-table {
+  body.printing-cashier-report .cps-grid .cps-total {
+    border: 2px solid #000000;
+    background: #f2f2f2;
+  }
+
+  body.printing-cashier-report .cps-note,
+  body.printing-cashier-report .cps-credit-summary {
+    border: 1px solid #cccccc;
+    border-radius: 6px;
+    padding: 8px 12px;
+    margin-bottom: 12px;
+  }
+
+  body.printing-cashier-report .cps-table {
     width: 100%;
     border-collapse: collapse;
-    margin-bottom: 14px;
+    margin-bottom: 16px;
     font-size: 11.5px;
   }
 
-  body.printing-purchase .pur-print-table th,
-  body.printing-purchase .pur-print-table td {
+  body.printing-cashier-report .cps-table th,
+  body.printing-cashier-report .cps-table td {
     border: 1px solid #bbbbbb;
     padding: 6px 8px;
     text-align: right;
   }
 
-  body.printing-purchase .pur-print-table th {
+  body.printing-cashier-report .cps-table th {
     background: #f2f2f2;
   }
 
-  body.printing-purchase .pur-print-totals {
+  body.printing-cashier-report .cps-sign {
     display: flex;
-    flex-wrap: wrap;
-    gap: 14px;
     justify-content: space-between;
-    border: 1.5px solid #222222;
-    border-radius: 6px;
-    padding: 10px 14px;
-    margin-bottom: 14px;
-  }
-
-  body.printing-purchase .pur-print-totals > div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  body.printing-purchase .pur-print-totals .is-due strong {
-    color: #b42318;
-  }
-
-  body.printing-purchase .pur-print-payments h3 {
-    font-size: 14px;
-    margin: 0 0 6px;
-  }
-
-  body.printing-purchase .pur-print-note {
-    border: 1px dashed #999999;
-    padding: 8px 10px;
-    border-radius: 6px;
+    margin-top: 28px;
+    font-size: 13px;
   }
 }

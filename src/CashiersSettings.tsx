@@ -9,6 +9,7 @@ import {
   Copy,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Eye,
   EyeOff,
 } from "lucide-react";
@@ -25,6 +26,21 @@ import { migrateStore } from "./utils/inventory";
 
 export const DEMO_CASHIERS_KEY = "nivo-demo-cashiers";
 export const DEMO_RECOVERY_KEY = "nivo-demo-recovery";
+export const DEMO_ADMIN_NAME_KEY = "nivo-demo-admin-name";
+
+export function getDemoAdminName(): string {
+  try {
+    const val = (localStorage.getItem(DEMO_ADMIN_NAME_KEY) || "").trim();
+    return val || "أدمن";
+  } catch {
+    return "أدمن";
+  }
+}
+
+export function setDemoAdminName(name: string) {
+  const clean = name.trim() || "أدمن";
+  localStorage.setItem(DEMO_ADMIN_NAME_KEY, clean);
+}
 
 export const DEFAULT_PERMISSIONS: CashierPermissions = {
   canReturn: true,
@@ -72,10 +88,23 @@ type Props = {
   db: Store;
   onUpdateStore: (next: Store) => void;
   notify: (t: string) => void;
+  onAdminNameChange?: (name: string) => void;
+  onChangeDemoAdminPin?: (pin: string) => void;
 };
 
-export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
+export default function CashiersSettings({
+  db,
+  onUpdateStore,
+  notify,
+  onAdminNameChange,
+  onChangeDemoAdminPin,
+}: Props) {
   const [cashiers, setCashiers] = useState<CashierAccount[]>([]);
+  const [adminDisplayName, setAdminDisplayName] = useState("أدمن");
+  const [adminFormOpen, setAdminFormOpen] = useState(false);
+  const [adminNameDraft, setAdminNameDraft] = useState("");
+  const [adminPinDraft, setAdminPinDraft] = useState("");
+  const [showAdminPin, setShowAdminPin] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [name, setName] = useState("");
@@ -92,19 +121,24 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
     async function load() {
       if (desktop) {
         try {
-          const [res, rk] = await Promise.all([
+          const [res, rk, adm] = await Promise.all([
             api().get_cashiers(),
             api().has_recovery_key(),
+            api().get_admin_account?.(),
           ]);
           if (!alive) return;
           if (res?.ok && Array.isArray(res.cashiers)) setCashiers(res.cashiers);
           setHasRecovery(Boolean(rk));
+          if (adm?.ok && typeof adm.name === "string" && adm.name.trim()) {
+            setAdminDisplayName(adm.name.trim());
+          }
         } catch (err) {
           console.error("Failed to load cashiers:", err);
         }
       } else {
         setCashiers(loadDemoCashiers());
         setHasRecovery(Boolean(localStorage.getItem(DEMO_RECOVERY_KEY)));
+        setAdminDisplayName(getDemoAdminName());
       }
     }
     load();
@@ -113,7 +147,68 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
     };
   }, []);
 
+  function openAdminEdit() {
+    setFormOpen(false);
+    setAdminNameDraft(adminDisplayName);
+    setAdminPinDraft("");
+    setShowAdminPin(false);
+    setStatusMsg(null);
+    setAdminFormOpen(true);
+  }
+
+  async function saveAdminAccount() {
+    setStatusMsg(null);
+    const cleanName = adminNameDraft.trim();
+    if (!cleanName) {
+      return setStatusMsg({ ok: false, text: "أدخل اسم الأدمن" });
+    }
+    if (cleanName.length > 64) {
+      return setStatusMsg({ ok: false, text: "اسم الأدمن طويل جداً (الحد الأقصى 64 حرفاً)" });
+    }
+    if (adminPinDraft && ( !adminPinDraft.trim() || adminPinDraft.length < 4 || adminPinDraft.length > 128)) {
+      return setStatusMsg({ ok: false, text: "كلمة مرور الأدمن يجب أن تكون 4 خانات على الأقل" });
+    }
+    if (cleanName === adminDisplayName && !adminPinDraft) {
+      return setStatusMsg({ ok: false, text: "لم يتم تغيير الاسم أو كلمة المرور" });
+    }
+    setBusy(true);
+    try {
+      if (desktop) {
+        const res = await api().save_admin_account({
+          name: cleanName,
+          pin: adminPinDraft,
+        });
+        if (!res?.ok) {
+          return setStatusMsg({ ok: false, text: res?.error || "تعذّر تحديث حساب الأدمن" });
+        }
+        const savedName = (res.adminName || cleanName).trim();
+        setAdminDisplayName(savedName);
+        onAdminNameChange?.(savedName);
+        if (res.state) onUpdateStore(migrateStore(res.state, demo));
+      } else {
+        if (cashiers.some((c) => c.name.trim().toLowerCase() === cleanName.toLowerCase())) {
+          return setStatusMsg({ ok: false, text: "هذا الاسم مستخدم لحساب كاشير — اختر اسماً آخر" });
+        }
+        setDemoAdminName(cleanName);
+        setAdminDisplayName(cleanName);
+        onAdminNameChange?.(cleanName);
+        if (adminPinDraft) onChangeDemoAdminPin?.(adminPinDraft);
+      }
+      setAdminPinDraft("");
+      setAdminFormOpen(false);
+      setStatusMsg({ ok: true, text: "تم تحديث حساب الأدمن بنجاح" });
+      notify("تم تحديث حساب الأدمن بنجاح");
+    } catch (err) {
+      console.error("save_admin_account failed:", err);
+      const detail = err instanceof Error ? err.message : "خطأ غير متوقع";
+      setStatusMsg({ ok: false, text: `تعذّر تحديث حساب الأدمن: ${detail}` });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function openNew() {
+    setAdminFormOpen(false);
     setEditId(null);
     setName("");
     setPin("");
@@ -123,6 +218,7 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
   }
 
   function openEdit(c: CashierAccount) {
+    setAdminFormOpen(false);
     setEditId(c.id);
     setName(c.name);
     setPin("");
@@ -134,8 +230,15 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
   async function saveAccount() {
     setStatusMsg(null);
     const cleanName = name.trim();
-    if (!cleanName || cleanName === "أدمن") {
-      return setStatusMsg({ ok: false, text: "أدخل اسماً صالحاً للكاشير" });
+    if (
+      !cleanName ||
+      cleanName.toLowerCase() === "أدمن" ||
+      cleanName.toLowerCase() === adminDisplayName.trim().toLowerCase()
+    ) {
+      return setStatusMsg({
+        ok: false,
+        text: "أدخل اسماً صالحاً للكاشير (مختلفاً عن اسم الأدمن)",
+      });
     }
     if (!editId && pin.length < 4) {
       return setStatusMsg({ ok: false, text: "كلمة المرور يجب أن تكون 4 خانات على الأقل" });
@@ -275,8 +378,8 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
     <div className="cashiers-settings-stack">
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <small>
-          أنشئ حساباً مستقلاً لكل كاشير بكلمة مرور خاصة وصلاحيات محددة (الحساب
-          الافتراضي "كاشير" يبقى متاحاً للتوافق).
+          عدّل اسم أو كلمة مرور الأدمن، وأنشئ حساباً مستقلاً لكل كاشير بكلمة مرور
+          خاصة وصلاحيات محددة.
         </small>
         <button type="button" className="mini-btn is-pay-trigger" onClick={openNew}>
           <Plus size={14} />
@@ -287,6 +390,84 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
       {statusMsg && (
         <div className={"status-banner " + (statusMsg.ok ? "is-ok" : "is-error")}>
           {statusMsg.text}
+        </div>
+      )}
+
+      {/* Admin Account Row */}
+      <div className="cashier-row">
+        <div>
+          <div className="flex items-center gap-2">
+            <ShieldCheck size={15} />
+            <strong>{adminDisplayName}</strong>
+            <span className="status-pill is-ok">أدمن</span>
+          </div>
+          <small>صلاحيات كاملة لإدارة النظام والمستخدمين والإعدادات</small>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            className="mini-btn"
+            disabled={busy}
+            onClick={openAdminEdit}
+          >
+            <Pencil size={13} />
+            تعديل
+          </button>
+        </div>
+      </div>
+
+      {adminFormOpen && (
+        <div className="cashier-form-card">
+          <strong>تعديل حساب الأدمن</strong>
+          <div className="grid-2">
+            <label>
+              اسم الأدمن (يظهر بالدخول والواجهة)
+              <input
+                maxLength={64}
+                placeholder="مثال: أحمد"
+                value={adminNameDraft}
+                onChange={(e) => setAdminNameDraft(e.target.value)}
+              />
+            </label>
+            <label>
+              كلمة مرور جديدة (اتركها فارغة للإبقاء)
+              <div className="password-field">
+                <input
+                  type={showAdminPin ? "text" : "password"}
+                  maxLength={128}
+                  autoComplete="new-password"
+                  placeholder="4–128 خانة"
+                  value={adminPinDraft}
+                  onChange={(e) => setAdminPinDraft(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="eye-btn"
+                  aria-label={showAdminPin ? "إخفاء كلمة المرور" : "إظهار كلمة المرور"}
+                  onClick={() => setShowAdminPin((v) => !v)}
+                >
+                  {showAdminPin ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </label>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="primary"
+              disabled={busy}
+              onClick={saveAdminAccount}
+            >
+              حفظ حساب الأدمن
+            </button>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => setAdminFormOpen(false)}
+            >
+              إلغاء
+            </button>
+          </div>
         </div>
       )}
 
@@ -349,7 +530,9 @@ export default function CashiersSettings({ db, onUpdateStore, notify }: Props) {
       )}
 
       {cashiers.length === 0 ? (
-        <div className="empty-inline">لا توجد حسابات كاشير إضافية بعد.</div>
+        <div className="empty-inline">
+          لا توجد حسابات كاشير بعد — اضغط «+ إضافة كاشير» لإنشاء أول حساب.
+        </div>
       ) : (
         <div className="cashiers-list">
           {cashiers.map((c) => (

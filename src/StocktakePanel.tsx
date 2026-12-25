@@ -2007,7 +2007,7 @@ export default function StocktakePanel({
             {reviewSession.title ? ` — ${reviewSession.title}` : ""}
           </h1>
           <div className="st-print-meta">
-            <span>المحل: {db.name}</span>
+            <span>اسم الفاتورة: {db.name || "NIVO"}</span>
             <span>الحالة: {sessionStatusLabel(reviewSession.status)}</span>
             <span>البدء: {dateText(reviewSession.createdAt)}</span>
             <span>بواسطة: {reviewSession.createdBy}</span>

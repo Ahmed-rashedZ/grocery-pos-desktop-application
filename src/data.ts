@@ -125,6 +125,7 @@ export type DebtPayment = {
   id: number;
   date: string;
   user: string;
+  cashierName?: string;
   customerId: number;
   customerName: string;
   amount: number;
@@ -154,6 +155,7 @@ export type AuthAuditEntry = {
   date: string;
   user: string;
   action:
+    | "admin_updated"
     | "admin_pin_reset"
     | "recovery_key_regenerated"
     | "cashier_created"
@@ -329,7 +331,7 @@ const rows: [
   [17, "تفاح أخضر", 6, 6.5, 18.5, true, undefined, 6],
 ];
 export const demo: Store = {
-  name: "codex",
+  name: "NIVO",
   width: 80,
   auto: false,
   lowStockThreshold: DEFAULT_LOW_STOCK_THRESHOLD,

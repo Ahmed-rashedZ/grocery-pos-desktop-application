@@ -43,6 +43,14 @@ import {
 import { calcMargin, getStoreThresholds, migrateStore } from "./utils/inventory";
 import { todayISO } from "./utils/expenses";
 import { TouchKeyboardButton } from "./TouchKeyboard";
+import PaginationBar from "./PaginationBar";
+import ExportMenu from "./ExportMenu";
+import {
+  buildExportFileName,
+  exportRowsFile,
+  formatPurchasesExport,
+  type ExportFormat,
+} from "./utils/exportData";
 import {
   formatQty,
   isWeighted,
@@ -206,9 +214,11 @@ export default function PurchasesPanel({
   const [working, setWorking] = useState(false);
   const [confirmMismatchOpen, setConfirmMismatchOpen] = useState(false);
 
-  // List filter, search & printing
+  // List filter, search, pagination & printing
   const [listFilter, setListFilter] = useState<"all" | "credit" | "paid">("all");
   const [listQuery, setListQuery] = useState("");
+  const [purPage, setPurPage] = useState(1);
+  const [purPageSize, setPurPageSize] = useState(20);
   const [printingInv, setPrintingInv] = useState<PurchaseInvoice | null>(null);
   const listSearchRef = useRef<HTMLInputElement | null>(null);
 
@@ -419,6 +429,42 @@ export default function PurchasesPanel({
       );
     });
   }, [purchases, listFilter, listQuery]);
+
+  useEffect(() => {
+    setPurPage(1);
+  }, [listFilter, listQuery, purPageSize]);
+
+  useEffect(() => {
+    const maxPage = Math.max(1, Math.ceil(filteredPurchases.length / purPageSize));
+    if (purPage > maxPage) setPurPage(maxPage);
+  }, [filteredPurchases.length, purPageSize, purPage]);
+
+  const pagedPurchases = useMemo(
+    () =>
+      filteredPurchases.slice(
+        (purPage - 1) * purPageSize,
+        purPage * purPageSize,
+      ),
+    [filteredPurchases, purPage, purPageSize],
+  );
+
+  async function handleExportPurchases(fmt: ExportFormat) {
+    const payload = formatPurchasesExport(filteredPurchases);
+    await exportRowsFile({
+      format: fmt,
+      fileName: buildExportFileName("المشتريات", {
+        filterLabel:
+          listFilter === "credit"
+            ? "آجل"
+            : listFilter === "paid"
+              ? "مدفوعة"
+              : undefined,
+        ext: fmt,
+      }),
+      ...payload,
+      notify,
+    });
+  }
 
   // Expected supplier invoice total reconciliation
   const expectedTotalNum = useMemo(() => {
@@ -1012,10 +1058,10 @@ export default function PurchasesPanel({
       unit: (isWeight ? "weight" : "piece") as "piece" | "weight",
       ...(isBox && boxSizeNum
         ? {
-            boxSize: boxSizeNum,
-            boxCost: round(costRaw),
-            boxPrice: round(priceRaw),
-          }
+          boxSize: boxSizeNum,
+          boxCost: round(costRaw),
+          boxPrice: round(priceRaw),
+        }
         : {}),
       cost: unitCost,
       price: unitPrice,
@@ -1389,6 +1435,10 @@ export default function PurchasesPanel({
                 <span className="stk-chip-num">{cnt}</span>
               </button>
             ))}
+            <ExportMenu
+              disabled={filteredPurchases.length === 0}
+              onExport={handleExportPurchases}
+            />
           </div>
         </div>
       )}
@@ -1422,7 +1472,7 @@ export default function PurchasesPanel({
               </tr>
             </thead>
             <tbody>
-              {filteredPurchases.map((inv) => {
+              {pagedPurchases.map((inv) => {
                 const rem = getPurchaseRemaining(inv);
                 const expProfit =
                   inv.expectedProfit !== undefined
@@ -1551,6 +1601,20 @@ export default function PurchasesPanel({
           </table>
         )}
       </div>
+
+      {filteredPurchases.length > 0 && (
+        <PaginationBar
+          page={purPage}
+          pageSize={purPageSize}
+          totalItems={filteredPurchases.length}
+          unitLabel="فاتورة"
+          onPageChange={setPurPage}
+          onPageSizeChange={(sz) => {
+            setPurPageSize(sz);
+            setPurPage(1);
+          }}
+        />
+      )}
 
       {/* ===== 2-STEP PURCHASE INVOICE MODAL (CREATE / EDIT) ===== */}
       {modalOpen && (
@@ -2071,7 +2135,7 @@ export default function PurchasesPanel({
                             Math.round(defaultSalePriceFor(p, it.mode) * 100) ||
                             (isBoxLine &&
                               Math.round(it.unitSaleEntered * 100) !==
-                                Math.round(p.price * 100)));
+                              Math.round(p.price * 100)));
                         const costLabel =
                           it.mode === "box"
                             ? "شراء الصندوق"

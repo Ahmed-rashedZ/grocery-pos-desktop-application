@@ -35,7 +35,6 @@ import {
   ShieldCheck,
   Wallet,
   Eye,
-  EyeOff,
   Tag,
   Check,
   ScanBarcode,
@@ -56,6 +55,18 @@ import { TouchKeyboardButton } from "./TouchKeyboard";
 import CashiersSettings from "./CashiersSettings";
 import ImportWizard from "./ImportWizard";
 import StocktakePanel from "./StocktakePanel";
+import PaginationBar from "./PaginationBar";
+import ExportMenu from "./ExportMenu";
+import {
+  buildExportFileName,
+  exportRowsFile,
+  exportSalesFile,
+  formatExpensesExport,
+  formatInventoryExport,
+  formatMovesExport,
+  formatProductsExport,
+  type ExportFormat,
+} from "./utils/exportData";
 import {
   calcMargin,
   cleanNonNegativeInt,
@@ -104,6 +115,7 @@ type Props = {
   save: (s: Store) => Promise<boolean>;
   onRestore: (s: Store) => void;
   onUpdateStore?: (s: Store) => void;
+  onAdminNameChange?: (name: string) => void;
   notify: (s: string) => void;
   openReceipt: (s: Sale) => void;
   onRequestCloseShift?: (sh: Shift) => void;
@@ -267,6 +279,7 @@ export default function Manager({
   save,
   onRestore,
   onUpdateStore,
+  onAdminNameChange,
   notify,
   admin,
   user,
@@ -290,10 +303,6 @@ export default function Manager({
       text: string;
     } | null>(null),
     [restorePreview, setRestorePreview] = useState<BackupPreview | null>(null),
-    [showSettingsPins, setShowSettingsPins] = useState(false),
-    [pinStatus, setPinStatus] = useState<{ ok: boolean; text: string } | null>(
-      null,
-    ),
     [catModalOpen, setCatModalOpen] = useState(false),
     [inlineCatOpen, setInlineCatOpen] = useState(false),
     [newCatName, setNewCatName] = useState(""),
@@ -302,8 +311,11 @@ export default function Manager({
     [scanFlash, setScanFlash] = useState(false),
     [scaleDraft, setScaleDraft] = useState(() => getScaleConfig(db)),
     [sampleScaleCode, setSampleScaleCode] = useState("2010018002509"),
-    [archiveSales, setArchiveSales] = useState<{ items: Sale[]; total: number } | null>(null),
+    [archiveSales, setArchiveSales] = useState<{ items: Sale[]; total: number; summary?: { salesCount: number; revenue: number; cashTotal: number; cardTotal: number; creditSalesTotal: number; creditOutstandingTotal: number; returnedTotal: number } } | null>(null),
     [archiveLoading, setArchiveLoading] = useState(false),
+    [currentPage, setCurrentPage] = useState(1),
+    [pageSize, setPageSize] = useState(20),
+    [salesRefreshKey, setSalesRefreshKey] = useState(0),
     [working, setWorking] = useState(false);
   const demoRestoreInput = useRef<HTMLInputElement>(null);
   const barcodeInputRef = useRef<HTMLInputElement>(null);
@@ -613,11 +625,13 @@ export default function Manager({
     return true;
   });
 
-  const hasArchivedSales =
-    desktop && (db.totalSalesCount ?? db.sales.length) > db.sales.length;
+  // Reset pagination to page 1 whenever search/filters/pageSize change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [q, from, to, mode, expenseCat, pageSize]);
 
   useEffect(() => {
-    if (page !== 1 || !hasArchivedSales) {
+    if (page !== 1 || !desktop) {
       setArchiveSales(null);
       return;
     }
@@ -629,32 +643,99 @@ export default function Manager({
           from,
           to,
           query: q.trim(),
-          limit: 150,
-          offset: 0,
+          limit: pageSize,
+          offset: (currentPage - 1) * pageSize,
+          includeSummary: true,
         });
         if (alive && res?.ok && Array.isArray(res.items)) {
-          setArchiveSales({ items: res.items, total: Number(res.total) || res.items.length });
+          const totalCount = Number(res.total) || 0;
+          const maxPage = Math.max(1, Math.ceil(totalCount / pageSize));
+          if (currentPage > maxPage) {
+            setCurrentPage(maxPage);
+            return;
+          }
+          setArchiveSales({
+            items: res.items,
+            total: totalCount,
+            summary: res.summary,
+          });
         }
       } catch (err) {
         console.error("query_sales failed:", err);
       } finally {
         if (alive) setArchiveLoading(false);
       }
-    }, 180);
+    }, 120);
     return () => {
       alive = false;
       clearTimeout(id);
     };
-  }, [page, hasArchivedSales, from, to, q, db.totalSalesCount]);
+  }, [page, from, to, q, pageSize, currentPage, db.totalSalesCount, db.sales.length, salesRefreshKey]);
 
-  const localSales = db.sales.filter(
-    (s) =>
-      (!from || day(s.date) >= from) &&
-      (!to || day(s.date) <= to) &&
-      (!report || !s.voided) &&
-      invoice(s.id).includes(q),
-  ),
-    sales = page === 1 && archiveSales ? archiveSales.items : localSales,
+  const localSales = db.sales.filter((s) => {
+    if (from && day(s.date) < from) return false;
+    if (to && day(s.date) > to) return false;
+    if (report && s.voided) return false;
+    const rawQ = q.trim();
+    if (!rawQ) return true;
+    const cleanQ = rawQ.replace(/^#/, "");
+    if (/^\d+$/.test(cleanQ)) {
+      return s.id === Number(cleanQ) || invoice(s.id).includes(rawQ);
+    }
+    return invoice(s.id).includes(rawQ) || (s.cashierName || s.user || "").includes(rawQ) || (s.customerName || "").includes(rawQ);
+  }),
+    localSalesSummary = (() => {
+      let count = 0;
+      let revenue = 0;
+      let cashTotal = 0;
+      let cardTotal = 0;
+      let creditSalesTotal = 0;
+      let creditOutstandingTotal = 0;
+      let returnedTotal = 0;
+      for (const s of localSales) {
+        if (s.voided) continue;
+        count++;
+        const tot = Number(s.total || 0);
+        revenue += tot;
+        returnedTotal += Number(s.returnedTotal || 0);
+        if (typeof s.cashPaid === "number" || typeof s.cardPaid === "number") {
+          cashTotal += Math.max(0, Number(s.cashPaid || 0));
+          cardTotal += Math.max(0, Number(s.cardPaid || 0));
+        } else if (s.method === "بطاقة") {
+          cardTotal += Math.max(0, tot);
+        } else if (s.method !== "آجل") {
+          cashTotal += Math.max(0, tot);
+        }
+        if (s.method === "آجل") {
+          creditSalesTotal += tot;
+          creditOutstandingTotal += Math.max(0, tot - Number(s.creditPaid || 0));
+        }
+      }
+      return {
+        salesCount: count,
+        revenue: round(revenue),
+        cashTotal: round(cashTotal),
+        cardTotal: round(cardTotal),
+        creditSalesTotal: round(creditSalesTotal),
+        creditOutstandingTotal: round(creditOutstandingTotal),
+        returnedTotal: round(returnedTotal),
+      };
+    })(),
+    salesTotalCount =
+      page === 1 && desktop && archiveSales ? archiveSales.total : localSales.length,
+    salesSummaryData =
+      page === 1 && desktop && archiveSales?.summary
+        ? archiveSales.summary
+        : localSalesSummary,
+    sales =
+      page === 1 && desktop && archiveSales
+        ? archiveSales.items
+        : localSales.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+    filteredMoves = db.moves.filter((m) => {
+      const mTerm = q.trim();
+      if (!mTerm) return true;
+      return m.name.includes(mTerm) || (m.reason || "").includes(mTerm);
+    }),
     filteredExpenses = filterExpenses(allExpenses, {
       from,
       to,
@@ -662,14 +743,96 @@ export default function Manager({
       query: q,
     }),
     filteredExpensesTotal = sumExpenses(filteredExpenses),
+    pagedProducts = products.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+    pagedMoves = filteredMoves.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+    pagedExpenses = filteredExpenses.slice((currentPage - 1) * pageSize, currentPage * pageSize),
     todayRange = getPeriodRange("today"),
     monthRange = getPeriodRange("month"),
     todaySummary = calcNetProfitSummary(db.sales, allExpenses, todayRange, db.debtPayments ?? []),
     monthSummary = calcNetProfitSummary(db.sales, allExpenses, monthRange, db.debtPayments ?? []),
     reportSummary = calcNetProfitSummary(db.sales, allExpenses, { from, to }, db.debtPayments ?? []),
     returnedSum = round(
-      sales.reduce((a, s) => a + (s.returnedTotal || 0), 0),
+      localSales.reduce((a, s) => a + (s.returnedTotal || 0), 0),
     );
+
+  // Clamp page index after deletions/updates so user never stays on an empty page
+  const activeTableTotal = expensesPage
+    ? filteredExpenses.length
+    : page === 1
+      ? salesTotalCount
+      : mode === "سجل الحركات"
+        ? filteredMoves.length
+        : products.length;
+
+  useEffect(() => {
+    const maxPage = Math.max(1, Math.ceil(activeTableTotal / pageSize));
+    if (currentPage > maxPage) setCurrentPage(maxPage);
+  }, [activeTableTotal, pageSize, currentPage]);
+
+  async function handleExportCurrentTable(fmt: ExportFormat) {
+    if (page === 1) {
+      await exportSalesFile({
+        format: fmt,
+        fileName: buildExportFileName("المبيعات", {
+          from,
+          to,
+          filterLabel: q.trim() ? `بحث-${q.trim()}` : !from && !to ? "كل-الفترات" : undefined,
+          ext: fmt,
+        }),
+        from,
+        to,
+        query: q.trim(),
+        localRows: localSales,
+        notify,
+      });
+      return;
+    }
+    if (expensesPage) {
+      const payload = formatExpensesExport(filteredExpenses);
+      await exportRowsFile({
+        format: fmt,
+        fileName: buildExportFileName("المصروفات", {
+          from,
+          to,
+          filterLabel: expenseCat !== "الكل" ? expenseCat : undefined,
+          ext: fmt,
+        }),
+        ...payload,
+        notify,
+      });
+      return;
+    }
+    if (inventory && mode === "سجل الحركات") {
+      const payload = formatMovesExport(filteredMoves);
+      await exportRowsFile({
+        format: fmt,
+        fileName: buildExportFileName("سجل-الحركات", { ext: fmt }),
+        ...payload,
+        notify,
+      });
+      return;
+    }
+    if (inventory) {
+      const payload = formatInventoryExport(products, db);
+      await exportRowsFile({
+        format: fmt,
+        fileName: buildExportFileName("المخزون", {
+          filterLabel: mode !== "الكل" ? mode : undefined,
+          ext: fmt,
+        }),
+        ...payload,
+        notify,
+      });
+      return;
+    }
+    const payload = formatProductsExport(products, db);
+    await exportRowsFile({
+      format: fmt,
+      fileName: buildExportFileName("المنتجات", { ext: fmt }),
+      ...payload,
+      notify,
+    });
+  }
 
   function openNewExpense() {
     setExpenseEdit({
@@ -808,7 +971,7 @@ export default function Manager({
         const safeExp = Array.isArray(parsed.expenses) ? parsed.expenses : [];
         setRestorePreview({
           fileName: file.name,
-          name: String(parsed.name || "codex"),
+          name: String(parsed.name || "NIVO"),
           productsCount: parsed.products.filter((p: Product) => !p?.hidden).length,
           salesCount: safeSales.length,
           expensesCount: safeExp.length,
@@ -1232,12 +1395,28 @@ export default function Manager({
 
   async function remove() {
     if (!confirm) return;
+    if ("items" in confirm && desktop) {
+      setWorking(true);
+      try {
+        const res = await api().void_sale(confirm.id);
+        if (!res?.ok) {
+          ask(null);
+          return notify(res?.error || "تعذّر إلغاء الفاتورة");
+        }
+        (onUpdateStore ?? onRestore)(res.state);
+        setSalesRefreshKey((k) => k + 1);
+        ask(null);
+        notify("تم إلغاء الفاتورة وإرجاع الكميات للمخزون");
+      } catch (err) {
+        console.error("void_sale failed:", err);
+        notify("حدث خطأ أثناء إلغاء الفاتورة");
+      } finally {
+        setWorking(false);
+      }
+      return;
+    }
     const next = { ...db };
     if ("items" in confirm) {
-      if (!db.sales.some((s) => s.id === confirm.id)) {
-        ask(null);
-        return notify("لا يمكن إلغاء هذه الفاتورة لأنها خارج القائمة النشطة — حدّث الصفحة");
-      }
       next.sales = db.sales.map((s) =>
         s.id === confirm.id ? { ...s, voided: true } : s,
       );
@@ -1257,6 +1436,7 @@ export default function Manager({
       );
     if (await save(next)) {
       ask(null);
+      setSalesRefreshKey((k) => k + 1);
       notify("تم التنفيذ");
     }
   }
@@ -1396,7 +1576,7 @@ export default function Manager({
             if (
               await save({
                 ...db,
-                name: String(f.get("name")).trim() || "codex",
+                name: String(f.get("name")).trim() || "NIVO",
                 width: Number(f.get("width")),
                 auto: f.has("auto"),
                 lowStockThreshold: lowThreshold,
@@ -1418,8 +1598,17 @@ export default function Manager({
         >
           <div className="settings-col">
             <label>
-              اسم المحل (يظهر في الشعار والفاتورة)
-              <input required name="name" defaultValue={db.name || "codex"} />
+              اسم الفاتورة (الاسم المطبوع على الفاتورة)
+              <input
+                required
+                name="name"
+                defaultValue={db.name || "NIVO"}
+                placeholder="مثال: سوبرماركت النور"
+              />
+              <small>
+                يظهر هذا الاسم في الفواتير والتقارير المطبوعة فقط، ويبقى شعار
+                المنظومة ثابتاً باسم NIVO.
+              </small>
             </label>
             <label>
               عرض ورق الطابعة الحرارية
@@ -1608,18 +1797,23 @@ export default function Manager({
           </div>
 
           <div className="settings-col">
-            <details className="settings-accordion">
+            <details className="settings-accordion" open>
               <summary>
                 <span>
                   <Users size={17} />
-                  حسابات الكاشير ومفتاح استعادة الأدمن
+                  حسابات المستخدمين ومفتاح الاستعادة
                 </span>
                 <ChevronDown size={17} className="acc-chevron" />
               </summary>
               <div className="settings-accordion-body">
                 <CashiersSettings
                   db={db}
-                  onUpdateStore={onRestore}
+                  onUpdateStore={onUpdateStore ?? onRestore}
+                  onAdminNameChange={onAdminNameChange}
+                  onChangeDemoAdminPin={(newPin) => {
+                    const cur = getDemoPins();
+                    setDemoPins({ ...cur, أدمن: newPin });
+                  }}
                   notify={notify}
                 />
               </div>
@@ -1689,116 +1883,6 @@ export default function Manager({
                   }
                 >
                   {backupStatus.text}
-                </div>
-              )}
-            </div>
-
-            <div className="settings-section">
-              <h3>كلمات مرور الحسابات (الأدمن والكاشير)</h3>
-              <small>
-                يمكنك استخدام كلمة مرور من 4 خانات حتى 128 خانة (6 أو 8 أرقام أو
-                أكثر). اترك الحقل فارغاً للإبقاء على كلمة المرور الحالية.
-              </small>
-              <div className="grid-2">
-                <label>
-                  كلمة مرور الأدمن الجديدة
-                  <div className="password-field">
-                    <input
-                      id="new-admin-pin"
-                      type={showSettingsPins ? "text" : "password"}
-                      minLength={4}
-                      maxLength={128}
-                      autoComplete="new-password"
-                      placeholder="4 خانات على الأقل"
-                    />
-                    <button
-                      type="button"
-                      className="eye-btn"
-                      aria-label={
-                        showSettingsPins ? "إخفاء كلمات المرور" : "إظهار كلمات المرور"
-                      }
-                      onClick={() => setShowSettingsPins((v) => !v)}
-                    >
-                      {showSettingsPins ? <EyeOff size={17} /> : <Eye size={17} />}
-                    </button>
-                  </div>
-                </label>
-                <label>
-                  كلمة مرور الكاشير الجديدة
-                  <input
-                    id="new-cashier-pin"
-                    type={showSettingsPins ? "text" : "password"}
-                    minLength={4}
-                    maxLength={128}
-                    autoComplete="new-password"
-                    placeholder="4 خانات على الأقل"
-                  />
-                </label>
-              </div>
-              <button
-                type="button"
-                className="secondary"
-                disabled={working}
-                onClick={async () => {
-                  const aEl = document.getElementById(
-                    "new-admin-pin",
-                  ) as HTMLInputElement | null;
-                  const cEl = document.getElementById(
-                    "new-cashier-pin",
-                  ) as HTMLInputElement | null;
-                  const aVal = aEl?.value ?? "";
-                  const cVal = cEl?.value ?? "";
-                  if (!aVal && !cVal) {
-                    setPinStatus({
-                      ok: false,
-                      text: "أدخل كلمة مرور جديدة واحدة على الأقل",
-                    });
-                    return;
-                  }
-                  if ((aVal && aVal.length < 4) || (cVal && cVal.length < 4)) {
-                    setPinStatus({
-                      ok: false,
-                      text: "كلمة المرور يجب أن تكون 4 خانات على الأقل",
-                    });
-                    return;
-                  }
-                  if (desktop) {
-                    const res = await api().change_pins(aVal, cVal);
-                    if (!res?.ok) {
-                      setPinStatus({
-                        ok: false,
-                        text: res?.error || "تعذّر تحديث كلمات المرور",
-                      });
-                      return;
-                    }
-                  } else {
-                    const cur = getDemoPins();
-                    const nextAdmin = aVal || cur["أدمن"];
-                    const nextCashier = cVal || cur["كاشير"];
-                    if (nextAdmin === nextCashier) {
-                      setPinStatus({
-                        ok: false,
-                        text: "يجب أن تختلف كلمة مرور الأدمن عن الكاشير",
-                      });
-                      return;
-                    }
-                    setDemoPins({ أدمن: nextAdmin, كاشير: nextCashier });
-                  }
-                  if (aEl) aEl.value = "";
-                  if (cEl) cEl.value = "";
-                  setPinStatus({ ok: true, text: "تم تحديث كلمات المرور بنجاح" });
-                  notify("تم تحديث كلمات المرور بنجاح");
-                }}
-              >
-                تحديث كلمات المرور
-              </button>
-              {pinStatus && (
-                <div
-                  className={
-                    "status-banner " + (pinStatus.ok ? "is-ok" : "is-error")
-                  }
-                >
-                  {pinStatus.text}
                 </div>
               )}
             </div>
@@ -2009,13 +2093,9 @@ export default function Manager({
                     >
                       كل الفترات
                     </button>
-                    {page === 1 && hasArchivedSales && (
+                    {page === 1 && desktop && archiveLoading && (
                       <small className="archive-count-note">
-                        {archiveLoading
-                          ? "جاري البحث في الأرشيف..."
-                          : archiveSales
-                            ? `عرض ${archiveSales.items.length} من ${archiveSales.total.toLocaleString("en-US")} (إجمالي الأرشيف: ${(db.totalSalesCount ?? 0).toLocaleString("en-US")})`
-                            : `إجمالي الأرشيف: ${(db.totalSalesCount ?? 0).toLocaleString("en-US")} فاتورة`}
+                        جاري التحديث...
                       </small>
                     )}
                   </>
@@ -2039,7 +2119,61 @@ export default function Manager({
                       )}
                     </button>
                   ))}
+                {!report && (
+                  <ExportMenu
+                    disabled={activeTableTotal === 0}
+                    onExport={handleExportCurrentTable}
+                  />
+                )}
               </div>
+
+              {page === 1 && (
+                <div className="metrics alert-metrics sales-range-kpis">
+                  <div className="metric-card">
+                    <span>فواتير الفترة (غير ملغاة)</span>
+                    <h2>{salesSummaryData.salesCount.toLocaleString("en-US")}</h2>
+                    <small>
+                      إجمالي المطابق (بالمُلغاة): {salesTotalCount.toLocaleString("en-US")}
+                    </small>
+                  </div>
+                  <div className="metric-card">
+                    <span>إجمالي المبيعات</span>
+                    <h2>{money(salesSummaryData.revenue)}</h2>
+                    <small>كامل نطاق الفلتر</small>
+                  </div>
+                  <div className="metric-card">
+                    <span>كاش / بطاقة</span>
+                    <h2 className="green">
+                      {money(salesSummaryData.cashTotal + salesSummaryData.cardTotal)}
+                    </h2>
+                    <small>
+                      كاش {money(salesSummaryData.cashTotal)} • بطاقة{" "}
+                      {money(salesSummaryData.cardTotal)}
+                    </small>
+                  </div>
+                  <div
+                    className={
+                      "metric-card " +
+                      (salesSummaryData.creditOutstandingTotal > 0 ? "is-danger" : "")
+                    }
+                  >
+                    <span>الآجل (متبقي)</span>
+                    <h2
+                      className={
+                        salesSummaryData.creditOutstandingTotal > 0 ? "red" : ""
+                      }
+                    >
+                      {money(salesSummaryData.creditSalesTotal)}
+                    </h2>
+                    <small>
+                      متبقي: {money(salesSummaryData.creditOutstandingTotal)}
+                      {salesSummaryData.returnedTotal > 0
+                        ? ` • مرتجع: ${money(salesSummaryData.returnedTotal)}`
+                        : ""}
+                    </small>
+                  </div>
+                </div>
+              )}
 
               {report && (
                 <>
@@ -2177,7 +2311,7 @@ export default function Manager({
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredExpenses.map((e) => (
+                      {pagedExpenses.map((e) => (
                         <tr key={e.id}>
                           <td dir="ltr">{e.date}</td>
                           <td>
@@ -2282,9 +2416,7 @@ export default function Manager({
                       </tr>
                     </thead>
                     <tbody>
-                      {db.moves
-                        .filter((m) => m.name.includes(q))
-                        .map((m, i) => (
+                      {pagedMoves.map((m, i) => (
                           <tr key={i}>
                             <td>{m.name}</td>
                             <td dir="ltr">{dateText(m.date)}</td>
@@ -2309,7 +2441,7 @@ export default function Manager({
                       </tr>
                     </thead>
                     <tbody>
-                      {products.map((p) => {
+                      {pagedProducts.map((p) => {
                         const split = splitStock(p.stock, p.boxSize);
                         const sAlert = getStockAlert(p, db);
                         const eAlert = getExpiryAlert(p, db);
@@ -2426,7 +2558,7 @@ export default function Manager({
                       </tr>
                     </thead>
                     <tbody>
-                      {products.map((p) => {
+                      {pagedProducts.map((p) => {
                         const weighted = isWeighted(p);
                         const sAlert = getStockAlert(p, db);
                         const eAlert = getExpiryAlert(p, db);
@@ -2569,6 +2701,26 @@ export default function Manager({
                   </table>
                 )}
               </div>
+              <PaginationBar
+                page={currentPage}
+                pageSize={pageSize}
+                totalItems={activeTableTotal}
+                loading={page === 1 && desktop && archiveLoading}
+                unitLabel={
+                  page === 1
+                    ? "فاتورة"
+                    : expensesPage
+                      ? "مصروف"
+                      : mode === "سجل الحركات"
+                        ? "حركة"
+                        : "صنف"
+                }
+                onPageChange={setCurrentPage}
+                onPageSizeChange={(sz) => {
+                  setPageSize(sz);
+                  setCurrentPage(1);
+                }}
+              />
             </>
           )}
         </>
@@ -3686,7 +3838,7 @@ export default function Manager({
                 <b dir="ltr">{restorePreview.fileName}</b>
               </div>
               <div>
-                <small>اسم المحل</small>
+                <small>اسم الفاتورة</small>
                 <b>{restorePreview.name}</b>
               </div>
               <div>
