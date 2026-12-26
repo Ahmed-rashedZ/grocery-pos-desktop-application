@@ -20,6 +20,7 @@ from contextlib import closing
 
 ADMIN = 'أدمن'
 CASHIER = 'كاشير'
+APP_VERSION = '1.2.0'
 DEFAULT_CASHIER_PERMS = {
     'canReturn': True,
     'canDiscount': True,
@@ -241,6 +242,72 @@ def _line_cents(price, qty):
     return (price_cents * qty_milli + 500) // 1000
 
 
+def _record_loss(state, product, qty, reason, actor, date, sale_id=None):
+    # Attribute at disposal time, even when the original sale was in a different shift.
+    shift_id = next((s['id'] for s in state.get('shifts', []) if s.get('status') == 'open'), None)
+    loss = dict(productId=product['id'], name=product['name'], qty=qty, shiftId=shift_id,
+                unit=product.get('unit', 'piece'), date=date, user=actor,
+                reason=reason, loss=_line_cents(product.get('cost', 0), qty) / 100)
+    if sale_id is not None:
+        loss['saleId'] = sale_id
+    state.setdefault('waste', []).insert(0, loss)
+
+
+def _installed_printers():
+    import clr
+    clr.AddReference('System.Drawing')
+    from System.Drawing.Printing import PrinterSettings
+    names = [str(name) for name in PrinterSettings.InstalledPrinters]
+    return names, str(PrinterSettings().PrinterName or '')
+
+
+def _printer_problem(name):
+    """Read the Windows spooler's last known state without sending a print job."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class PrinterInfo(c.Structure):
+        # PRINTER_INFO_2W: 13 pointers including pDevMode and pSecurityDescriptor.
+        _fields_ = [('server', c.c_void_p), ('name', c.c_void_p), ('share', c.c_void_p),
+                    ('port', w.LPWSTR), ('rest', c.c_void_p * 9),
+                    ('attributes', w.DWORD), ('priority', w.DWORD), ('defaultPriority', w.DWORD),
+                    ('start', w.DWORD), ('end', w.DWORD), ('status', w.DWORD),
+                    ('jobs', w.DWORD), ('ppm', w.DWORD)]
+
+    spool = c.WinDLL('winspool.drv', use_last_error=True)
+    spool.OpenPrinterW.argtypes = [w.LPWSTR, c.POINTER(w.HANDLE), c.c_void_p]
+    spool.GetPrinterW.argtypes = [w.HANDLE, w.DWORD, c.c_void_p, w.DWORD, c.POINTER(w.DWORD)]
+    spool.ClosePrinter.argtypes = [w.HANDLE]
+    handle = w.HANDLE()
+    if not spool.OpenPrinterW(name, c.byref(handle), None):
+        return 'تعذّر فتح الطابعة المختارة. تحقق من توصيلها وتعريفها.'
+    try:
+        size = w.DWORD()
+        spool.GetPrinterW(handle, 2, None, 0, c.byref(size))
+        if size.value < c.sizeof(PrinterInfo):
+            return 'تعذّرت قراءة حالة الطابعة.'
+        buf = c.create_string_buffer(size.value)
+        if not spool.GetPrinterW(handle, 2, buf, len(buf), c.byref(size)):
+            return 'تعذّرت قراءة حالة الطابعة.'
+        info = PrinterInfo.from_buffer(buf)
+        if (info.port or '').upper() in ('FILE:', 'PORTPROMPT:', 'SHRFAX:', 'NUL:') or name.lower().startswith(
+                ('microsoft print to pdf', 'microsoft xps', 'onenote', 'fax')):
+            return 'الطابعة افتراضية. اختر طابعة إيصالات أو استخدم نافذة الطباعة.'
+        if info.attributes & 0x400 or info.status & (0x80 | 0x1000):
+            return 'الطابعة غير متصلة.'
+        if info.status & (0x10 | 0x40):
+            return 'لا يوجد ورق أو توجد مشكلة في الورق.'
+        if info.status & 0x8:
+            return 'الورق عالق في الطابعة.'
+        if info.status & 0x400000:
+            return 'غطاء الطابعة مفتوح.'
+        if info.status & (1 | 2 | 4 | 0x100000 | 0x80000 | 0x40000 | 0x200000):
+            return 'الطابعة متوقفة أو تحتاج تدخلاً.'
+        return ''
+    finally:
+        spool.ClosePrinter(handle)
+
+
 class StoreAPI:
     def __init__(self, path):
         self._path = path
@@ -252,6 +319,7 @@ class StoreAPI:
         self._rev = -1
         self._retry = 0
         self._window = None
+        self._print_lock = threading.Lock()
         self._pending_restore = None
         self._last_error = ''
         with closing(sqlite3.connect(path)) as db, db:
@@ -299,6 +367,57 @@ class StoreAPI:
 
     def set_window(self, window):
         self._window = window
+
+    def list_printers(self):
+        if self._role != ADMIN:
+            return {'ok': False, 'error': 'الإعدادات للأدمن فقط'}
+        try:
+            names, default = _installed_printers()
+            return {'ok': True, 'printers': names, 'default': default}
+        except Exception:
+            return {'ok': False, 'error': 'تعذّر تحميل الطابعات. تحقق من خدمة الطباعة في ويندوز.'}
+
+    def print_receipt(self, printer=''):
+        if not self._role or self._window is None:
+            return {'ok': False, 'error': 'سجّل الدخول أولاً'}
+        if not self._print_lock.acquire(blocking=False):
+            return {'ok': False, 'error': 'هناك أمر طباعة قيد التنفيذ.'}
+        try:
+            from System import Action
+            names, default = _installed_printers()
+            name = printer or default
+            if name not in names:
+                return {'ok': False, 'error': 'الطابعة المختارة غير موجودة. راجع الإعدادات.'}
+            problem = _printer_problem(name)
+            if problem:
+                return {'ok': False, 'error': problem}
+            view = self._window.native.webview
+            jobs = []
+
+            def submit():
+                core = view.CoreWebView2
+                settings = core.Environment.CreatePrintSettings()
+                settings.PrinterName = name
+                settings.ShouldPrintHeaderAndFooter = False
+                settings.MarginTop = settings.MarginBottom = 0.0
+                settings.MarginLeft = settings.MarginRight = 0.0
+                jobs.append(core.PrintAsync(settings))
+
+            view.Invoke(Action(submit))
+            if not jobs[0].Wait(30000):
+                return {'ok': False, 'error': 'انتهت مهلة الطباعة. راجع طابور الطابعة قبل إعادة المحاولة.'}
+            if str(jobs[0].Result) != 'Succeeded':
+                return {'ok': False, 'error': 'لم تؤكد الطابعة قبول الإيصال. راجع الاتصال والورق وطابور الطباعة.'}
+            return {'ok': True, 'printer': name}
+        except Exception:
+            return {'ok': False, 'error': 'تعذّر تأكيد الطباعة. راجع الطابور وتعريف الطابعة وWebView2.'}
+        finally:
+            self._print_lock.release()
+
+    def update_info(self):
+        with closing(sqlite3.connect(self._path)) as db:
+            row = db.execute("SELECT value FROM meta WHERE key='update_backup'").fetchone()
+            return {'version': APP_VERSION, 'backup': row[0] if row else ''}
 
     def copy_text(self, text):
         """Copies text directly to the Windows clipboard via Win32 API (fallback: clip.exe)."""
@@ -2484,6 +2603,34 @@ class StoreAPI:
                     pass
                 return {'ok': False, 'error': 'تعذّر حذف الدفعة: ' + str(exc)}
 
+    def record_waste(self, product_id, qty, reason):
+        if type(product_id) is not int or not _is_num(qty) or qty <= 0 or reason not in ('تالف', 'انتهاء صلاحية', 'كسر', 'هالك'):
+            return {'ok': False, 'error': 'بيانات الهالك غير صالحة'}
+        with self._lock, closing(sqlite3.connect(self._path)) as db, db:
+            if self._role != ADMIN:
+                return {'ok': False, 'error': 'التسجيل للأدمن فقط'}
+            db.execute('BEGIN IMMEDIATE')
+            rev, state = self._read(db)
+            if self._rev != rev:
+                return {'ok': False, 'error': 'تغيّرت البيانات، سجّل الدخول مجدداً'}
+            product = next((p for p in state['products'] if p['id'] == product_id and not p.get('hidden')), None)
+            amount = _qty_milli(qty)
+            if (not product or amount <= 0 or amount > _qty_milli(product['stock'])
+                    or abs(qty * 1000 - amount) > 1e-5
+                    or (product.get('unit') != 'weight' and amount % 1000)):
+                return {'ok': False, 'error': 'تحقق من الكمية والوحدة والرصيد المتاح'}
+            before = product['stock']
+            product['stock'] = _round_qty((_qty_milli(before) - amount) / 1000)
+            date = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+            _record_loss(state, product, qty, reason, self._actor_name or self._role, date)
+            state['moves'].insert(0, dict(date=date, name=product['name'], reason=reason,
+                                          to=product['stock'], **{'from': before}))
+            db.execute('UPDATE store SET revision=revision+1,data=? WHERE id=1',
+                       (json.dumps(self._strip_meta(state), ensure_ascii=False),))
+            db.commit()
+            self._rev += 1
+            return {'ok': True, 'state': state}
+
     def return_item(self, payload):
         with self._lock, closing(sqlite3.connect(self._path)) as db:
             if not self._role:
@@ -2629,7 +2776,11 @@ class StoreAPI:
                     sale['voided'] = True
 
                 prod = next((p for p in state['products'] if p.get('id') == product_id), None)
-                if prod is not None:
+                if reason == 'تالف':
+                    old_stock = new_stock = prod['stock'] if prod else 0
+                    prod_name = line['name']
+                    _record_loss(state, line, qty_val, reason, self._actor_name or self._role, now_iso, sale_id)
+                elif prod is not None:
                     old_stock = prod['stock']
                     new_stock = _round_qty((_qty_milli(old_stock) + qty_m) / 1000)
                     prod['stock'] = new_stock
@@ -2690,6 +2841,9 @@ class StoreAPI:
                         self._last_error = 'لا يمكن تعديل وردية مغلقة إلا بصلاحية الأدمن من شاشة الورديات'
                         return False
                 sales = state['sales']
+                if state.get('waste', []) != old.get('waste', []):
+                    self._last_error = 'لا يمكن تغيير سجل الهالك مباشرة'
+                    return False
                 persist_state = state
                 if len(sales) == len(old['sales']) + 1:
                     if not self._sale(old, sales[0]):
@@ -4904,8 +5058,37 @@ class StoreAPI:
                     return {'ok': False, 'error': 'تعذّر اعتماد جلسة الجرد: ' + str(exc)}
 
 
+def _open_versioned_store(path):
+    """Back up committed SQLite data (including WAL) before any schema changes."""
+    backup = None
+    if path.exists() and path.stat().st_size:
+        with closing(sqlite3.connect(path)) as source:
+            has_meta = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+            version = has_meta and source.execute("SELECT value FROM meta WHERE key='app_version'").fetchone()
+            if version and tuple(map(int, version[0].split('.'))) > tuple(map(int, APP_VERSION.split('.'))):
+                raise RuntimeError('قاعدة البيانات تخص إصداراً أحدث. شغّل الإصدار الأحدث من NIVO.')
+            if not version or version[0] != APP_VERSION:
+                folder = path.parent / 'Updates'
+                folder.mkdir(exist_ok=True)
+                backup = folder / f'NIVO-before-{APP_VERSION}-{time.time_ns()}.sqlite'
+                with closing(sqlite3.connect(backup)) as dest:
+                    source.backup(dest)
+                    if dest.execute('PRAGMA integrity_check').fetchone() != ('ok',):
+                        raise RuntimeError('تعذر التحقق من نسخة الأمان')
+                    if not dest.execute('SELECT 1 FROM store WHERE id=1').fetchone():
+                        raise RuntimeError('لم يتم العثور على بيانات المحل')
+    app = StoreAPI(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        app._read(db)
+        db.execute("INSERT OR REPLACE INTO meta VALUES('app_version', ?)", (APP_VERSION,))
+        if backup:
+            db.execute("INSERT OR REPLACE INTO meta VALUES('update_backup', ?)", (str(backup),))
+    return app
+
+
 if __name__ == '__main__':
-    import shutil
+    import ctypes
+    import msvcrt
     import webview
     base_dir = Path(os.environ.get('LOCALAPPDATA', Path.home()))
     folder = base_dir / 'NIVO'
@@ -4913,13 +5096,22 @@ if __name__ == '__main__':
     folder.mkdir(parents=True, exist_ok=True)
     db_path = folder / 'store.sqlite'
     legacy_db = legacy_folder / 'store.sqlite'
-    if not db_path.exists() and legacy_db.exists():
-        try:
-            with closing(sqlite3.connect(str(legacy_db))) as src, closing(sqlite3.connect(str(db_path))) as dest:
+    try:
+        instance = (folder / 'running.lock').open('a+b')
+        msvcrt.locking(instance.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        ctypes.windll.user32.MessageBoxW(None, 'أغلق النسخة المفتوحة وتحقق من صلاحية مجلد المحل.', 'NIVO', 16)
+        raise SystemExit(1)
+    try:
+        if not db_path.exists() and legacy_db.exists():
+            staged = folder / f'legacy-{time.time_ns()}.sqlite'
+            with closing(sqlite3.connect(legacy_db)) as src, closing(sqlite3.connect(staged)) as dest:
                 src.backup(dest)
-        except Exception:
-            shutil.copy2(legacy_db, db_path)
-    app = StoreAPI(db_path)
+            staged.rename(db_path)
+        app = _open_versioned_store(db_path)
+    except Exception as exc:
+        ctypes.windll.user32.MessageBoxW(None, 'تعذر فتح بيانات المحل أو تحديثها. ' + str(exc), 'NIVO', 16)
+        raise SystemExit(1)
     markup = (Path(__file__).parent / 'dist' / 'index.html').read_text(encoding='utf8')
     markup = markup.replace('<head>', '<head><script>window.__NIVO_DESKTOP__=true</script>', 1)
     win = webview.create_window('NIVO | منظومة المبيعات والمخزون', html=markup, js_api=app, width=1440, height=900, min_size=(1000, 700), maximized=True)

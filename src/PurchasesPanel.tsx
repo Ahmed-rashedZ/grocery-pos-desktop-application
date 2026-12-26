@@ -1,3 +1,4 @@
+import { useReader } from "./scanner";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Truck,
@@ -200,7 +201,7 @@ export default function PurchasesPanel({
   const [qpScanFlash, setQpScanFlash] = useState(false);
   const qpBarcodeRef = useRef<HTMLInputElement | null>(null);
   const qpNameRef = useRef<HTMLInputElement | null>(null);
-  const qpNameSnapRef = useRef("");
+  const scanTimeout = useRef(0);
 
   // Supplier payment modal
   const [payingInv, setPayingInv] = useState<PurchaseInvoice | null>(null);
@@ -246,120 +247,20 @@ export default function PurchasesPanel({
     }, 80);
   }
 
-  useEffect(() => {
-    qpNameSnapRef.current = qpName;
-  }, [qpName]);
-
-  // Global USB HID barcode scanner auto-capture inside Quick New Product modal
-  useEffect(() => {
-    if (!qpOpen) return;
-    let buf = "";
-    let firstTime = 0;
-    let lastTime = 0;
-    let maxGap = 0;
-    let nameSnapshot: string | null = null;
-    let flashTimer = 0;
-
-    function resetBurst() {
-      buf = "";
-      firstTime = 0;
-      lastTime = 0;
-      maxGap = 0;
-      nameSnapshot = null;
+  useEffect(() => () => clearTimeout(scanTimeout.current), []);
+  useReader("quick", qpOpen && !qpSaving, code => {
+    const duplicate = db.products.find(p => !p.hidden && p.code === code);
+    if (duplicate) {
+      setQpError("الباركود مسجل للصنف " + duplicate.name);
+      return false;
     }
-
-    function reportCode(code: string) {
-      const dup = db.products.find(
-        (a) => !a.hidden && (a.code || "").trim() === code,
-      );
-      setQpScanFlash(true);
-      clearTimeout(flashTimer);
-      flashTimer = window.setTimeout(() => setQpScanFlash(false), 2400);
-      notify(
-        dup
-          ? `تنبيه: الباركود (${code}) مسجّل مسبقاً للصنف "${dup.name}"`
-          : `تم التقاط الباركود تلقائياً: ${code}`,
-      );
-      if (dup) {
-        setQpError(`الباركود "${code}" مسجّل مسبقاً للصنف "${dup.name}"`);
-      } else {
-        setQpError("");
-      }
-    }
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.ctrlKey || e.altKey || e.metaKey) return;
-      const now = Date.now();
-      const target = e.target;
-      const isBarcodeInput = target === qpBarcodeRef.current;
-
-      if (e.key === "Enter" || (e.key === "Tab" && buf.length >= 4)) {
-        if (isBarcodeInput && e.key === "Enter") {
-          e.preventDefault();
-          e.stopPropagation();
-          const code = (qpBarcodeRef.current?.value ?? "").trim();
-          if (code) reportCode(code);
-          resetBurst();
-          return;
-        }
-
-        const gapFromLast = now - lastTime;
-        const avgGap =
-          buf.length > 1 ? (lastTime - firstTime) / (buf.length - 1) : 999;
-        const isScannerBurst =
-          buf.length >= 4 &&
-          gapFromLast <= 140 &&
-          avgGap <= 65 &&
-          maxGap <= 120 &&
-          /^[!-~]{4,}$/.test(buf);
-
-        if (isScannerBurst) {
-          e.preventDefault();
-          e.stopPropagation();
-          const scanned = buf.trim();
-          // Restore name field if the burst leaked into it
-          if (target === qpNameRef.current && nameSnapshot !== null) {
-            setQpName(nameSnapshot);
-          }
-          setQpCode(scanned);
-          reportCode(scanned);
-          qpBarcodeRef.current?.focus();
-          requestAnimationFrame(() => qpBarcodeRef.current?.focus());
-          resetBurst();
-          return;
-        }
-        resetBurst();
-        return;
-      }
-
-      if (e.key.length === 1 && !isBarcodeInput) {
-        if (/^[!-~]$/.test(e.key)) {
-          if (!buf || now - lastTime > 120) {
-            buf = e.key;
-            firstTime = now;
-            lastTime = now;
-            maxGap = 0;
-            nameSnapshot = qpNameSnapRef.current;
-          } else {
-            const gap = now - lastTime;
-            maxGap = Math.max(maxGap, gap);
-            lastTime = now;
-            buf += e.key;
-          }
-        } else {
-          resetBurst();
-        }
-      } else if (!isBarcodeInput && e.key !== "Shift") {
-        resetBurst();
-      }
-    }
-
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      clearTimeout(flashTimer);
-    };
-  }, [qpOpen, db.products, notify]);
+    setQpCode(code);
+    setQpError("");
+    setQpScanFlash(true);
+    clearTimeout(scanTimeout.current);
+    scanTimeout.current = window.setTimeout(() => setQpScanFlash(false), 2200);
+    return true;
+  });
 
   const products = useMemo(
     () => db.products.filter((p) => !p.hidden),
@@ -722,6 +623,19 @@ export default function PurchasesPanel({
     );
     setLastAddedHint(`تمت إضافة "${p.name}" (+${qtyToAdd} ${lbl})`);
   }
+
+  useReader("purchase", modalOpen && step === 2 && !working && !qpOpen, code => {
+    const p = products.find(item => item.code === code);
+    if (!p) {
+      setSearchTerm(code);
+      setError("الباركود غير مسجل. يمكنك إنشاء صنف جديد.");
+      return false;
+    }
+    addOrIncrementProduct(p);
+    setSearchTerm("");
+    searchInputRef.current?.focus();
+    return true;
+  });
 
   function handleSearchEnter() {
     const q = searchTerm.trim().toLowerCase();
@@ -1620,6 +1534,7 @@ export default function PurchasesPanel({
       {modalOpen && (
         <div
           className="overlay"
+          data-scan={step === 2 ? "purchase" : undefined}
           onMouseDown={(e) => {
             if (!working && !qpOpen && e.target === e.currentTarget) {
               setModalOpen(false);
@@ -2457,6 +2372,7 @@ export default function PurchasesPanel({
       {qpOpen && (
         <div
           className="overlay overlay-top"
+          data-scan="quick"
           onMouseDown={(e) => {
             if (!qpSaving && e.target === e.currentTarget) setQpOpen(false);
           }}

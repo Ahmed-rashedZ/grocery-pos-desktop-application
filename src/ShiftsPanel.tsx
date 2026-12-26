@@ -2,7 +2,9 @@ import { useMemo, useState } from "react";
 import { TouchKeyboardButton } from "./TouchKeyboard";
 import { Clock3, Pencil, ShieldAlert, X, Search } from "lucide-react";
 import { Shift, Store, dateText, desktop, api, money } from "./data";
-import { getPeriodRange, todayISO } from "./utils/expenses";
+import ShiftWaste from "./ShiftWaste";
+import type { Waste } from "./data";
+import { getPeriodRange, localDayISO, todayISO } from "./utils/expenses";
 import {
   SHIFT_TYPE_LABELS,
   calcShiftMetrics,
@@ -54,6 +56,21 @@ export default function ShiftsPanel({
 
   const shifts = db.shifts ?? [];
   const expenses = db.expenses ?? [];
+
+  const wasteGroups = useMemo(() => {
+    const groups = new Map<Waste["shiftId"], Waste[]>();
+    for (const row of db.waste ?? []) {
+      // Linked rows follow the shift filters, even when the shift spans midnight.
+      if (row.shiftId == null) {
+        const day = localDayISO(row.date);
+        if (cashierFilter.trim() || (from && day < from) || (to && day > to)) continue;
+      }
+      const group = groups.get(row.shiftId);
+      if (group) group.push(row);
+      else groups.set(row.shiftId, [row]);
+    }
+    return groups;
+  }, [db.waste, cashierFilter, from, to]);
 
   const cashierNames = useMemo(() => {
     const s = new Set<string>();
@@ -280,6 +297,9 @@ export default function ShiftsPanel({
         )}
       </div>
 
+      <ShiftWaste rows={wasteGroups.get(null)} label="هالك خارج الوردية" />
+      <ShiftWaste rows={wasteGroups.get(undefined)} label="هالك سابق دون ربط بوردية" />
+
       {/* Individual Shifts Log */}
       <div className="analytics-section">
         <div className="analytics-head">
@@ -302,6 +322,7 @@ export default function ShiftsPanel({
                   <th>كاش صافي</th>
                   <th>بطاقة / مقسم</th>
                   <th>مصروفات</th>
+                  <th>الهالك</th>
                   <th>المتوقع / الفعلي</th>
                   <th>العجز / الزيادة</th>
                   <th>إجراء</th>
@@ -432,6 +453,11 @@ export default function ShiftsPanel({
                             مشتريات درج: {money(cashPur)}
                           </small>
                         )}
+                      </td>
+                      <td>
+                        {wasteGroups.has(sh.id)
+                          ? <ShiftWaste label="التفاصيل" rows={wasteGroups.get(sh.id)} />
+                          : "—"}
                       </td>
                       <td>
                         <b>{money(expected)}</b>

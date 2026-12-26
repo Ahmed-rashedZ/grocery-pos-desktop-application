@@ -1,3 +1,4 @@
+import { useReader } from "./scanner";
 import { useMemo, useState } from "react";
 import { TouchKeyboardButton } from "./TouchKeyboard";
 import {
@@ -109,6 +110,13 @@ export default function AnalyticsPanel({ db }: Props) {
       ),
     );
   }, [topItems, sortBy]);
+
+  useReader("page", true, code => {
+    const p = activeProducts.find(item => item.code === code);
+    if (p) selectItem(p);
+    else { setSelectedId(null); setItemQuery(code); }
+    return !!p;
+  });
 
   function selectItem(p: Product) {
     setSelectedId(p.id);

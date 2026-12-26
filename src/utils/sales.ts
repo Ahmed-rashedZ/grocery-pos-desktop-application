@@ -232,13 +232,14 @@ export function applyReturnToStore(
     ...(isNowVoided ? { voided: true } : {}),
   };
 
+  const damaged = returnEntry.reason === "تالف";
   let oldStock = 0;
   let newStock = 0;
   let prodName = line.name;
   const nextProducts: Product[] = store.products.map((p) => {
     if (p.id !== req.productId) return p;
     oldStock = p.stock;
-    newStock = milliToQty(qtyToMilli(p.stock) + qtyMilli);
+    newStock = damaged ? oldStock : milliToQty(qtyToMilli(p.stock) + qtyMilli);
     prodName = p.name;
     return { ...p, stock: newStock };
   });
@@ -266,6 +267,11 @@ export function applyReturnToStore(
       products: nextProducts,
       sales: nextSales,
       moves: nextMoves,
+      ...(damaged ? { waste: [{
+        ...returnEntry, saleId: sale.id, unit: line.unit,
+        shiftId: store.shifts?.find(s => s.status === "open")?.id ?? null,
+        loss: round2(line.cost * qty),
+      }, ...(store.waste ?? [])] } : {}),
     },
     updatedSale,
     refund: calc.refund,

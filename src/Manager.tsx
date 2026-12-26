@@ -1,3 +1,5 @@
+import { useReader } from "./scanner";
+import DeviceSettings from "./DeviceSettings";
 import { useEffect, useRef, useState } from "react";
 import {
   Store,
@@ -107,6 +109,7 @@ import {
 } from "./utils/expenses";
 
 type Props = {
+  recordWaste: (p: Product, qty: number, reason: string) => Promise<boolean>;
   db: Store;
   page: number;
   title: string;
@@ -277,6 +280,7 @@ export default function Manager({
   page,
   title,
   save,
+  recordWaste,
   onRestore,
   onUpdateStore,
   onAdminNameChange,
@@ -319,9 +323,13 @@ export default function Manager({
     [working, setWorking] = useState(false);
   const demoRestoreInput = useRef<HTMLInputElement>(null);
   const barcodeInputRef = useRef<HTMLInputElement>(null);
-  const draftRef = useRef<Draft>(draft);
-  draftRef.current = draft;
+  const scanTimeout = useRef(0);
+  useEffect(() => () => clearTimeout(scanTimeout.current), []);
 
+  const [version, setVersion] = useState<{version: string; backup: string}>();
+  useEffect(() => {
+    if (desktop && page === 5) api().update_info().then(setVersion);
+  }, [page]);
   const inventory = page === 3,
     report = page === 4,
     expensesPage = page === 6,
@@ -331,116 +339,35 @@ export default function Manager({
     allActiveProducts = db.products.filter((p) => !p.hidden),
     alerts = countStoreAlerts(allActiveProducts, db);
 
-  // Global USB HID barcode scanner auto-capture while Add/Edit Product dialog is open
-  useEffect(() => {
-    if (!edit || inventory) return;
-    const editId = edit.id;
-    let buf = "";
-    let firstTime = 0;
-    let lastTime = 0;
-    let maxGap = 0;
-    let snapshot: Draft | null = null;
-    let flashTimer = 0;
-
-    function resetBurst() {
-      buf = "";
-      firstTime = 0;
-      lastTime = 0;
-      maxGap = 0;
-      snapshot = null;
+  useReader("page", page === 2 || (inventory && mode !== "جلسة الجرد"), code => {
+    const found = allActiveProducts.some(p => p.code === code);
+    search(code);
+    choose("الكل");
+    setCurrentPage(1);
+    if (!found) notify("الباركود غير مسجل");
+    return found;
+  });
+  useReader("page", page === 5, code => {
+    if (!document.activeElement?.hasAttribute("data-scale-test")) {
+      notify("افتح اختبار السكانر أولاً");
+      return false;
     }
-
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.ctrlKey || e.altKey || e.metaKey) return;
-      const now = Date.now();
-      const target = e.target;
-      const isBarcodeInput = target === barcodeInputRef.current;
-
-      if (e.key === "Enter" || (e.key === "Tab" && buf.length >= 4)) {
-        if (isBarcodeInput && e.key === "Enter") {
-          e.preventDefault();
-          const code = (barcodeInputRef.current?.value ?? "").trim();
-          if (code) {
-            const dup = db.products.find(
-              (a) => a.code === code && a.id !== editId && !a.hidden,
-            );
-            setScanFlash(true);
-            clearTimeout(flashTimer);
-            flashTimer = window.setTimeout(() => setScanFlash(false), 2200);
-            notify(
-              dup
-                ? `تنبيه: الباركود مسجل مسبقاً للصنف "${dup.name}"`
-                : `تم مسح الباركود: ${code}`,
-            );
-          }
-          resetBurst();
-          return;
-        }
-
-        const gapFromLast = now - lastTime;
-        const avgGap =
-          buf.length > 1 ? (lastTime - firstTime) / (buf.length - 1) : 999;
-        const isScannerBurst =
-          buf.length >= 4 &&
-          gapFromLast <= 140 &&
-          avgGap <= 65 &&
-          maxGap <= 120 &&
-          /^[!-~]{4,}$/.test(buf);
-
-        if (isScannerBurst) {
-          e.preventDefault();
-          e.stopPropagation();
-          const scanned = buf.trim();
-          const base = snapshot ?? draftRef.current;
-          setDraft({ ...base, code: scanned });
-          const dup = db.products.find(
-            (a) => a.code === scanned && a.id !== editId && !a.hidden,
-          );
-          setScanFlash(true);
-          clearTimeout(flashTimer);
-          flashTimer = window.setTimeout(() => setScanFlash(false), 2400);
-          barcodeInputRef.current?.focus();
-          requestAnimationFrame(() => barcodeInputRef.current?.focus());
-          notify(
-            dup
-              ? `تم التقاط الباركود (${scanned}) — مسجل مسبقاً لـ "${dup.name}"`
-              : `تم لصق الباركود تلقائياً: ${scanned}`,
-          );
-          resetBurst();
-          return;
-        }
-        resetBurst();
-        return;
-      }
-
-      if (e.key.length === 1 && !isBarcodeInput) {
-        if (/^[!-~]$/.test(e.key)) {
-          if (!buf || now - lastTime > 120) {
-            buf = e.key;
-            firstTime = now;
-            lastTime = now;
-            maxGap = 0;
-            snapshot = { ...draftRef.current };
-          } else {
-            const gap = now - lastTime;
-            maxGap = Math.max(maxGap, gap);
-            lastTime = now;
-            buf += e.key;
-          }
-        } else {
-          resetBurst();
-        }
-      } else if (!isBarcodeInput && e.key !== "Shift") {
-        resetBurst();
-      }
+    setSampleScaleCode(code);
+    return !!parseScaleBarcode(code, scaleDraft);
+  });
+  useReader("product", !!edit && !inventory && !working, code => {
+    const dup = allActiveProducts.find(p => p.code === code && p.id !== edit?.id);
+    if (dup) {
+      notify("الباركود مسجل مسبقاً للصنف " + dup.name);
+      return false;
     }
-
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      clearTimeout(flashTimer);
-    };
-  }, [edit, inventory, db.products]);
+    setDraft(prev => ({...prev, code}));
+    setScanFlash(true);
+    clearTimeout(scanTimeout.current);
+    scanTimeout.current = window.setTimeout(() => setScanFlash(false), 2300);
+    notify("تم التقاط الباركود " + code);
+    return true;
+  });
 
   async function addCategory() {
     const clean = newCatName.trim();
@@ -748,9 +675,9 @@ export default function Manager({
     pagedExpenses = filteredExpenses.slice((currentPage - 1) * pageSize, currentPage * pageSize),
     todayRange = getPeriodRange("today"),
     monthRange = getPeriodRange("month"),
-    todaySummary = calcNetProfitSummary(db.sales, allExpenses, todayRange, db.debtPayments ?? []),
-    monthSummary = calcNetProfitSummary(db.sales, allExpenses, monthRange, db.debtPayments ?? []),
-    reportSummary = calcNetProfitSummary(db.sales, allExpenses, { from, to }, db.debtPayments ?? []),
+    todaySummary = calcNetProfitSummary(db.sales, allExpenses, todayRange, db.debtPayments ?? [], db.waste),
+    monthSummary = calcNetProfitSummary(db.sales, allExpenses, monthRange, db.debtPayments ?? [], db.waste),
+    reportSummary = calcNetProfitSummary(db.sales, allExpenses, { from, to }, db.debtPayments ?? [], db.waste),
     returnedSum = round(
       localSales.reduce((a, s) => a + (s.returnedTotal || 0), 0),
     );
@@ -1222,6 +1149,11 @@ export default function Manager({
           : "أدخل كمية رصيد صحيحة (0 أو أكثر)",
       );
 
+    if (inventory && draft.reason === "تالف") {
+      if (nextStock >= edit.stock) return notify("أدخل الرصيد المتبقي بعد خصم التالف");
+      if (await recordWaste(edit, Number((edit.stock - nextStock).toFixed(3)), draft.reason)) set(null);
+      return;
+    }
     const p: Product = {
       ...edit,
       id: edit.id || Date.now(),
@@ -1579,6 +1511,8 @@ export default function Manager({
                 name: String(f.get("name")).trim() || "NIVO",
                 width: Number(f.get("width")),
                 auto: f.has("auto"),
+                directPrint: desktop && f.has("directPrint"),
+                printer: String(f.get("printer") ?? db.printer ?? ""),
                 lowStockThreshold: lowThreshold,
                 expiryAlertDays: expDays,
                 scaleConfig: {
@@ -1619,8 +1553,16 @@ export default function Manager({
             </label>
             <label className="check-row">
               <input type="checkbox" name="auto" defaultChecked={db.auto} />
-              فتح نافذة الطباعة بعد البيع
+              طباعة الفاتورة تلقائياً بعد البيع
             </label>
+            <DeviceSettings db={db} />
+            {desktop && <>
+              <details className="settings-accordion">
+                <summary>تحديثات NIVO {version?.version}</summary>
+                <p>أغلق البرنامج ثم شغّل ملف NIVO.exe الجديد من مصدر موثوق بنفس حساب ويندوز. تُحفظ نسخة أمان قبل ترقية قاعدة المحل محلياً.</p>
+                {version?.backup && <p>آخر نسخة قبل التحديث <bdi style={{overflowWrap:"anywhere"}}>{version.backup}</bdi></p>}
+              </details>
+            </>}
 
             <details className="settings-accordion">
               <summary>
@@ -1772,6 +1714,7 @@ export default function Manager({
                   <input
                     type="text"
                     dir="ltr"
+                    data-scale-test
                     value={sampleScaleCode}
                     onChange={(e) => setSampleScaleCode(e.target.value)}
                     placeholder="2010018002509"
@@ -1790,8 +1733,7 @@ export default function Manager({
             </details>
 
             <small>
-              اختر الطابعة ومقاس الورق من نافذة الطباعة، وأوقف الرؤوس والتذييلات.
-              اضبط قارئ الباركود على وضع لوحة المفاتيح مع Enter.
+              اضبط الورق في تعريف الطابعة على نفس المقاس، واحفظ الإعدادات بعد الاختبار.
             </small>
             <button className="primary">حفظ الإعدادات</button>
           </div>
@@ -1993,7 +1935,7 @@ export default function Manager({
                 <h2 className={monthSummary.netProfit < 0 ? "red" : "green"}>
                   {money(monthSummary.netProfit)}
                 </h2>
-                <small>الربح {money(monthSummary.grossProfit)} − المصروفات</small>
+                <small>الربح {money(monthSummary.grossProfit)} − المصروفات والهالك</small>
               </div>
             </div>
           )}
@@ -2905,6 +2847,7 @@ export default function Manager({
 
       {edit && (
         <div
+          data-scan={inventory ? undefined : "product"}
           className="overlay"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) set(null);
@@ -2975,6 +2918,7 @@ export default function Manager({
                       <option>توريد</option>
                       <option>تالف</option>
                     </select>
+                    {draft.reason === "تالف" && <small>أدخل الرصيد المتبقي. يُسجّل الفرق كهالك دون تعديل إعدادات الصنف.</small>}
                   </label>
                   <div className={!draftIsWeight && draftBoxSize > 1 ? "grid-3" : ""}>
                     {!draftIsWeight && draftBoxSize > 1 && (

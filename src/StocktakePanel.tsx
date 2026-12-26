@@ -1,3 +1,4 @@
+import { useReader } from "./scanner";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -308,6 +309,9 @@ export default function StocktakePanel({
     }, 40);
   }
 
+  useReader("page", subTab === "count" && !!session && !hasAnyModal && !busy && !loading, code => {
+    void handleBarcodeSubmit(code);
+  });
   async function handleBarcodeSubmit(raw: string) {
     const code = raw.trim();
     setBarcode("");
@@ -328,7 +332,7 @@ export default function StocktakePanel({
       const parsed = parseScaleBarcode(code, scaleCfg);
       if (parsed) {
         const matchedProd = findProductByScaleCode(db.products, parsed.itemCode);
-        if (matchedProd) {
+        if (matchedProd?.unit === "weight") {
           const inSession = lines.find((l) => l.productId === matchedProd.id);
           if (inSession) {
             if (soundEnabled) playScanBeep("found");

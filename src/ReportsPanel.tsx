@@ -36,6 +36,7 @@ import {
   SHIFT_TYPE_LABELS,
 } from "./utils/shifts";
 import AnalyticsPanel from "./AnalyticsPanel";
+import ShiftWaste from "./ShiftWaste";
 import ShiftsPanel from "./ShiftsPanel";
 import PaginationBar from "./PaginationBar";
 import ExportMenu from "./ExportMenu";
@@ -124,7 +125,7 @@ function mergeServerSummary(
     debtCollectedOverride !== undefined
       ? debtCollectedOverride
       : local.debtCollectedTotal;
-  const netProfit = round(server.grossProfit - local.expensesTotal);
+  const netProfit = round(server.grossProfit - local.expensesTotal - local.wasteTotal);
   const totalCollected = round(
     server.directCollectedTotal + debtCollectedTotal,
   );
@@ -320,18 +321,18 @@ export default function ReportsPanel({
   const todaySummary = useMemo(
     () =>
       mergeServerSummary(
-        calcNetProfitSummary(db.sales, expenses, todayRange, debtPayments),
+        calcNetProfitSummary(db.sales, expenses, todayRange, debtPayments, db.waste),
         serverReport?.today,
       ),
-    [db.sales, expenses, todayRange.from, todayRange.to, debtPayments, serverReport?.today],
+    [db.sales, expenses, todayRange.from, todayRange.to, debtPayments, db.waste, serverReport?.today],
   );
   const monthSummary = useMemo(
     () =>
       mergeServerSummary(
-        calcNetProfitSummary(db.sales, expenses, monthRange, debtPayments),
+        calcNetProfitSummary(db.sales, expenses, monthRange, debtPayments, db.waste),
         serverReport?.month,
       ),
-    [db.sales, expenses, monthRange.from, monthRange.to, debtPayments, serverReport?.month],
+    [db.sales, expenses, monthRange.from, monthRange.to, debtPayments, db.waste, serverReport?.month],
   );
   const cashierOptions = useMemo(() => {
     const names: string[] = [];
@@ -475,6 +476,7 @@ export default function ReportsPanel({
       expenses,
       { from, to },
       debtPayments,
+      db.waste,
     );
     const serverPeriod =
       !activeCashier || serverReport?.cashierSettlement?.cashier === activeCashier
@@ -482,7 +484,7 @@ export default function ReportsPanel({
         : undefined;
     const debtOverride = activeSettlement ? activeSettlement.debtCollectedTotal : undefined;
     return mergeServerSummary(localBase, serverPeriod, debtOverride);
-  }, [localPeriodSales, expenses, from, to, debtPayments, activeCashier, serverReport?.period, serverReport?.cashierSettlement, activeSettlement]);
+  }, [localPeriodSales, expenses, from, to, debtPayments, activeCashier, db.waste, serverReport?.period, serverReport?.cashierSettlement, activeSettlement]);
 
   const periodSalesTotal = isDesktop && pagedReportSales
     ? pagedReportSales.total
@@ -834,7 +836,7 @@ export default function ReportsPanel({
               </strong>
               <small className="report-kpi-sub">
                 الربح {money(todaySummary.grossProfit)} − المصروفات{" "}
-                {money(todaySummary.expensesTotal)}
+                {money(todaySummary.expensesTotal)} − الهالك {money(todaySummary.wasteTotal)}
               </small>
             </div>
           </div>
@@ -888,6 +890,7 @@ export default function ReportsPanel({
                       </b>
                     </div>
                   )}
+                  <ShiftWaste rows={db.waste?.filter(w => w.shiftId === openShift.id)} />
                   <div className="report-kv is-highlight">
                     <span>النقد المتوقع في الدرج</span>
                     <b className="green">{money(openShiftMetrics.expectedCash)}</b>
@@ -1445,7 +1448,7 @@ export default function ReportsPanel({
               >
                 {money(periodSummary.netProfit)}
               </strong>
-              <small className="report-kpi-sub">إجمالي الربح − المصروفات التشغيلية</small>
+              <small className="report-kpi-sub">إجمالي الربح − المصروفات − الهالك ({money(periodSummary.wasteTotal)})</small>
             </div>
           </div>
 

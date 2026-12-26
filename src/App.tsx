@@ -1,3 +1,9 @@
+import { sendTicket } from "./DeviceSettings";
+import { useReader, useScanner } from "./scanner";
+import { playScanBeep } from "./utils/stocktake";
+import ShiftWaste from "./ShiftWaste";
+import HealthPanel from "./HealthPanel";
+import { HeartPulse } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
 import {
   Monitor,
@@ -133,9 +139,11 @@ const tabs = [
   "المصروفات",
   "الديون",
   "المشتريات",
+  "صحة المحل",
 ];
 const navItems: { index: number; Icon: typeof Monitor }[] = [
   { index: 0, Icon: Monitor },
+  { index: 9, Icon: HeartPulse },
   { index: 1, Icon: ReceiptText },
   { index: 2, Icon: Package },
   { index: 3, Icon: Warehouse },
@@ -208,15 +216,24 @@ function persistHeld(list: HeldInvoice[]) {
   }
 }
 export default function App() {
-  const [db, setDb] = useState(start),
-    [user, setUser] = useState(desktop ? "" : "أدمن"),
+  const [training, setTraining] = useState(false);
+  return <Session key={String(training)} training={training} setTraining={setTraining} />;
+}
+
+const installed = desktop;
+function Session({ training, setTraining }: { training: boolean; setTraining: (v: boolean) => void }) {
+  const desktop = installed && !training;
+  const [db, setDb] = useState(() => training
+    ? { ...structuredClone(demo), name: "تدريب • فاتورة غير فعلية", expenses: [] }
+    : start),
+    [user, setUser] = useState(training ? "كاشير" : desktop ? "" : "أدمن"),
     [page, go] = useState(0),
     [modal, show] = useState(desktop ? "تحميل" : ""),
     [msg, say] = useState(""),
     [clock, tick] = useState(new Date()),
     [receipt, view] = useState<Sale | null>(null);
-  const [cart, setCart] = useState<Cart>(initialCart),
-    [heldList, setHeldList] = useState<HeldInvoice[]>(loadHeld),
+  const [cart, setCart] = useState<Cart>(training ? {} : initialCart),
+    [heldList, setHeldList] = useState<HeldInvoice[]>(training ? [] : loadHeld),
     [cat, filter] = useState(QUICK_CAT),
     [q, search] = useState(""),
     [list, toggle] = useState(false),
@@ -233,7 +250,7 @@ export default function App() {
     [showPin, setShowPin] = useState(false),
     [busy, wait] = useState(false),
     [selectedId, setSelectedId] = useState<number | null>(
-      Object.keys(initialCart).length ? Number(Object.keys(initialCart)[0]) : null,
+      !training && Object.keys(initialCart).length ? Number(Object.keys(initialCart)[0]) : null,
     ),
     [entryMode, setEntryMode] = useState<"piece" | "box">("piece"),
     [padBuffer, setPadBuffer] = useState(""),
@@ -243,7 +260,7 @@ export default function App() {
     [shiftOpeningCash, setShiftOpeningCash] = useState("0"),
     [shiftCashierName, setShiftCashierName] = useState(""),
     [shiftType, setShiftType] = useState<ShiftType>("daily"),
-    [actorName, setActorName] = useState(desktop ? "" : "أدمن"),
+    [actorName, setActorName] = useState(training ? "كاشير" : desktop ? "" : "أدمن"),
     [perms, setPerms] = useState<CashierPermissions>({
       canReturn: true,
       canDiscount: true,
@@ -418,6 +435,10 @@ export default function App() {
         window.removeEventListener("pywebviewready", init);
       };
     }
+    if (training) {
+      setActorName("متدرب");
+      return () => clearInterval(id);
+    }
     const extras = loadDemoCashiers().filter((c) => c.enabled);
     setActorName(getDemoAdminName());
     setLoginAccounts([
@@ -476,7 +497,7 @@ export default function App() {
           notify(detail || "تعذّر الحفظ. أعد المحاولة أو تحقق من قاعدة البيانات");
           return false;
         }
-      } else localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(next));
+      } else if (!training) localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(next));
       setDb(next);
       return true;
     } catch (err) {
@@ -488,6 +509,43 @@ export default function App() {
       lock.current = false;
       wait(false);
     }
+  }
+  async function recordWaste(p: Product, qty: number, reason: string) {
+    if (!admin || lock.current) return false;
+    const amount = qtyToMilli(qty);
+    if (!Number.isFinite(qty) || amount <= 0 || amount > qtyToMilli(p.stock) ||
+        (!isWeighted(p) && !Number.isInteger(qty)) || Math.abs(qty * 1000 - amount) > 0.00001) {
+      notify("تحقق من الكمية والوحدة والرصيد المتاح");
+      return false;
+    }
+    const stock = milliToQty(qtyToMilli(p.stock) - amount);
+    if (desktop) {
+      lock.current = true;
+      try {
+        const res = await api().record_waste(p.id, qty, reason);
+        if (!res?.ok) {
+          notify(res?.error || "تعذّر حفظ الهالك");
+          return false;
+        }
+        setDb(migrateStore(res.state, demo));
+      } catch {
+        notify("تعذّر حفظ الهالك، تحقق من السجل قبل المحاولة مجدداً");
+        return false;
+      } finally {
+        lock.current = false;
+      }
+    } else {
+      const date = new Date().toISOString();
+      const loss = Math.round(Math.round(p.cost * 100) * amount / 1000) / 100;
+      if (!await save({
+        ...db,
+        products: db.products.map(item => item.id === p.id ? {...item, stock} : item),
+        moves: [{name: p.name, from: p.stock, to: stock, reason, date}, ...db.moves],
+        waste: [{shiftId: anyOpenShift?.id ?? null, productId:p.id, name:p.name, unit:p.unit, user:actorName || user, reason, qty, date, loss}, ...(db.waste ?? [])],
+      })) return false;
+    }
+    notify("تم تسجيل الهالك وخصم الكمية من المخزون");
+    return true;
   }
   function add(p: Product, d?: number) {
     const weighted = isWeighted(p);
@@ -699,35 +757,26 @@ export default function App() {
       setPadBuffer("");
     }
   }
-  function scan(code: string) {
+  function scan(code: string): boolean {
     const trimmed = code.trim();
-    if (!trimmed) return;
-    const p = products.find((p) => p.code && p.code === trimmed);
-    if (p) {
-      add(p);
-      filter(0);
-      search("");
-      return;
+    const exact = products.find(p => p.code && p.code === trimmed);
+    const cfg = getScaleConfig(db);
+    const parsed = !exact && cfg.enabled ? parseScaleBarcode(trimmed, cfg) : null;
+    const p = exact ?? (parsed && findProductByScaleCode(products, parsed.itemCode));
+    if (!p || (parsed && !isWeighted(p))) {
+      notify(parsed ? "باركود الميزان غير مرتبط بصنف موزون" : "الباركود غير مسجل");
+      return false;
     }
-    const scaleCfg = getScaleConfig(db);
-    if (scaleCfg.enabled) {
-      const parsed = parseScaleBarcode(trimmed, scaleCfg);
-      if (parsed) {
-        const match = findProductByScaleCode(products, parsed.itemCode);
-        if (match) {
-          add(match, parsed.weightKg);
-          filter(0);
-          search("");
-          notify(
-            `ميزان: ${match.name} (${formatQty(parsed.weightKg, "weight")})`,
-          );
-          return;
-        }
-        notify(`كود الصنف من الميزان غير مسجل (${parsed.itemCode})`);
-        return;
-      }
+    const qty = parsed?.weightKg ?? (isWeighted(p) ? Math.min(1, p.stock) : 1);
+    if (qty <= 0 || qtyToMilli(cart[p.id] || 0) + qtyToMilli(qty) > qtyToMilli(p.stock)) {
+      notify("الكمية المتوفرة: " + formatQty(p.stock, p.unit));
+      return false;
     }
-    notify("الباركود غير مسجل");
+    add(p, qty);
+    filter(0);
+    search("");
+    if (parsed) notify(`ميزان: ${p.name} (${formatQty(qty, "weight")})`);
+    return true;
   }
   function openCloseShiftModal(target?: Shift | null) {
     setClosingShiftId(target?.id ?? null);
@@ -758,6 +807,7 @@ export default function App() {
       );
     }
     cash("");
+    confirmPayment("");
     setSplitCard("");
     setSplitCash("");
     setNewCustOpen(false);
@@ -791,7 +841,7 @@ export default function App() {
           note: newCustNote.trim(),
         });
         if (!res.ok) return notify(res.error);
-        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        if (!training) localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
         setCreditCustomerId(res.customer.id);
       }
@@ -847,7 +897,7 @@ export default function App() {
           setShiftOpenError(res.error);
           return notify(res.error);
         }
-        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        if (!training) localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
       }
       setShiftOpenError("");
@@ -900,7 +950,7 @@ export default function App() {
           setShiftCloseError(res.error);
           return notify(res.error);
         }
-        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        if (!training) localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
       }
       setShiftExpTitle("");
@@ -958,7 +1008,7 @@ export default function App() {
           setShiftCloseError(res.error);
           return notify(res.error);
         }
-        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        if (!training) localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
         const v = res.shift.variance ?? 0;
         const tag = res.shift.forceClosed ? "تصكير إجباري للوردية" : "تم تصكير الوردية";
@@ -984,7 +1034,7 @@ export default function App() {
   }
   function updateHeld(next: HeldInvoice[]) {
     setHeldList(next);
-    persistHeld(next);
+    if (!training) persistHeld(next);
   }
   function parkCurrentInvoice() {
     if (!items.length) return notify("الفاتورة فارغة");
@@ -1077,11 +1127,11 @@ export default function App() {
           saleId: returnSaleId,
           productId: returnProductId,
           qty: returnQty,
-          user,
+          user: actorName || user,
           reason: returnReason,
         });
         if (!res.ok) return notify(res.error);
-        localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+        if (!training) localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
         notify(`تم ترجيع ${retLabel} • استرجاع ${money(res.refund)}`);
         show("");
@@ -1093,10 +1143,22 @@ export default function App() {
       wait(false);
     }
   }
+  useScanner(Boolean(user), notify, code => products.some(p => p.code === code));
+  useReader("page", Boolean(user) && page === 0 && !modal && !busy, scan);
+  useReader("return", modal === "ترجيع بضاعة" && !busy, code => {
+    const p = db.products.find(p => p.code === code);
+    if (!p || !findReturnableSales(db.sales, p.id).length) {
+      setReturnQuery(code);
+      setReturnProductId(null);
+      setReturnSaleId(null);
+      notify("لا توجد فاتورة قابلة للترجيع لهذا الباركود");
+      return false;
+    }
+    pickReturnProduct(p);
+    return true;
+  });
   useEffect(() => {
-    if (page || modal) return;
-    let buffer = "",
-      time = 0;
+    if (!user || page || modal || busy) return;
     function key(e: KeyboardEvent) {
       if (e.key === "F2") {
         e.preventDefault();
@@ -1104,19 +1166,6 @@ export default function App() {
       } else if (e.key === "F9") {
         e.preventDefault();
         checkout();
-      } else if (
-        !(e.target instanceof HTMLInputElement) &&
-        !(e.target instanceof HTMLSelectElement) &&
-        !(e.target instanceof HTMLTextAreaElement)
-      ) {
-        if (Date.now() - time > 150) buffer = "";
-        time = Date.now();
-        if (e.key.length === 1) buffer += e.key;
-        else if (e.key === "Enter" && buffer) {
-          e.preventDefault();
-          scan(buffer);
-          buffer = "";
-        }
       }
     }
     window.addEventListener("keydown", key);
@@ -1139,12 +1188,43 @@ export default function App() {
     setCreditError("");
     show("");
   }
+  const [printing, setPrinting] = useState(false);
+  const [printError, setPrintError] = useState("");
+  const autoPrint = useRef(false);
+  async function printReceipt() {
+    if (training || printing || !document.getElementById("ticket")) return;
+    if (!desktop || !db.directPrint) return window.print();
+    setPrinting(true);
+    setPrintError("");
+    try {
+      const result = await sendTicket(db.printer ?? "");
+      if (!result.ok) setPrintError(result.error);
+    } finally {
+      setPrinting(false);
+    }
+  }
+  useEffect(() => {
+    if (modal !== "تفاصيل الفاتورة" || !receipt || !autoPrint.current) return;
+    autoPrint.current = false;
+    void printReceipt();
+  }, [modal, receipt]);
   function openReceipt(s: Sale) {
+    setPrintError("");
     view(s);
     show("تفاصيل الفاتورة");
   }
+  const [checkedPayment, confirmPayment] = useState("");
+  const paymentValues = method === "نقدي" ? [amount] : method === "مقسم" ? [splitCash, splitCard] :
+    creditMode === "partial" && method === "آجل" ? [creditInitialPaid] : [];
+  const suspicious = modal === "إتمام البيع" && paymentValues.some(v =>
+    /^\d{8,}$/.test(v.trim()) || (v.trim().length >= 4 && products.some(p => p.code === v.trim())));
+  const paymentKey = JSON.stringify([method, total, ...paymentValues]);
   async function finish() {
-    if (!items.length) return;
+    if (!items.length || lock.current || busy) return;
+    if (suspicious && checkedPayment !== paymentKey) {
+      notify("المبلغ يشبه باركوداً. راجعه قبل تأكيد الدفع");
+      return;
+    }
     let cashPaid = 0;
     let cardPaid = 0;
     let cashReceived = 0;
@@ -1233,13 +1313,13 @@ export default function App() {
           }
           setDb(migrateStore(res.state, demo));
           clear();
+          autoPrint.current = db.auto && !training;
           openReceipt(res.sale);
           notify(
             initPaid > 0
               ? `تم تسجيل الفاتورة الآجلة (مدفوع ${money(initPaid)} ${creditInitialMethod === "cash" ? "كاش" : "بطاقة"} • دين ${money(round(total - initPaid))})`
               : `تم تحويل كامل الفاتورة (${money(total)}) إلى دين`,
           );
-          if (db.auto) setTimeout(() => window.print(), 350);
         } else {
           const res = createCreditSaleInStore(db, {
             sale: creditSale,
@@ -1252,16 +1332,16 @@ export default function App() {
             setCreditError(res.error);
             return notify(res.error);
           }
-          localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
+          if (!training) localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
           setDb(res.store);
           clear();
+          autoPrint.current = db.auto && !training;
           openReceipt(res.sale);
           notify(
             initPaid > 0
               ? `تم تسجيل الفاتورة الآجلة (مدفوع ${money(initPaid)} ${creditInitialMethod === "cash" ? "كاش" : "بطاقة"} • دين ${money(round(total - initPaid))})`
               : `تم تحويل كامل الفاتورة (${money(total)}) إلى دين`,
           );
-          if (db.auto) setTimeout(() => window.print(), 350);
         }
       } catch (err) {
         console.error("create_credit_sale failed:", err);
@@ -1311,8 +1391,8 @@ export default function App() {
       })
     ) {
       clear();
+      autoPrint.current = db.auto && !training;
       openReceipt(s);
-      if (db.auto) setTimeout(() => window.print(), 350);
     }
   }
   async function login(form: HTMLFormElement) {
@@ -1462,7 +1542,8 @@ export default function App() {
     <>
       <header>
         <nav>
-          {navItems.map(
+          {training && <strong className="training-note">وضع تدريبي • لا تُحفظ العمليات</strong>}
+          {!training && navItems.map(
             ({ index: i, Icon }) =>
               (admin ||
                 i < 2 ||
@@ -1554,13 +1635,14 @@ export default function App() {
               <Settings />
             </button>
           )}
+          {training ? <button className="training-note" onClick={() => setTraining(false)}>إنهاء التدريب</button> :
           <button className="user" onClick={() => show("الحساب")}>
             <i>
               <UserRound />
             </i>
             {actorName || user}
             <ChevronDown size={16} />
-          </button>
+          </button>}
         </div>
         <div className="brand" title="NIVO | منظومة المبيعات والمخزون">
           <span className="brand-logo">
@@ -2096,7 +2178,7 @@ export default function App() {
                         if (visible.length === 1 && !/^\d+$/.test(trimmed)) {
                           add(visible[0]);
                           search("");
-                        } else scan(trimmed);
+                        } else playScanBeep(scan(trimmed) ? "found" : "unknown");
                       }
                     }}
                   />
@@ -2267,6 +2349,8 @@ export default function App() {
               </div>
             </section>
           </main>
+        ) : page === 9 && admin ? (
+          <HealthPanel db={db} recordWaste={recordWaste} />
         ) : page === 7 ? (
           <DebtsPanel
             db={db}
@@ -2287,7 +2371,7 @@ export default function App() {
         ) : (
           <Manager
             key={page}
-            {...{ db, page, admin, save, notify, openReceipt }}
+            {...{ db, page, admin, save, recordWaste, notify, openReceipt }}
             user={actorName || user}
             onRequestCloseShift={(sh) => openCloseShiftModal(sh)}
             onUpdateStore={(next) => setDb(migrateStore(next, demo))}
@@ -2305,8 +2389,9 @@ export default function App() {
       {modal && (
         <div
           className="overlay"
+          data-scan={modal === "ترجيع بضاعة" ? "return" : undefined}
           onMouseDown={(e) => {
-            if (user && e.target === e.currentTarget) show("");
+            if (user && !printing && e.target === e.currentTarget) show("");
           }}
         >
           <section
@@ -2322,7 +2407,7 @@ export default function App() {
             <div className="heading">
               <h2>{modal}</h2>
               {user && (
-                <button onClick={() => show("")}>
+                <button disabled={printing} onClick={() => show("")}>
                   <X />
                 </button>
               )}
@@ -2403,6 +2488,7 @@ export default function App() {
                   </small>
                 )}
                 <button className="primary">دخول</button>
+                {modal === "تسجيل الدخول" && <button type="button" className="secondary" onClick={() => setTraining(true)}>تدريب الكاشير ببيانات تجريبية</button>}
                 {modal === "تسجيل الدخول" && (
                   <button
                     type="button"
@@ -2739,6 +2825,7 @@ export default function App() {
                         </div>
                       </div>
 
+                      <ShiftWaste rows={db.waste?.filter(w => w.shiftId === closingShift.id)} />
                       <div
                         className={
                           "shift-expected-box" +
@@ -3345,6 +3432,11 @@ export default function App() {
                       </div>
                     </div>
                   )}
+                  {suspicious && <label className="check-row status-banner is-error">
+                    <input type="checkbox" checked={checkedPayment === paymentKey}
+                      onChange={e => confirmPayment(e.target.checked ? paymentKey : "")}/>
+                    الرقم يشبه باركوداً. راجعت المبلغ وأؤكد أنه صحيح.
+                  </label>}
                   {method === "آجل" && creditStep === "confirm" ? (
                     <div className="credit-footer-row">
                       <button
@@ -3739,7 +3831,7 @@ export default function App() {
                                 {formatQty(
                                   milliToQty(
                                     qtyToMilli(selectedProd.stock) +
-                                    qtyToMilli(returnQty),
+                                    (returnReason === "تالف" ? 0 : qtyToMilli(returnQty)),
                                   ),
                                   selectedProd.unit,
                                 )}
@@ -3753,8 +3845,8 @@ export default function App() {
                             onClick={confirmReturn}
                           >
                             <RotateCcw size={18} />
-                            تأكيد الترجيع وإرجاع{" "}
-                            {formatQty(returnQty, selectedProd.unit)} للمخزون
+                            {returnReason === "تالف" ? "تأكيد الترجيع وتسجيل تالف بدون زيادة المخزون" :
+                              `تأكيد الترجيع وإرجاع ${formatQty(returnQty, selectedProd.unit)} للمخزون`}
                           </button>
                         </div>
                       )}
@@ -3856,11 +3948,15 @@ export default function App() {
                     )}
                     <p>شكرًا لزيارتكم</p>
                   </div>
-                  <button className="primary" onClick={() => window.print()}>
+                  {printError && <div className="status-banner is-error">
+                    {printError} الفاتورة محفوظة. لا تسجّل البيع مرة أخرى.
+                    <button className="secondary" onClick={() => window.print()}>اختيار الطابعة يدوياً</button>
+                  </div>}
+                  {!training && <button className="primary" disabled={printing} onClick={printReceipt}>
                     <Printer />
-                    طباعة الفاتورة
-                  </button>
-                  <button className="secondary" onClick={() => show("")}>
+                    {printing ? "جارٍ إرسال الفاتورة…" : printError ? "إعادة محاولة الطباعة" : "طباعة الفاتورة"}
+                  </button>}
+                  <button className="secondary" disabled={printing} onClick={() => show("")}>
                     إغلاق
                   </button>
                 </>

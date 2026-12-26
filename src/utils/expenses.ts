@@ -1,4 +1,4 @@
-import type { DebtPayment, Expense, Sale } from "../data";
+import type { DebtPayment, Expense, Sale, Waste } from "../data";
 import { round2 } from "./inventory";
 import { getSalePaymentSplit } from "./sales";
 
@@ -24,6 +24,7 @@ export type ProfitSummary = {
   grossProfit: number;
   expensesTotal: number;
   expensesCount: number;
+  wasteTotal: number;
   netProfit: number;
   cashTotal: number;
   cardTotal: number;
@@ -115,6 +116,7 @@ export function calcNetProfitSummary(
   expenses: Expense[],
   range: DateRange = {},
   debtPayments: DebtPayment[] = [],
+  waste: Waste[] = [],
 ): ProfitSummary {
   const filteredSales = sales.filter((s) => {
     if (s.voided) return false;
@@ -139,7 +141,12 @@ export function calcNetProfitSummary(
   );
   const grossProfit = round2(revenue - cost);
   const expensesTotal = sumExpenses(filteredExpenses);
-  const netProfit = round2(grossProfit - expensesTotal);
+  const wasteTotal = round2(waste.reduce((sum, entry) => {
+    const day = localDayISO(entry.date);
+    if ((range.from && day < range.from) || (range.to && day > range.to)) return sum;
+    return sum + entry.loss;
+  }, 0));
+  const netProfit = round2(grossProfit - expensesTotal - wasteTotal);
   const cashTotal = round2(
     filteredSales.reduce((a, s) => a + getSalePaymentSplit(s).cash, 0),
   );
@@ -175,6 +182,7 @@ export function calcNetProfitSummary(
     grossProfit,
     expensesTotal,
     expensesCount: filteredExpenses.length,
+    wasteTotal,
     netProfit,
     cashTotal,
     cardTotal,

@@ -274,7 +274,23 @@ export type Expense = {
   paymentMethod?: "cash" | "card";
   purchaseId?: number;
 };
+export type Waste = {
+  // null means outside a shift. Earlier releases did not record this field.
+  shiftId?: number | null;
+  productId: number;
+  name: string;
+  qty: number;
+  unit?: "piece" | "weight";
+  date: string;
+  reason: string;
+  user: string;
+  loss: number;
+  saleId?: number;
+};
 export type Store = {
+  waste?: Waste[];
+  directPrint?: boolean;
+  printer?: string;
   products: Product[];
   sales: Sale[];
   moves: {
