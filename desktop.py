@@ -20,7 +20,7 @@ from contextlib import closing
 
 ADMIN = 'أدمن'
 CASHIER = 'كاشير'
-APP_VERSION = '1.4.0'
+APP_VERSION = '1.5.0'
 DEFAULT_CASHIER_PERMS = {
     'canReturn': True,
     'canDiscount': True,
@@ -543,6 +543,25 @@ class StoreAPI:
             return {'ok': False, 'error': 'تعذّر تأكيد الطباعة. راجع الطابور وتعريف الطابعة وWebView2.'}
         finally:
             self._print_lock.release()
+
+    def device_layout(self):
+        try:
+            value = Path(self._path).with_name("device-layout.txt").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            return "touch"
+        return value if value in ("normal", "touch", "fast") else "touch"
+
+    def set_device_layout(self, mode):
+        if self._role != ADMIN or mode not in ("normal", "touch", "fast"):
+            return False
+        path = Path(self._path).with_name("device-layout.txt")
+        staged = path.with_suffix(".tmp")
+        try:
+            staged.write_text(mode, encoding="ascii")
+            staged.replace(path)
+            return True
+        except OSError:
+            return False
 
     def update_info(self):
         with closing(sqlite3.connect(self._path)) as db:

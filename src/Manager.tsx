@@ -1,3 +1,4 @@
+import { LayoutSettings } from "./Touch";
 import { useReader } from "./scanner";
 import DeviceSettings from "./DeviceSettings";
 import { useEffect, useRef, useState } from "react";
@@ -1555,6 +1556,7 @@ export default function Manager({
           }}
         >
           <div className="settings-col">
+            <LayoutSettings />
             <label>
               اسم الفاتورة (الاسم المطبوع على الفاتورة)
               <input

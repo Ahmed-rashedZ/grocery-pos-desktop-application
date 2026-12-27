@@ -1,3 +1,4 @@
+import { NumberPad, useDeviceLayout } from "./Touch";
 import { useEffect, useState } from "react";
 import { Delete, Globe, Keyboard, X, CornerDownLeft, Space } from "lucide-react";
 
@@ -100,6 +101,8 @@ function setNativeValue(el: HTMLInputElement | HTMLTextAreaElement, nextVal: str
 }
 
 export default function TouchKeyboard() {
+  const layout = useDeviceLayout();
+  const [draft, setDraft] = useState("");
   const [target, setTarget] = useState<TargetInput>(null);
   const [label, setLabel] = useState("لوحة المفاتيح اللمسية");
   const [lang, setLang] = useState<"ar" | "en">("ar");
@@ -109,8 +112,11 @@ export default function TouchKeyboard() {
     const onOpen = (ev: Event) => {
       const detail = (ev as CustomEvent<KeyboardEventDetail>).detail;
       if (detail?.target) {
-        setTarget(detail.target);
-        setLabel(detail.target.placeholder || detail.label || "لوحة المفاتيح اللمسية");
+        const field = detail.target;
+        setTarget(field);
+        setDraft(field.type === "number" ? "" : field.value);
+        const caption = field.labels?.[0]?.innerText.trim().split("\n")[0];
+        setLabel(field.getAttribute("aria-label") || caption || field.placeholder || detail.label || "لوحة المفاتيح اللمسية");
       }
     };
     const onClose = () => setTarget(null);
@@ -122,16 +128,95 @@ export default function TouchKeyboard() {
     };
   }, []);
 
-  // Automatically close if the underlying input was unmounted
+  useEffect(() => {
+    // Programmatic focus (F2, scanner, opening a form) must never summon a keyboard.
+    let candidate: TargetInput = null;
+    let restore = () => {};
+    function down(event: PointerEvent) {
+      const el = event.target;
+      if (!(el instanceof Element) || el.closest(".touch-kb-dock,.number-shield")) return;
+      setTarget(null);
+      restore();
+      candidate = null;
+      if (layout === "normal" || event.pointerType !== "touch" || el.closest("[data-tender]")) return;
+      if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) ||
+          el.disabled || el.readOnly || !["text","search","password","email","url","tel","textarea","number"].includes(el.type)) return;
+      candidate = el;
+      const previous = el.getAttribute("inputmode");
+      el.inputMode = "none";
+      restore = () => {
+        if (previous === null) el.removeAttribute("inputmode");
+        else el.setAttribute("inputmode", previous);
+        restore = () => {};
+      };
+    }
+    function tap(event: MouseEvent) {
+      if (candidate && candidate === event.target) openTouchKeyboard(candidate);
+      candidate = null;
+      restore();
+    }
+    function cancel() {
+      candidate = null;
+      restore();
+    }
+    function physical() {
+      setTarget(null);
+      cancel();
+    }
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointercancel", cancel, true);
+    window.addEventListener("click", tap, true);
+    window.addEventListener("keydown", physical, true);
+    return () => {
+      cancel();
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointercancel", cancel, true);
+      window.removeEventListener("click", tap, true);
+      window.removeEventListener("keydown", physical, true);
+    };
+  }, [layout]);
+
   useEffect(() => {
     if (!target) return;
-    const id = window.setInterval(() => {
-      if (!document.body.contains(target)) setTarget(null);
-    }, 500);
-    return () => clearInterval(id);
+    const update = () => setDraft(target.value);
+    const blur = () => setTarget(null);
+    const observer = new MutationObserver(() => {
+      if (!target.isConnected || target.disabled) setTarget(null);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    target.addEventListener("input", update);
+    target.addEventListener("blur", blur);
+    return () => {
+      observer.disconnect();
+      target.removeEventListener("input", update);
+      target.removeEventListener("blur", blur);
+    };
   }, [target]);
 
   if (!target) return null;
+
+  if (target instanceof HTMLInputElement && target.type === "number") {
+    const precision = target.step === "any" ? 6 : target.step.split(".")[1]?.length ?? 0;
+    const onRight = target.getBoundingClientRect().left < window.innerWidth / 2;
+    return <div className="number-shield" onMouseDown={e => e.preventDefault()}
+      onClick={e => { if (e.target === e.currentTarget) setTarget(null); }}>
+      <section role="dialog" aria-label={label} className={"number-dock" + (onRight ? " at-right" : "")}>
+        <div className="heading">
+          <strong>{label}</strong>
+          <button type="button" aria-label="إلغاء الإدخال" onClick={() => setTarget(null)}><X/></button>
+        </div>
+        <div className="number-preview">
+          <button type="button" onClick={() => setDraft("")}>مسح</button>
+          <b dir="ltr">{draft || target.value || "0"}</b>
+        </div>
+        <NumberPad value={draft} onValue={setDraft} precision={precision}/>
+        <button type="button" className="primary" onClick={() => {
+          if (draft && target.isConnected) setNativeValue(target, draft.replace(/\.$/, ""));
+          setTarget(null);
+        }}>{draft ? "تطبيق القيمة" : "إغلاق دون تغيير"}</button>
+      </section>
+    </div>;
+  }
 
   const insert = (txt: string) => {
     if (!target || !document.body.contains(target)) return setTarget(null);
@@ -140,6 +225,7 @@ export default function TouchKeyboard() {
     const end = target.selectionEnd ?? val.length;
     const ch = lang === "en" && upper ? txt.toUpperCase() : txt;
     const next = val.slice(0, start) + ch + val.slice(end);
+    if (target.maxLength >= 0 && next.length > target.maxLength) return;
     setNativeValue(target, next);
     target.focus();
     const pos = start + ch.length;
@@ -190,7 +276,7 @@ export default function TouchKeyboard() {
 
   return (
     <div
-      className="touch-kb-dock"
+      className={"touch-kb-dock" + (target.getBoundingClientRect().top > window.innerHeight / 2 ? " at-top" : "")}
       role="dialog"
       aria-label="لوحة المفاتيح اللمسية"
       onMouseDown={(e) => e.preventDefault()}
@@ -199,6 +285,7 @@ export default function TouchKeyboard() {
         <span className="touch-kb-title">
           <Keyboard size={17} />
           <small>{label}</small>
+          <b dir="auto">{target.type === "password" ? "•".repeat(draft.length) : draft}</b>
         </span>
         <div className="touch-kb-head-actions">
           <button

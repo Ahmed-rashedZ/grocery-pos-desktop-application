@@ -13,6 +13,7 @@ import {
   ChartColumn,
   Settings,
   ChevronDown,
+  Calculator,
   Search,
   ScanBarcode,
   Plus,
@@ -100,6 +101,7 @@ import {
 } from "./utils/weight";
 import Manager from "./Manager";
 import { copyToClipboard } from "./utils/clipboard";
+import { CategoryStrip, TenderPanel, loadDeviceLayout, useDeviceLayout } from "./Touch";
 import TouchKeyboard, { TouchKeyboardButton } from "./TouchKeyboard";
 import { NivoMark, NivoWordmark } from "./NivoLogo";
 import {
@@ -223,6 +225,18 @@ export default function App() {
 const installed = desktop;
 function Session({ training, setTraining }: { training: boolean; setTraining: (v: boolean) => void }) {
   const desktop = installed && !training;
+  const layout = useDeviceLayout();
+  const touch = layout !== "normal";
+  const fast = layout === "fast";
+  const [removed, setRemoved] = useState<{
+    id: number; name: string; qty: number; boxes: number; expires: number;
+  } | null>(null);
+  const linesRef = useRef<HTMLDivElement>(null);
+  const [padOpen, setPadOpen] = useState(false);
+  const openQuantity = (id: number) => {
+    selectLine(id);
+    if (matchMedia("(max-height: 684px), (max-width: 930px)").matches) setPadOpen(true);
+  };
   const [db, setDb] = useState(() => training
     ? { ...structuredClone(demo), name: "تدريب • فاتورة غير فعلية", expenses: [] }
     : start),
@@ -236,7 +250,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     [heldList, setHeldList] = useState<HeldInvoice[]>(training ? [] : loadHeld),
     [cat, filter] = useState(QUICK_CAT),
     [q, search] = useState(""),
-    [list, toggle] = useState(false),
+    [list, toggle] = useState(fast),
     [discount, off] = useState(0),
     [method, pay] = useState("نقدي"),
     [amount, cash] = useState(""),
@@ -418,6 +432,34 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
   useEffect(() => {
     document.title = "NIVO | منظومة المبيعات والمخزون";
   }, []);
+  useEffect(() => {
+    document.documentElement.dataset.layout = layout;
+    toggle(layout === "fast");
+  }, [layout]);
+
+  useEffect(() => {
+    if (!removed) return;
+    if (modal || page || !user || cart[removed.id]) {
+      setRemoved(null);
+      return;
+    }
+    const timeout = window.setTimeout(() => setRemoved(null), removed.expires - Date.now());
+    return () => clearTimeout(timeout);
+  }, [removed, modal, page, user, cart]);
+
+  useEffect(() => {
+    if (!activeItem || !linesRef.current || page || modal) return;
+    const row = linesRef.current.querySelector<HTMLElement>(".selected-line");
+    row?.scrollIntoView({ block: "nearest" });
+    if (touch && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      row?.animate([{ backgroundColor: "#b3f3d9" }, { backgroundColor: "#eefbf5" }], 520);
+    }
+  }, [activeItem?.id, activeItem?.qty, page, touch]);
+
+  useEffect(() => {
+    if (modal || page || !activeItem) setPadOpen(false);
+  }, [modal, page, activeItem?.id]);
+
   useEffect(() => setProductPage(0), [cat, term]);
   function notify(t: string) {
     say(t);
@@ -429,6 +471,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     if (desktop) {
       const init = async () => {
         const isCfg = await api().configured();
+        await loadDeviceLayout();
         if (isCfg) {
           try {
             const list = await api().list_login_accounts();
@@ -578,6 +621,9 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
         : weighted
           ? Math.min(1, p.stock)
           : 1;
+    if (delta < 0 && qtyToMilli((cart[p.id] || 0) + delta) <= 0) {
+      return removeLine(p);
+    }
     if (delta > 0) {
       if (activeItem?.id !== p.id) {
         setEntryMode("piece");
@@ -585,15 +631,6 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       }
       setSelectedId(p.id);
       setPadBuffer("");
-    } else if (
-      delta < 0 &&
-      qtyToMilli((cart[p.id] || 0) + delta) <= 0 &&
-      activeItem?.id === p.id
-    ) {
-      setSelectedId(null);
-      setPadBuffer("");
-      setEntryMode("piece");
-      setPickingBox(false);
     }
     if (delta < 0 && p.boxSize) {
       const max = Math.max(0, Math.floor(((cart[p.id] || 0) + delta) / p.boxSize));
@@ -706,6 +743,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     if (activeWeighted) {
       if (!padBuffer) return;
       if (setLineQty(activeItem, computedTarget)) {
+        setPadOpen(false);
         notify(
           `${activeItem.name}: ${formatQty(computedTarget, "weight")} (${money(calcLineTotal(activeItem.price, computedTarget))})`,
         );
@@ -719,13 +757,26 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     }
     if (!padBuffer) return;
     if (setLineQty(activeItem, computedTarget)) {
+      setPadOpen(false);
       if (entryMode === "box") {
         notify(`${enteredNum} صندوق = ${computedTarget} قطعة`);
       }
       setPadBuffer("");
     }
   }
+  function undoRemoval() {
+    if (!removed || Date.now() >= removed.expires || cart[removed.id]) return;
+    const p = products.find(product => product.id === removed.id);
+    setRemoved(null);
+    if (!p || qtyToMilli(p.stock) < qtyToMilli(removed.qty)) return notify("راجع الكمية المتوفرة");
+    setCart(c => ({ ...c, [p.id]: removed.qty }));
+    setBoxes(b => ({ ...b, [p.id]: removed.boxes }));
+    selectLine(p.id);
+  }
+
   function removeLine(p: Product) {
+    if (!cart[p.id]) return;
+    setRemoved({ id: p.id, name: p.name, qty: cart[p.id], boxes: boxes[p.id] ?? 0, expires: Date.now() + 5000 });
     setBoxes(b => ({...b, [p.id]:0}));
     if (activeItem?.id === p.id) {
       setSelectedId(null);
@@ -738,7 +789,6 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       delete next[p.id];
       return next;
     });
-    notify(`تم حذف ${p.name}`);
   }
   function incrementPad() {
     if (!activeItem) return;
@@ -828,7 +878,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     setShiftType("daily");
     show("فتح وردية");
   }
-  function checkout() {
+  function checkout(preferred = method) {
     if (!items.length) return;
     if (items.some((p) => p.qty > p.stock))
       return notify("راجع الكميات المتاحة");
@@ -850,7 +900,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     setCreditInitialPaid("");
     setCreditInitialMethod("cash");
     setCreditError("");
-    if (method === "آجل" && creditCustomerId === null && db.customers?.length) {
+    if (preferred === "آجل" && creditCustomerId === null && db.customers?.length) {
       setCreditCustomerId(db.customers[0].id);
     }
     show("إتمام البيع");
@@ -1096,6 +1146,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       remaining = [parkedCurrent, ...remaining];
     }
     updateHeld(remaining);
+    setRemoved(null);
     setCart({ ...entry.items });
     setBoxes(entry.boxes ?? {});
     setBoxOverrides({});
@@ -1208,6 +1259,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     return () => window.removeEventListener("keydown", key);
   });
   function clear() {
+    setRemoved(null);
     setCart({});
     setBoxes({});
     setBoxOverrides({});
@@ -1703,6 +1755,11 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                 <h2>الفاتورة الحالية</h2>
                 <em>{items.length}</em>
                 <div className="grow" />
+                <button type="button" className="cart-action-btn quantity-launch"
+                  disabled={!activeItem} onClick={() => activeItem && openQuantity(activeItem.id)}
+                  aria-label="تعديل الكمية" aria-expanded={padOpen}>
+                  <Calculator size={18}/><span>الكمية</span>
+                </button>
                 <button
                   type="button"
                   className="cart-action-btn"
@@ -1735,12 +1792,14 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                   <Trash2 />
                 </button>
               </div>
-              <div className="cartbody">
+              <div className={"cartbody" + (padOpen ? " pad-open" : "")}>
+                {padOpen && <button type="button" aria-label="إخفاء لوحة الكمية" className="pad-shade" onClick={() => setPadOpen(false)}/>}
                 <div
                   className={
                     "numpad-pane" + (!activeItem ? " is-idle" : "")
                   }
                 >
+                  {padOpen && <button type="button" className="pad-close" onClick={() => setPadOpen(false)}><X size={19}/>إغلاق لوحة الكمية</button>}
                   <div className="pad-status">
                     {activeItem ? (
                       <>
@@ -2060,7 +2119,8 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     </div>
                   </div>
                 </div>
-                <div className="lines">
+                <div className="cart-list">
+                <div className="lines" ref={linesRef}>
                   {items.map((p) => {
                     const isSelected = activeItem?.id === p.id;
                     const weighted = isWeighted(p);
@@ -2075,7 +2135,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                         <button
                           type="button"
                           className="line-select"
-                          onClick={() => selectLine(p.id)}
+                          onClick={() => openQuantity(p.id)}
                         >
                           <div className="thumb">
                             <Photo p={p} />
@@ -2108,7 +2168,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                             <button
                               type="button"
                               className="qty-val"
-                              onClick={() => selectLine(p.id)}
+                              onClick={() => openQuantity(p.id)}
                             >
                               {weighted ? formatQty(p.qty, "weight", false) : p.qty}
                             </button>
@@ -2140,6 +2200,13 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                       أضف منتجات للفاتورة
                     </div>
                   )}
+                </div>
+                {removed && !cart[removed.id] && (
+                  <div className="undo-row" role="status" key={removed.expires}>
+                    <span>حُذف {removed.name}</span>
+                    <button type="button" onClick={undoRemoval}><RotateCcw size={18}/>تراجع</button>
+                  </div>
+                )}
                 </div>
               </div>
               <div className="summary">
@@ -2184,7 +2251,11 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                         key={label}
                         disabled={label === "آجل" && !perms.canCreditSale}
                         className={method === label ? "chosen" : ""}
-                        onClick={() => pay(label)}
+                        aria-pressed={method === label}
+                        onClick={() => {
+                          pay(label);
+                          if (fast && items.length) checkout(label);
+                        }}
                       >
                         <Icon size={18} />
                         {label}
@@ -2193,7 +2264,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                   </div>
                   <button
                     className="primary checkout"
-                    onClick={checkout}
+                    onClick={() => checkout()}
                     disabled={!items.length}
                   >
                     <CheckCircle2 />
@@ -2207,6 +2278,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                 <label className="search">
                   <Search />
                   <input
+                    aria-label="البحث عن منتج بالاسم أو الباركود"
                     ref={input}
                     value={q}
                     onChange={(e) => {
@@ -2227,7 +2299,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     }}
                   />
                   {q ? (
-                    <button onClick={() => search("")}>
+                    <button aria-label="مسح البحث" onClick={() => search("")}>
                       <X />
                     </button>
                   ) : (
@@ -2239,6 +2311,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                 <button
                   type="button"
                   className="return-trigger"
+                  aria-label="ترجيع بضاعة"
                   title="ترجيع بضاعة من فواتير آخر 24 ساعة"
                   disabled={!admin && !perms.canReturn}
                   onClick={() => {
@@ -2264,7 +2337,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                   ))}
                 </div>
               </div>
-              <div className="cats">
+              <CategoryStrip categories={getStoreCategories(db)}>
                 <button
                   className={
                     "quick-tab" + (cat === QUICK_CAT ? " active" : "")
@@ -2297,7 +2370,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     {c.name}
                   </button>
                 ))}
-              </div>
+              </CategoryStrip>
               <div className={"products " + (list ? "rows" : "")} key={cat + q + ":" + pageIndex}>
                 {lastProductPage > 0 && (
                   <div className="catalog-pages">
@@ -2316,6 +2389,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                   return (
                     <button
                       key={p.id}
+                      data-tint={p.pic ? undefined : p.cat % 6}
                       className={
                         "card" +
                         (eAlert.level === "expired"
@@ -2348,6 +2422,9 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                       )}
                       <div className="photo">
                         <Photo p={p} />
+                        {cart[p.id] > 0 && <span className="in-basket" title="الكمية في الفاتورة">
+                          <ShoppingCart size={14}/>{formatQty(cart[p.id], p.unit, false)}
+                        </span>}
                       </div>
                       <strong>{p.name}</strong>
                       {showAlert && (
@@ -2449,6 +2526,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
           <section
             className={
               "dialog" +
+              (modal === "إتمام البيع" && touch && (method === "نقدي" || method === "مقسم") ? " tender-dialog" : "") +
               (modal === "تصكير الوردية"
                 ? " dialog-shift-close"
                 : modal === "ترجيع بضاعة" || modal === "فواتير الانتظار"
@@ -2459,7 +2537,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
             <div className="heading">
               <h2>{modal}</h2>
               {user && (
-                <button disabled={printing} onClick={() => show("")}>
+                <button aria-label="إغلاق النافذة" disabled={printing} onClick={() => show("")}>
                   <X />
                 </button>
               )}
@@ -3162,10 +3240,6 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                 method === "مقسم"
                   ? validateSplitPayment(total, splitCard, splitCash)
                   : null;
-              const cardNum = splitCard.trim() ? Number(splitCard) : 0;
-              const cashNum = splitCash.trim() ? Number(splitCash) : 0;
-              const remForCard = Math.max(0, round(total - (Number.isFinite(cashNum) ? cashNum : 0)));
-              const remForCash = Math.max(0, round(total - (Number.isFinite(cardNum) ? cardNum : 0)));
               return (
                 <form
                   onSubmit={(e) => {
@@ -3173,28 +3247,15 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     finish();
                   }}
                 >
-                  <h2 className="checkout-total-banner">
-                    الإجمالي: <span>{money(total)}</span>
-                  </h2>
-                  {method === "نقدي" ? (
-                    <>
-                      <label>
-                        المبلغ المستلم (كاش)
-                        <input
-                          autoFocus
-                          type="number"
-                          step="0.01"
-                          min={total}
-                          placeholder={total.toFixed(2)}
-                          value={amount}
-                          onChange={(e) => cash(e.target.value)}
-                        />
-                      </label>
-                      <div className="pay-status-box">
-                        <span>الباقي للزبون</span>
-                        <b>{money(Math.max(0, +(amount || total) - total))}</b>
-                      </div>
-                    </>
+                  {method !== "نقدي" && method !== "مقسم" && (
+                    <h2 className="checkout-total-banner">
+                      الإجمالي: <span>{money(total)}</span>
+                    </h2>
+                  )}
+                  {method === "نقدي" || method === "مقسم" ? (
+                    <TenderPanel total={total} keypad={touch} check={splitCheck}
+                      cash={splitCheck ? splitCash : amount} setCash={splitCheck ? setSplitCash : cash}
+                      card={splitCheck ? splitCard : ""} setCard={setSplitCard}/>
                   ) : method === "بطاقة" ? (
                     <p>
                       تأكد من نجاح عملية الدفع على جهاز البطاقة قبل تسجيل البيع.
@@ -3420,72 +3481,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                         )}
                       </div>
                     );
-                  })() : (
-                    <div className="split-panel">
-                      <label>
-                        <div className="split-label-row">
-                          <span>المبلغ بالبطاقة</span>
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            onClick={() => setSplitCard(remForCard.toFixed(2))}
-                          >
-                            الباقي ({remForCard.toFixed(2)})
-                          </button>
-                        </div>
-                        <input
-                          autoFocus
-                          type="number"
-                          min="0"
-                          max={total}
-                          step="0.01"
-                          placeholder="0.00"
-                          value={splitCard}
-                          onChange={(e) => setSplitCard(e.target.value)}
-                        />
-                      </label>
-                      <label>
-                        <div className="split-label-row">
-                          <span>المبلغ نقداً (كاش مستلم)</span>
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            onClick={() => setSplitCash(remForCash.toFixed(2))}
-                          >
-                            الباقي ({remForCash.toFixed(2)})
-                          </button>
-                        </div>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          placeholder="0.00"
-                          value={splitCash}
-                          onChange={(e) => setSplitCash(e.target.value)}
-                        />
-                      </label>
-                      <div
-                        className={
-                          "pay-status-box " +
-                          (splitCheck?.valid ? "is-ok" : "is-warn")
-                        }
-                      >
-                        {splitCheck?.valid ? (
-                          <>
-                            <span>
-                              كاش {money(splitCheck.cashPaid)} • بطاقة{" "}
-                              {money(splitCheck.cardPaid)}
-                            </span>
-                            <b>
-                              الباقي: {money(splitCheck.change)}
-                            </b>
-                          </>
-                        ) : (
-                          <span className="red">{splitCheck?.error}</span>
-                        )}
-                      </div>
-                    </div>
-                  )}
+                  })() : null}
                   {suspicious && <label className="check-row status-banner is-error">
                     <input type="checkbox" checked={checkedPayment === paymentKey}
                       onChange={e => confirmPayment(e.target.checked ? paymentKey : "")}/>
@@ -3525,6 +3521,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     <button
                       disabled={
                         busy ||
+                        (method === "نقدي" && amount !== "" && Number(amount) < total) ||
                         (method === "مقسم" && !splitCheck?.valid) ||
                         (method === "آجل" && !creditCustomerId)
                       }
@@ -3662,6 +3659,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     {returnQuery && (
                       <button
                         type="button"
+                        aria-label="مسح بحث الترجيع"
                         onClick={() => {
                           setReturnQuery("");
                           setReturnProductId(null);
@@ -4021,7 +4019,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
           </section>
         </div>
       )}
-      {msg && <div className="toast">{msg}</div>}
+      {msg && <div role="status" className="toast">{msg}</div>}
       <TouchKeyboard />
     </>
   );

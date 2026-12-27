@@ -27,6 +27,16 @@ class StoreTest(unittest.TestCase):
         item["stock"] = 4
         self.assertTrue(api.save(state), api.last_save_error())
 
+    def test_layout_is_device_local(self):
+        other = StoreAPI(self.path)
+        self.assertEqual(other.device_layout(), "touch")
+        self.assertFalse(other.set_device_layout("fast"))
+        self.assertTrue(self.api.set_device_layout("fast"))
+        self.assertFalse(self.api.set_device_layout("unknown"))
+        self.assertEqual(StoreAPI(self.path).device_layout(), "fast")
+        self.path.with_name("device-layout.txt").write_bytes(b"\xff")
+        self.assertEqual(self.api.device_layout(), "touch")
+
     def test_return(self):
         data = dict(saleId=1, productId=1, qty=1)
         result = self.api.return_item(dict(data, reason="تالف"))

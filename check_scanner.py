@@ -75,10 +75,13 @@ try{
  check(sale.paid===5100 && sale.total===5008.75,"payment")
  await click("إغلاق")
  await scan("8123456700")
+ const compact = document.querySelector(".quantity-launch")
+ if (compact?.offsetWidth) { compact.click(); await pause() }
  await click("صندوق ×12")
  document.querySelector(".pad-plus").click()
  await pause()
  check(qty()[0]==="13" && document.querySelector(".line-controls").innerText.includes("53.00"),"box and loose piece")
+ if (compact?.offsetWidth) { document.querySelector(".pad-close").click(); await pause() }
  await click("ترجيع")
  await scan(p.code,document.activeElement)
  check(document.querySelector(".overlay").innerText.includes("تأكيد الترجيع"),"returns")
