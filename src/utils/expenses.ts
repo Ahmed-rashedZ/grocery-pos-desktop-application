@@ -118,13 +118,26 @@ export function calcNetProfitSummary(
   debtPayments: DebtPayment[] = [],
   waste: Waste[] = [],
 ): ProfitSummary {
-  const filteredSales = sales.filter((s) => {
-    if (s.voided) return false;
-    const d = localDayISO(s.date);
-    if (range.from && d < range.from) return false;
-    if (range.to && d > range.to) return false;
-    return true;
-  });
+  const inRange = (stamp: string) => {
+    const day = localDayISO(stamp);
+    return (!range.from || day >= range.from) && (!range.to || day <= range.to);
+  };
+  const issued = sales.filter(s => inRange(s.date));
+  const filteredSales = issued.map(s => s.posted ? {...s, ...s.posted, voided:false} : s)
+    .filter(s => !s.voided);
+  let reversal = 0, cashRefunds = 0, cardRefunds = 0, reversedCost = 0;
+  let returned = issued.reduce((sum,s) => sum + ((s.posted ?? s).returnedTotal || 0), 0);
+  for (const sale of sales) {
+    if (!sale.posted) continue;
+    for (const entry of [...(sale.returns ?? []).filter(r => r.kind), sale.cancellation]) {
+      if (!entry || !inRange(entry.date)) continue;
+      reversal += entry.refund;
+      reversedCost += entry.costMicros ?? 0;
+      cashRefunds += entry.refundCash;
+      cardRefunds += entry.refundCard;
+      if (entry !== sale.cancellation) returned += entry.refund;
+    }
+  }
   const filteredExpenses = filterExpenses(expenses, range);
   const filteredDebtPayments = debtPayments.filter((p) => {
     const d = localDayISO(p.date);
@@ -133,12 +146,10 @@ export function calcNetProfitSummary(
     return true;
   });
 
-  const revenue = round2(filteredSales.reduce((a, s) => a + s.total, 0));
-  const cost = round2(
-    filteredSales
-      .flatMap((s) => s.items)
-      .reduce((a, it) => a + it.cost * it.qty, 0),
-  );
+  const revenue = round2(filteredSales.reduce((a, s) => a + s.total, 0) - reversal);
+  const micros = filteredSales.reduce((sum, s) => sum + (s.posted?.costMicros ??
+    Math.round(s.items.reduce((a,it) => a + Math.round(it.cost * 1e6) * Math.round(it.qty * 1000), 0) / 1000)), 0) - reversedCost;
+  const cost = Math.sign(micros) * Math.round(Math.abs(micros) / 10000) / 100;
   const grossProfit = round2(revenue - cost);
   const expensesTotal = sumExpenses(filteredExpenses);
   const wasteTotal = round2(waste.reduce((sum, entry) => {
@@ -148,13 +159,13 @@ export function calcNetProfitSummary(
   }, 0));
   const netProfit = round2(grossProfit - expensesTotal - wasteTotal);
   const cashTotal = round2(
-    filteredSales.reduce((a, s) => a + getSalePaymentSplit(s).cash, 0),
+    filteredSales.reduce((a, s) => a + getSalePaymentSplit(s).cash, 0) - cashRefunds,
   );
   const cardTotal = round2(
-    filteredSales.reduce((a, s) => a + getSalePaymentSplit(s).card, 0),
+    filteredSales.reduce((a, s) => a + getSalePaymentSplit(s).card, 0) - cardRefunds,
   );
   const directCollectedTotal = round2(cashTotal + cardTotal);
-  const creditSales = filteredSales.filter((s) => s.method === "آجل");
+  const creditSales = issued.filter(s => !s.voided && s.method === "آجل");
   const creditSalesTotal = round2(
     creditSales.reduce((a, s) => a + s.total, 0),
   );
@@ -171,9 +182,7 @@ export function calcNetProfitSummary(
     ),
   );
   const totalCollected = round2(directCollectedTotal + debtCollectedTotal);
-  const returnedTotal = round2(
-    filteredSales.reduce((a, s) => a + (s.returnedTotal || 0), 0),
-  );
+  const returnedTotal = round2(returned);
 
   return {
     salesCount: filteredSales.length,

@@ -61,8 +61,11 @@ export type Product = {
   minStock?: number;
   expiryAlertDays?: number;
 };
-export type Line = Product & { qty: number };
+export type Line = Product & { qty: number; boxQty?: number };
 export type ReturnRecord = {
+  kind?: "return";
+  shiftId?: number | null;
+  costMicros?: number;
   date: string;
   user: string;
   productId: number;
@@ -74,6 +77,7 @@ export type ReturnRecord = {
   reason: string;
 };
 export type HeldInvoice = {
+  boxes?: Record<number, number>;
   id: number;
   createdAt: string;
   items: Record<number, number>;
@@ -122,6 +126,7 @@ export type DebtAuditEntry = {
   affectedSales: number[];
 };
 export type DebtPayment = {
+  refunds?: {amount:number; saleId:number; date:string; user:string; shiftId?:number | null}[];
   id: number;
   date: string;
   user: string;
@@ -140,6 +145,7 @@ export type CashierPermissions = {
   canReturn: boolean;
   canDiscount: boolean;
   canDebts: boolean;
+  canCreditSale: boolean;
   canPurchases: boolean;
   canReports: boolean;
   canInventory: boolean;
@@ -213,6 +219,8 @@ export type PurchaseInvoice = {
   payments?: PurchasePaymentRecord[];
 };
 export type Shift = {
+  cashierId?: number | null;
+  refunds?: {refundCash:number; refundCard:number; saleId:number; date:string; user:string; kind:string}[];
   id: number;
   user: string;
   cashierName?: string;
@@ -241,6 +249,10 @@ export type Shift = {
   editLog?: ShiftEditLog[];
 };
 export type Sale = {
+  movementId?: number;
+  posted?: {total:number; method:string; cashPaid:number; cardPaid:number; costMicros:number; returnedTotal:number};
+  cancellation?: {date:string; refund:number; refundCash:number; refundCard:number; costMicros:number};
+  fullyReturned?: boolean;
   id: number;
   date: string;
   user: string;
@@ -270,8 +282,10 @@ export type Expense = {
   note?: string;
   user?: string;
   createdAt?: string;
-  shiftId?: number;
+  shiftId?: number | null;
   paymentMethod?: "cash" | "card";
+  editedAt?: string;
+  editedBy?: string;
   purchaseId?: number;
 };
 export type Waste = {

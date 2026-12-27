@@ -2943,7 +2943,10 @@ header {
 }
 
 .dialog.dialog-shift-close .shift-expense-form .shift-touch-btn {
-  min-height: 44px !important;
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  min-height: 48px !important;
   font-size: 14.5px !important;
 }
 
@@ -9133,3 +9136,19 @@ tr.row-danger td {
   #ticket > div { break-inside: avoid; gap: 2mm; }
   #ticket span { overflow-wrap: anywhere; }
 }
+
+.catalog-pages {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+.catalog-pages button {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 10px;
+  background: #e6effc;
+  color: #194f95;
+}
+.catalog-pages button:disabled { opacity: 0.45; }

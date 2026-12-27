@@ -427,9 +427,20 @@ export default function ShiftsPanel({
                             تحصيل ديون: +{money(debtCash)}
                           </small>
                         )}
+                        {!!sh.refunds?.length && (
+                          <details>
+                            <summary>ترجيع وإلغاء ({sh.refunds.length})</summary>
+                            {sh.refunds.map((r,i) => (
+                              <small className="block-note" key={i}>
+                                {r.kind === "void" ? "إلغاء" : "ترجيع"} #{r.saleId} • {r.user} • {dateText(r.date)}
+                                {" "}• نقدي {money(r.refundCash)} • بطاقة {money(r.refundCard)}
+                              </small>
+                            ))}
+                          </details>
+                        )}
                         {cashRefunds > 0 && (
                           <small className="block-note red">
-                            مرتجع نقدي: {money(cashRefunds)}
+                            مبالغ نقدية مردودة {money(cashRefunds)}
                           </small>
                         )}
                       </td>

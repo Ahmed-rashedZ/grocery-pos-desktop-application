@@ -4,7 +4,7 @@ import { playScanBeep } from "./utils/stocktake";
 import ShiftWaste from "./ShiftWaste";
 import HealthPanel from "./HealthPanel";
 import { HeartPulse } from "lucide-react";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import {
   Monitor,
   ReceiptText,
@@ -88,6 +88,7 @@ import {
 } from "./utils/sales";
 import {
   calcLineTotal,
+  itemCents,
   findProductByScaleCode,
   formatQty,
   getScaleConfig,
@@ -185,12 +186,11 @@ const start = desktop ? demo : initial();
 type Cart = Record<number, number>;
 const initialCart: Cart =
   !desktop && start === demo ? { 1: 1, 2: 2, 3: 1 } : {};
-function boxSummary(qty: number, price: number, boxSize?: number) {
+function boxSummary(qty: number, price: number, boxSize?: number, salePrice?: number, boxes = 0) {
   if (!boxSize || boxSize < 1) return "";
-  const boxPrice = money(round(price * boxSize));
-  if (qty < boxSize) return `الصندوق: ${boxSize} ق (${boxPrice})`;
-  const boxes = Math.floor(qty / boxSize);
-  const rem = qty % boxSize;
+  const boxPrice = money(salePrice || round(price * boxSize));
+  if (!boxes) return `الصندوق: ${boxSize} ق (${boxPrice})`;
+  const rem = qty - boxes * boxSize;
   return rem
     ? `${boxes} صندوق + ${rem} ق • الصندوق ${boxSize} ق (${boxPrice})`
     : `${boxes} صندوق • الصندوق ${boxSize} ق (${boxPrice})`;
@@ -254,17 +254,20 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     ),
     [entryMode, setEntryMode] = useState<"piece" | "box">("piece"),
     [padBuffer, setPadBuffer] = useState(""),
+    [boxes, setBoxes] = useState<Cart>({}),
     [boxOverrides, setBoxOverrides] = useState<Record<number, number>>({}),
     [pickingBox, setPickingBox] = useState(false),
     [customBox, setCustomBox] = useState(""),
     [shiftOpeningCash, setShiftOpeningCash] = useState("0"),
     [shiftCashierName, setShiftCashierName] = useState(""),
     [shiftType, setShiftType] = useState<ShiftType>("daily"),
+    [actorId, setActorId] = useState<number>(),
     [actorName, setActorName] = useState(training ? "كاشير" : desktop ? "" : "أدمن"),
     [perms, setPerms] = useState<CashierPermissions>({
       canReturn: true,
       canDiscount: true,
       canDebts: true,
+      canCreditSale: true,
       canPurchases: true,
       canReports: true,
       canInventory: true,
@@ -303,10 +306,15 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     lock = useRef(false);
   const admin = user === "أدمن",
     invoiceName = db.name || "NIVO",
-    products = db.products.filter((p) => !p.hidden),
-    storeAlerts = countStoreAlerts(products, db),
+    products = useMemo(() => db.products.filter((p) => !p.hidden), [db.products]),
+    barcodeIndex = useMemo(() => {
+      const index = new Map<string, Product>();
+      for (const p of products) if (p.code && !index.has(p.code)) index.set(p.code, p);
+      return index;
+    }, [products]),
+    storeAlerts = useMemo(() => countStoreAlerts(products, db), [products, db]),
     anyOpenShift = getAnyOpenShift(db.shifts),
-    myOpenShift = user ? getOpenShift(db.shifts, user, actorName || user) : null,
+    myOpenShift = user ? getOpenShift(db.shifts, user, actorName || user, actorId) : null,
     activeShift = myOpenShift,
     foreignOpenShift = anyOpenShift && !myOpenShift ? anyOpenShift : null,
     closingShift =
@@ -328,7 +336,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     shiftIsStale = isShiftFromPreviousDay(
       myOpenShift ?? (admin ? anyOpenShift : null),
     ),
-    activeShiftMetrics = closingShift
+    activeShiftMetrics = modal === "تصكير الوردية" && closingShift
       ? calcShiftMetrics(
         closingShift,
         db.sales,
@@ -337,22 +345,29 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
         db.purchases ?? [],
       )
       : null,
-    debtSummaries = getCustomerDebtSummaries(
-      db.customers,
-      db.sales,
-      db.debtPayments,
-    ),
+    debtSummaries = useMemo(() =>
+      modal === "إتمام البيع" && method === "آجل"
+        ? getCustomerDebtSummaries(db.customers, db.sales, []) : [],
+      [modal, method, db.customers, db.sales]),
     items = products
       .filter((p) => cart[p.id])
-      .map((p) => ({ ...p, qty: cart[p.id] })),
-    sum = round(items.reduce((s, p) => s + calcLineTotal(p.price, p.qty), 0)),
+      .map((p) => {
+        const qty = cart[p.id];
+        const boxQty = !isWeighted(p) && p.boxSize && p.boxPrice
+          ? Math.min(Math.floor(qty / p.boxSize), boxes[p.id] || 0) : 0;
+        return { ...p, qty, ...(boxQty ? {boxQty} : {}) };
+      }),
+    sum = round(items.reduce((s, p) => s + itemCents(p) / 100, 0)),
     total = round(sum - Math.min(sum, discount)),
     term = q.trim(),
-    visible = products.filter(
+    visible = useMemo(() => products.filter(
       (p) =>
         (cat === QUICK_CAT ? Boolean(p.quick) : !cat || p.cat === cat) &&
         (!term || p.name.includes(term) || (p.code && p.code.includes(term))),
-    ),
+    ), [products, cat, term]),
+    [productPage, setProductPage] = useState(0),
+    lastProductPage = Math.max(0, Math.ceil(visible.length / 60) - 1),
+    pageIndex = Math.min(productPage, lastProductPage),
     activeItem = items.find((p) => p.id === selectedId) ?? items[0] ?? null,
     activeWeighted = isWeighted(activeItem),
     effectiveBox =
@@ -403,6 +418,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
   useEffect(() => {
     document.title = "NIVO | منظومة المبيعات والمخزون";
   }, []);
+  useEffect(() => setProductPage(0), [cat, term]);
   function notify(t: string) {
     say(t);
     clearTimeout(timer.current);
@@ -428,7 +444,8 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
           show("إعداد الحسابات");
         }
       };
-      if ((window as any).pywebview?.api) init();
+      // WebView2 creates an empty api object before it registers the Python methods.
+      if (typeof (window as any).pywebview?.api?.configured === "function") init();
       else window.addEventListener("pywebviewready", init, { once: true });
       return () => {
         clearInterval(id);
@@ -481,13 +498,19 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       refreshLoginAccounts(true);
     }
   }, [user, modal]);
+  useEffect(() => {
+    if (shiftExpOpen) document.querySelector(".shift-expense-form")?.scrollIntoView({ block:"nearest" });
+  }, [shiftExpOpen]);
   async function save(next: Store) {
     if (lock.current) return false;
     lock.current = true;
     wait(true);
     try {
       if (desktop) {
-        if (!(await api().save(next))) {
+        const saved = next.sales.length === db.sales.length + 1
+          ? await api().save_sale(next.sales[0])
+          : await api().save(next);
+        if (!saved) {
           let detail = "";
           try {
             detail = (await api().last_save_error?.()) || "";
@@ -572,6 +595,10 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       setEntryMode("piece");
       setPickingBox(false);
     }
+    if (delta < 0 && p.boxSize) {
+      const max = Math.max(0, Math.floor(((cart[p.id] || 0) + delta) / p.boxSize));
+      setBoxes(b => ({...b, [p.id]:Math.min(b[p.id] || 0, max)}));
+    }
     setCart((c) => {
       const curMilli = qtyToMilli(c[p.id] || 0);
       const nextMilli = curMilli + qtyToMilli(delta);
@@ -598,7 +625,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       setPickingBox(false);
     }
   }
-  function setLineQty(p: Product, targetQty: number) {
+  function setLineQty(p: Product, targetQty: number, deltaBoxes?: number) {
     const targetMilli = qtyToMilli(targetQty);
     const stockMilli = qtyToMilli(p.stock);
     if (targetMilli <= 0) {
@@ -608,6 +635,13 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     if (targetMilli > stockMilli) {
       notify("الكمية المتوفرة: " + formatQty(p.stock, p.unit));
       return false;
+    }
+    if (p.boxSize && p.boxPrice) {
+      const max = Math.floor(targetQty / p.boxSize);
+      const count = entryMode === "box" && effectiveBox === p.boxSize
+        ? (deltaBoxes === undefined ? max : Math.min(max, Math.max(0, (boxes[p.id] || 0) + deltaBoxes)))
+        : Math.min(max, boxes[p.id] || 0);
+      setBoxes(b => ({...b, [p.id]:count}));
     }
     setCart((c) => ({ ...c, [p.id]: milliToQty(targetMilli) }));
     return true;
@@ -692,6 +726,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     }
   }
   function removeLine(p: Product) {
+    setBoxes(b => ({...b, [p.id]:0}));
     if (activeItem?.id === p.id) {
       setSelectedId(null);
       setPadBuffer("");
@@ -713,7 +748,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     }
     if (qtyToMilli(computedDelta) <= 0) return notify("أدخل كمية أكبر من صفر");
     const nextQty = milliToQty(qtyToMilli(activeItem.qty) + qtyToMilli(computedDelta));
-    if (setLineQty(activeItem, nextQty)) {
+    if (setLineQty(activeItem, nextQty, deltaUnits)) {
       if (activeWeighted) {
         notify(`+${formatQty(computedDelta, "weight")}`);
       } else if (entryMode === "box") {
@@ -746,7 +781,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       return;
     }
     const nextQty = milliToQty(nextMilli);
-    if (setLineQty(activeItem, nextQty)) {
+    if (setLineQty(activeItem, nextQty, -deltaUnits)) {
       if (activeWeighted) {
         notify(`−${formatQty(computedDelta, "weight")}`);
       } else if (entryMode === "box") {
@@ -759,7 +794,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
   }
   function scan(code: string): boolean {
     const trimmed = code.trim();
-    const exact = products.find(p => p.code && p.code === trimmed);
+    const exact = barcodeIndex.get(trimmed);
     const cfg = getScaleConfig(db);
     const parsed = !exact && cfg.enabled ? parseScaleBarcode(trimmed, cfg) : null;
     const p = exact ?? (parsed && findProductByScaleCode(products, parsed.itemCode));
@@ -773,7 +808,6 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       return false;
     }
     add(p, qty);
-    filter(0);
     search("");
     if (parsed) notify(`ميزان: ${p.name} (${formatQty(qty, "weight")})`);
     return true;
@@ -798,7 +832,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     if (!items.length) return;
     if (items.some((p) => p.qty > p.stock))
       return notify("راجع الكميات المتاحة");
-    if (!admin && !myOpenShift) {
+    if (foreignOpenShift || (!admin && !myOpenShift)) {
       openOpenShiftModal();
       return notify(
         foreignOpenShift
@@ -1041,7 +1075,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     const entry: HeldInvoice = {
       id: Date.now(),
       createdAt: new Date().toISOString(),
-      items: { ...cart },
+      items: { ...cart }, boxes: { ...boxes },
       discount,
       method,
     };
@@ -1055,7 +1089,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       const parkedCurrent: HeldInvoice = {
         id: Date.now(),
         createdAt: new Date().toISOString(),
-        items: { ...cart },
+        items: { ...cart }, boxes: { ...boxes },
         discount,
         method,
       };
@@ -1063,6 +1097,8 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     }
     updateHeld(remaining);
     setCart({ ...entry.items });
+    setBoxes(entry.boxes ?? {});
+    setBoxOverrides({});
     off(entry.discount || 0);
     pay(entry.method || "نقدي");
     setSelectedId(
@@ -1120,7 +1156,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
           return notify(res?.error || "تعذّر تنفيذ عملية الترجيع");
         }
         setDb(migrateStore(res.state, demo));
-        notify(`تم ترجيع ${retLabel} • استرجاع ${money(res.refund)}`);
+        notify(`تم ترجيع ${retLabel} • ردّ نقداً ${money(res.refundCash)} • بطاقة ${money(res.refundCard)}`);
         show("");
       } else {
         const res = applyReturnToStore(db, {
@@ -1133,7 +1169,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
         if (!res.ok) return notify(res.error);
         if (!training) localStorage.setItem(STORE_STORAGE_KEY, JSON.stringify(res.store));
         setDb(res.store);
-        notify(`تم ترجيع ${retLabel} • استرجاع ${money(res.refund)}`);
+        notify(`تم ترجيع ${retLabel} • ردّ نقداً ${money(res.refundCash)} • بطاقة ${money(res.refundCard)}`);
         show("");
       }
     } catch {
@@ -1173,6 +1209,8 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
   });
   function clear() {
     setCart({});
+    setBoxes({});
+    setBoxOverrides({});
     setSelectedId(null);
     setPadBuffer("");
     setEntryMode("piece");
@@ -1248,6 +1286,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       cashReceived = check.cashReceived;
       paidTotal = check.paid;
     } else if (method === "آجل") {
+      if (!perms.canCreditSale) return notify("لا تملك صلاحية البيع الآجل");
       setCreditError("");
       const cust = (db.customers ?? []).find((c) => c.id === creditCustomerId);
       if (!cust) {
@@ -1280,7 +1319,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
         id: nextSaleId,
         user,
         date: new Date().toISOString(),
-        items,
+        items: desktop ? items.map(item => item.pic ? {...item, pic: ""} : item) : items,
         total,
         discount: round(sum - total),
         paid: 0,
@@ -1362,7 +1401,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       id: nextSaleId,
       user,
       date: new Date().toISOString(),
-      items,
+      items: desktop ? items.map(item => item.pic ? {...item, pic: ""} : item) : items,
       total,
       discount: round(sum - total),
       paid: paidTotal,
@@ -1401,11 +1440,13 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
     try {
       let nextShifts = db.shifts;
       let role = "أدمن";
+      let accountId: number | undefined;
       let displayName = "أدمن";
       let nextPerms: CashierPermissions = {
         canReturn: true,
         canDiscount: true,
         canDebts: true,
+        canCreditSale: true,
         canPurchases: true,
         canReports: true,
         canInventory: true,
@@ -1446,6 +1487,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
         const migrated = migrateStore(res.state, demo);
         nextShifts = migrated.shifts;
         role = res.role;
+        accountId = res.actorId;
         displayName = res.actorName || res.role;
         nextPerms = res.permissions || DEFAULT_PERMISSIONS;
         setDb(migrated);
@@ -1472,10 +1514,11 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
       }
       setShowPin(false);
       setUser(role);
+      setActorId(accountId);
       setActorName(displayName);
       setPerms(nextPerms);
       const anyOpen = getAnyOpenShift(nextShifts);
-      const openFound = getOpenShift(nextShifts, role, displayName);
+      const openFound = getOpenShift(nextShifts, role, displayName, accountId);
       if (role !== "أدمن" && !openFound) {
         setShiftOpenError("");
         setShiftCashierName(displayName);
@@ -1757,10 +1800,10 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                               <>
                                 <span>
                                   {padBuffer
-                                    ? `${enteredNum} × ${effectiveBox} = ${computedTarget} ق (${money(round(computedTarget * activeItem.price))})`
+                                    ? `${enteredNum} × ${effectiveBox} = ${computedTarget} ق (${money(round(enteredNum * (effectiveBox === activeItem.boxSize && activeItem.boxPrice || effectiveBox * activeItem.price)))})`
                                     : activeItem.qty % effectiveBox
-                                      ? `الحالي: ${activeItem.qty} ق • الصندوق = ${effectiveBox} ق (${money(round(effectiveBox * activeItem.price))})`
-                                      : `الصندوق = ${effectiveBox} ق (${money(round(effectiveBox * activeItem.price))})`}
+                                      ? `الحالي: ${activeItem.qty} ق • الصندوق = ${effectiveBox} ق (${money(effectiveBox === activeItem.boxSize && activeItem.boxPrice || round(effectiveBox * activeItem.price))})`
+                                      : `الصندوق = ${effectiveBox} ق (${money(effectiveBox === activeItem.boxSize && activeItem.boxPrice || round(effectiveBox * activeItem.price))})`}
                                   {overStock ? " (تجاوز الرصيد)" : ""}
                                 </span>
                                 <button
@@ -2022,7 +2065,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     const isSelected = activeItem?.id === p.id;
                     const weighted = isWeighted(p);
                     const pBox = !weighted ? boxOverrides[p.id] ?? p.boxSize : undefined;
-                    const bText = !weighted ? boxSummary(p.qty, p.price, pBox) : "";
+                    const bText = !weighted ? boxSummary(p.qty, p.price, pBox, pBox === p.boxSize ? p.boxPrice : undefined, p.boxQty) : "";
                     const step = weighted ? 0.25 : 1;
                     return (
                       <div
@@ -2077,7 +2120,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                               <Minus />
                             </button>
                           </div>
-                          <b>{money(calcLineTotal(p.price, p.qty))}</b>
+                          <b>{money(itemCents(p) / 100)}</b>
                           <button
                             type="button"
                             className="line-delete"
@@ -2139,6 +2182,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     ).map(([label, Icon]) => (
                       <button
                         key={label}
+                        disabled={label === "آجل" && !perms.canCreditSale}
                         className={method === label ? "chosen" : ""}
                         onClick={() => pay(label)}
                       >
@@ -2254,8 +2298,15 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                   </button>
                 ))}
               </div>
-              <div className={"products " + (list ? "rows" : "")} key={cat + q}>
-                {visible.map((p) => {
+              <div className={"products " + (list ? "rows" : "")} key={cat + q + ":" + pageIndex}>
+                {lastProductPage > 0 && (
+                  <div className="catalog-pages">
+                    <button type="button" disabled={!pageIndex} onClick={() => setProductPage(pageIndex - 1)}>السابق</button>
+                    <span>{pageIndex + 1} / {lastProductPage + 1} • {visible.length} صنف</span>
+                    <button type="button" disabled={pageIndex === lastProductPage} onClick={() => setProductPage(pageIndex + 1)}>التالي</button>
+                  </div>
+                )}
+                {visible.slice(pageIndex * 60, pageIndex * 60 + 60).map((p) => {
                   const sAlert = getStockAlert(p, db);
                   const eAlert = getExpiryAlert(p, db);
                   const showAlert =
@@ -2363,6 +2414,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
           />
         ) : page === 8 ? (
           <PurchasesPanel
+            drawerId={activeShift?.id}
             db={db}
             user={actorName || user}
             onUpdateStore={(next) => setDb(migrateStore(next, demo))}
@@ -2598,6 +2650,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     if (desktop) await api().logout();
                     clear();
                     setUser("");
+                    setActorId(undefined);
                     setActorName("");
                     go(0);
                     await refreshLoginAccounts(false);
@@ -2676,7 +2729,8 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                   <label>
                     اسم الكاشير
                     <input
-                      value={shiftCashierName}
+                      readOnly={!admin}
+                      value={admin ? shiftCashierName : actorName}
                       onChange={(e) => setShiftCashierName(e.target.value)}
                       placeholder={actorName || user}
                     />
@@ -2849,7 +2903,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                         </small>
                       </div>
 
-                      <div className="shift-expense-section">
+                      {!isForceClosing && <div className="shift-expense-section">
                         <button
                           type="button"
                           className={
@@ -2921,7 +2975,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                             </button>
                           </div>
                         )}
-                      </div>
+                      </div>}
 
                       {shiftCloseError && (
                         <div className="status-banner is-error">
@@ -3492,9 +3546,9 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                   heldList.map((entry, idx) => {
                     const entryLines = db.products
                       .filter((p) => entry.items[p.id])
-                      .map((p) => ({ ...p, qty: entry.items[p.id] }));
+                      .map((p) => ({ ...p, qty: entry.items[p.id], boxQty: entry.boxes?.[p.id] }));
                     const entrySum = round(
-                      entryLines.reduce((s, p) => s + p.price * p.qty, 0),
+                      entryLines.reduce((s, p) => s + itemCents(p) / 100, 0),
                     );
                     const entryTotal = round(
                       entrySum - Math.min(entrySum, entry.discount || 0),
@@ -3573,6 +3627,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                     selectedMatch.sale,
                     returnProductId,
                     Math.min(returnQty, selectedMatch.qtyInSale),
+                    db.debtPayments,
                   )
                   : null;
               return (
@@ -3809,7 +3864,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                           </div>
                           <div className="return-summary-grid">
                             <div>
-                              <small>مبلغ الاسترجاع</small>
+                              <small>قيمة البضاعة المرتجعة</small>
                               <b className="red">{money(refundPreview.refund)}</b>
                             </div>
                             <div>
@@ -3862,7 +3917,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                   <div id="ticket" style={{ maxWidth: db.width - 10 + "mm" }}>
                     <h2>{invoiceName}</h2>
                     <p>
-                      {receipt.voided ? "فاتورة ملغاة" : "فاتورة بيع"}{" "}
+                      {receipt.fullyReturned ? "مرتجعة بالكامل" : receipt.voided ? "فاتورة ملغاة" : "فاتورة بيع"}{" "}
                       <bdi>{invoice(receipt.id)}</bdi>
                     </p>
                     <bdi>{dateText(receipt.date)}</bdi> • {receipt.cashierName || receipt.user}
@@ -3874,8 +3929,9 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
                           {isWeighted(p)
                             ? formatQty(p.qty, "weight")
                             : p.qty}
+                          {p.boxQty ? " • بسعر الصندوق" : ""}
                         </span>
-                        {money(calcLineTotal(p.price, p.qty))}
+                        {money(itemCents(p) / 100)}
                       </div>
                     ))}
                     <hr />

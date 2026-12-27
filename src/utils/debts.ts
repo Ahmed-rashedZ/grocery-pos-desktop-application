@@ -53,25 +53,28 @@ export function getCustomerDebtSummaries(
   const custList = Array.isArray(customers) ? customers : [];
   const payList = Array.isArray(debtPayments) ? debtPayments : [];
 
+  const byCustomer = new Map<number, Sale[]>();
+  const paymentsByCustomer = new Map<number, DebtPayment[]>();
+  for (const sale of sales) {
+    if (sale.voided || sale.method !== "آجل" || sale.customerId == null) continue;
+    if (!byCustomer.has(sale.customerId)) byCustomer.set(sale.customerId, []);
+    byCustomer.get(sale.customerId)!.push(sale);
+  }
+  for (const p of payList) {
+    if (!paymentsByCustomer.has(p.customerId)) paymentsByCustomer.set(p.customerId, []);
+    paymentsByCustomer.get(p.customerId)!.push(p);
+  }
+
   return custList
     .map((customer) => {
-      const invoices = sales
-        .filter(
-          (s) =>
-            !s.voided &&
-            s.method === "آجل" &&
-            s.customerId === customer.id,
-        )
-        .map((sale) => ({
-          sale,
-          ...getCreditInvoiceStatus(sale),
-        }));
+      const invoices = (byCustomer.get(customer.id) ?? [])
+        .map((sale) => ({ sale, ...getCreditInvoiceStatus(sale) }));
       const totalCredit = round2(
         invoices.reduce((sum, x) => sum + x.sale.total, 0),
       );
       const totalPaid = round2(invoices.reduce((sum, x) => sum + x.paid, 0));
       const balance = Math.max(0, round2(totalCredit - totalPaid));
-      const payments = payList.filter((p) => p.customerId === customer.id);
+      const payments = paymentsByCustomer.get(customer.id) ?? [];
       return {
         customer,
         invoicesCount: invoices.length,

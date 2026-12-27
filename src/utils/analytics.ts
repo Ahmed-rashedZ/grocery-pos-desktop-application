@@ -1,7 +1,7 @@
-import type { Expense, Product, Sale } from "../data";
+import type { Expense, Product, Sale, Waste } from "../data";
 import { round2, splitStock } from "./inventory";
-import { isWholesalePurchaseExpense, localDayISO, sumExpenses, todayISO } from "./expenses";
-import { calcLineTotal, formatQty, isWeighted, milliToQty, qtyToMilli, roundQty } from "./weight";
+import { calcNetProfitSummary, localDayISO, todayISO } from "./expenses";
+import { itemCents, formatQty, isWeighted, milliToQty, qtyToMilli, roundQty } from "./weight";
 
 export type AnalyticsPeriod = "today" | "7d" | "30d";
 export type AnalyticsSort = "qty" | "profit";
@@ -200,7 +200,7 @@ export function computeItemSalesStatsInRange(
     if (sale.voided) continue;
 
     const grossSub = sale.items.reduce(
-      (s, it) => s + calcLineTotal(it.price, it.qty),
+      (s, it) => s + itemCents(it) / 100,
       0,
     );
     const appliedDiscount = Math.min(grossSub, Math.max(0, sale.discount || 0));
@@ -209,7 +209,7 @@ export function computeItemSalesStatsInRange(
       const m = qtyToMilli(item.qty);
       if (m <= 0) continue;
       const e = ensureEntry(item.id, item.name, item.unit);
-      const lineGross = calcLineTotal(item.price, item.qty);
+      const lineGross = itemCents(item) / 100;
       const discountShare =
         grossSub > 0 ? appliedDiscount * (lineGross / grossSub) : 0;
       const lineNet = lineGross - discountShare;
@@ -290,6 +290,16 @@ export function getTopSellingItems(
   return stats.slice(0, limit);
 }
 
+type AnalyticsTotals = { revenue: number; cost: number; grossProfit: number; salesCount: number };
+export type AnalyticsSnapshot = {
+  firstDay: string | null;
+  activeDays: number;
+  window: AnalyticsTotals;
+  history: AnalyticsTotals;
+  start: string;
+  end: string;
+};
+
 /**
  * Calculates Daily & Monthly average revenue and profit based on actual post-return sales.
  * Reports both the rolling 30-day run-rate and (when older sales exist) the full history span.
@@ -297,85 +307,49 @@ export function getTopSellingItems(
 export function calcSalesAverages(
   sales: Sale[],
   expenses: Expense[],
-  opts?: { windowDays?: number; now?: Date },
+  opts?: { windowDays?: number; now?: Date; waste?: Waste[]; snapshot?: AnalyticsSnapshot },
 ): SalesAverages {
   const now = opts?.now ?? new Date();
   const windowDays = Math.max(1, Math.floor(opts?.windowDays ?? 30));
-  const { from, to } = getLastNDaysRange(windowDays, now);
-
-  const windowSales = filterSalesInRange(sales, from, to);
-  const windowExpenses = expenses.filter((e) => {
-    if (isWholesalePurchaseExpense(e)) return false;
-    const d = localDayISO(e.date);
-    return Boolean(d && d >= from && d <= to);
-  });
-
-  const activeDaySet = new Set<string>();
-  let totalRevenue = 0;
-  let totalCost = 0;
-  for (const s of windowSales) {
-    const d = localDayISO(s.date);
-    if (d) activeDaySet.add(d);
-    totalRevenue += s.total;
-    for (const it of s.items) {
-      totalCost += (Number.isFinite(it.cost) ? it.cost : 0) * it.qty;
-    }
-  }
-  totalRevenue = round2(totalRevenue);
-  totalCost = round2(totalCost);
-  const totalGrossProfit = round2(totalRevenue - totalCost);
-  const totalExpenses = sumExpenses(windowExpenses);
-  const totalNetProfit = round2(totalGrossProfit - totalExpenses);
-
+  const snapshot = opts?.snapshot;
+  const range = getLastNDaysRange(windowDays, now);
+  const from = snapshot?.start ?? range.from;
+  const to = snapshot?.end ?? range.to;
+  const local = calcNetProfitSummary(snapshot ? [] : sales, expenses, {from, to}, [], opts?.waste);
+  const totals = snapshot?.window ?? local;
+  const totalRevenue = totals.revenue;
+  const totalCost = totals.cost;
+  const totalGrossProfit = totals.grossProfit;
+  const totalExpenses = local.expensesTotal;
+  const totalNetProfit = round2(totalGrossProfit - totalExpenses - local.wasteTotal);
   const dailyAvgRevenue = round2(totalRevenue / windowDays);
   const dailyAvgProfit = round2(totalGrossProfit / windowDays);
   const dailyAvgNetProfit = round2(totalNetProfit / windowDays);
-  const dailyAvgOrders = round2(windowSales.length / windowDays);
+  const dailyAvgOrders = round2(totals.salesCount / windowDays);
+  const monthlyAvgRevenue = round2(totalRevenue * 30 / windowDays);
+  const monthlyAvgProfit = round2(totalGrossProfit * 30 / windowDays);
+  const monthlyAvgNetProfit = round2(totalNetProfit * 30 / windowDays);
 
-  const monthlyAvgRevenue = round2(dailyAvgRevenue * 30);
-  const monthlyAvgProfit = round2(dailyAvgProfit * 30);
-  const monthlyAvgNetProfit = round2(dailyAvgNetProfit * 30);
-
-  // Full non-voided history span (shown clearly when store has sales older than windowDays)
-  const allActiveSales = sales.filter((s) => !s.voided && localDayISO(s.date));
-  let spanFrom = from;
-  let spanTo = to;
-  let spanDays = windowDays;
-  let spanRev = totalRevenue;
-  let spanCost = totalCost;
-  let hasOlderHistory = false;
-
-  if (allActiveSales.length > 0) {
-    const sortedDays = allActiveSales
-      .map((s) => localDayISO(s.date))
-      .sort();
-    const earliest = sortedDays[0];
-    spanTo = to >= sortedDays[sortedDays.length - 1] ? to : sortedDays[sortedDays.length - 1];
-    if (earliest < from) {
-      hasOlderHistory = true;
-      spanFrom = earliest;
-      spanDays = diffDaysInclusive(spanFrom, spanTo);
-      spanRev = round2(allActiveSales.reduce((a, s) => a + s.total, 0));
-      spanCost = round2(
-        allActiveSales
-          .flatMap((s) => s.items)
-          .reduce((a, it) => a + (Number.isFinite(it.cost) ? it.cost : 0) * it.qty, 0),
-      );
-    }
-  }
-
-  const spanGrossProfit = round2(spanRev - spanCost);
-  const spanDailyAvgRevenue = round2(spanRev / spanDays);
-  const spanMonthlyAvgRevenue = round2(spanDailyAvgRevenue * 30);
-  const spanDailyAvgProfit = round2(spanGrossProfit / spanDays);
-  const spanMonthlyAvgProfit = round2(spanDailyAvgProfit * 30);
+  const dates = snapshot ? [] : sales.filter(s => !s.voided || s.posted)
+    .map(s => localDayISO(s.date)).filter(d => d && d <= to).sort();
+  const earliest = snapshot?.firstDay ?? dates[0] ?? from;
+  const hasOlderHistory = earliest < from;
+  const spanFrom = hasOlderHistory ? earliest : from;
+  const spanTo = to;
+  const spanDays = diffDaysInclusive(spanFrom, spanTo);
+  const history = snapshot?.history ?? (hasOlderHistory
+    ? calcNetProfitSummary(sales, [], {from: spanFrom, to}) : totals);
+  const spanDailyAvgRevenue = round2(history.revenue / spanDays);
+  const spanMonthlyAvgRevenue = round2(history.revenue * 30 / spanDays);
+  const spanDailyAvgProfit = round2(history.grossProfit / spanDays);
+  const spanMonthlyAvgProfit = round2(history.grossProfit * 30 / spanDays);
 
   return {
     windowDays,
     from,
     to,
-    activeDays: activeDaySet.size,
-    totalSalesCount: windowSales.length,
+    activeDays: snapshot?.activeDays ?? new Set(dates.filter(d => d >= from)).size,
+    totalSalesCount: totals.salesCount,
     totalRevenue,
     totalCost,
     totalGrossProfit,

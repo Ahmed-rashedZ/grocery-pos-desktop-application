@@ -98,7 +98,7 @@ import {
   qtyToMilli,
   roundQty,
 } from "./utils/weight";
-import { formatPaymentLabel } from "./utils/sales";
+import { formatPaymentLabel, postRefund, refundTender } from "./utils/sales";
 import {
   EXPENSE_CATEGORIES,
   calcNetProfitSummary,
@@ -620,11 +620,11 @@ export default function Manager({
       let creditOutstandingTotal = 0;
       let returnedTotal = 0;
       for (const s of localSales) {
+        returnedTotal += Number(s.returnedTotal || 0);
         if (s.voided) continue;
         count++;
         const tot = Number(s.total || 0);
         revenue += tot;
-        returnedTotal += Number(s.returnedTotal || 0);
         if (typeof s.cashPaid === "number" || typeof s.cardPaid === "number") {
           cashTotal += Math.max(0, Number(s.cashPaid || 0));
           cardTotal += Math.max(0, Number(s.cardPaid || 0));
@@ -792,15 +792,18 @@ export default function Manager({
       return notify("أدخل مبلغ مصروف صحيح أكبر من صفر");
     if (!expenseEdit.date) return notify("حدد تاريخ المصروف");
 
+    const previous = allExpenses.find(e => e.id === expenseEdit.id);
+    const shift = db.shifts?.find(sh => sh.status === "open" && admin && sh.user === "أدمن");
     const record: Expense = {
+      ...(previous ?? {user, createdAt:new Date().toISOString(), paymentMethod:"cash",
+        shiftId: expenseEdit.date === todayISO() ? shift?.id ?? null : null}),
       id: expenseEdit.id || Date.now(),
       title: cleanTitle,
       amount: amountVal,
       category: expenseEdit.category || "أخرى",
       date: expenseEdit.date,
-      ...(expenseEdit.note.trim() ? { note: expenseEdit.note.trim() } : {}),
-      user,
-      createdAt: new Date().toISOString(),
+      note: expenseEdit.note.trim() || undefined,
+      ...(previous ? {editedAt:new Date().toISOString(), editedBy:user} : {}),
     };
     const nextExpenses = expenseEdit.id
       ? allExpenses.map((e) => (e.id === record.id ? record : e))
@@ -811,6 +814,19 @@ export default function Manager({
       notify(expenseEdit.id ? "تم تعديل المصروف" : "تمت إضافة المصروف");
     }
   }
+
+  const [backupStep, setBackupStep] = useState("");
+  useEffect(() => {
+    if (!desktop || page !== 5 || !working) return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const stage = await api().backup_progress();
+        if (active && stage) setBackupStep(stage);
+      } catch { /* The final result comes from the backup operation itself. */ }
+    }, 800);
+    return () => { active = false; window.clearInterval(timer); setBackupStep(""); };
+  }, [page, working]);
 
   async function handleCreateBackup() {
     setWorking(true);
@@ -1150,6 +1166,7 @@ export default function Manager({
       );
 
     if (inventory && draft.reason === "تالف") {
+      if (!admin) return notify("تسجيل الهالك متاح للأدمن فقط");
       if (nextStock >= edit.stock) return notify("أدخل الرصيد المتبقي بعد خصم التالف");
       if (await recordWaste(edit, Number((edit.stock - nextStock).toFixed(3)), draft.reason)) set(null);
       return;
@@ -1160,19 +1177,21 @@ export default function Manager({
       stock: nextStock,
     };
 
-    const expClean = draft.expiryDate.trim();
-    if (expClean) p.expiryDate = expClean;
-    else delete p.expiryDate;
+    if (!inventory || admin) {
+      const expClean = draft.expiryDate.trim();
+      if (expClean) p.expiryDate = expClean;
+      else delete p.expiryDate;
 
-    const minStockClean = isWeightDraft
-      ? cleanNonNegativeQty(draft.minStock)
-      : cleanNonNegativeInt(draft.minStock);
-    if (minStockClean !== undefined) p.minStock = minStockClean;
-    else delete p.minStock;
+      const minStockClean = isWeightDraft
+        ? cleanNonNegativeQty(draft.minStock)
+        : cleanNonNegativeInt(draft.minStock);
+      if (minStockClean !== undefined) p.minStock = minStockClean;
+      else delete p.minStock;
 
-    const expDaysClean = cleanNonNegativeInt(draft.expiryAlertDays);
-    if (expDaysClean !== undefined) p.expiryAlertDays = expDaysClean;
-    else delete p.expiryAlertDays;
+      const expDaysClean = cleanNonNegativeInt(draft.expiryAlertDays);
+      if (expDaysClean !== undefined) p.expiryAlertDays = expDaysClean;
+      else delete p.expiryAlertDays;
+    }
 
     if (!inventory) {
       const nameClean = draft.name.trim();
@@ -1214,7 +1233,9 @@ export default function Manager({
       p.name = nameClean;
       p.code = codeClean;
       p.cat = Number.isFinite(Number(draft.cat)) ? Number(draft.cat) : 0;
-      p.cost = costClean;
+      p.cost = boxSizeClean && boxCostClean && round2(boxCostClean / boxSizeClean) === costClean
+        ? Number((boxCostClean / boxSizeClean).toFixed(6))
+        : Number(draft.cost) === edit.cost ? edit.cost : costClean;
       p.price = priceClean;
       p.pic = draft.pic;
 
@@ -1349,8 +1370,11 @@ export default function Manager({
     }
     const next = { ...db };
     if ("items" in confirm) {
+      const movement = postRefund(db, confirm, [], 0, new Date().toISOString(), user, "void");
+      next.shifts = movement.shifts;
+      next.debtPayments = movement.debtPayments;
       next.sales = db.sales.map((s) =>
-        s.id === confirm.id ? { ...s, voided: true } : s,
+        s.id === confirm.id ? { ...s, voided: true, posted:movement.posted, cancellation:movement.entry, creditPaid:0 } : s,
       );
       next.products = db.products.map((p) => {
         const line = confirm.items.find((i) => i.id === p.id);
@@ -1818,6 +1842,7 @@ export default function Manager({
                   }}
                 />
               )}
+              {working && backupStep && <p role="status">{backupStep}</p>}
               {backupStatus && (
                 <div
                   className={
@@ -2326,7 +2351,7 @@ export default function Manager({
                               )}
                             </div>
                           </td>
-                          <td>{s.voided ? "ملغاة" : money(s.total)}</td>
+                          <td>{s.fullyReturned ? "مرتجعة بالكامل" : s.voided ? "ملغاة" : money(s.total)}</td>
                           <td>
                             <div className="flex gap-5">
                               <button
@@ -2916,7 +2941,7 @@ export default function Manager({
                       onChange={(e) => updateDraft({ reason: e.target.value })}
                     >
                       <option>توريد</option>
-                      <option>تالف</option>
+                      {admin && <option>تالف</option>}
                     </select>
                     {draft.reason === "تالف" && <small>أدخل الرصيد المتبقي. يُسجّل الفرق كهالك دون تعديل إعدادات الصنف.</small>}
                   </label>
@@ -2964,7 +2989,7 @@ export default function Manager({
                     </label>
                   </div>
                 </div>
-                <div className="dialog-section">
+                {admin && <div className="dialog-section">
                   <h3>
                     <CalendarClock size={16} />
                     الصلاحية وحدود التنبيه
@@ -3017,7 +3042,7 @@ export default function Manager({
                       </span>
                     )}
                   </div>
-                </div>
+                </div>}
                 <div className="dialog-footer">
                   <button type="submit" className="primary">
                     حفظ التغييرات
@@ -3209,7 +3234,7 @@ export default function Manager({
                           autoFocus
                           type="number"
                           min="0"
-                          step="0.01"
+                          step="0.000001"
                           required
                           value={draft.cost}
                           onChange={(e) =>
@@ -3802,7 +3827,7 @@ export default function Manager({
               disabled={working}
               onClick={confirmRestoreBackup}
             >
-              تأكيد الاستعادة واستبدال البيانات
+              {working ? backupStep || "جاري تجهيز الاستعادة…" : "تأكيد الاستعادة واستبدال البيانات"}
             </button>
             <button
               type="button"
@@ -3856,7 +3881,11 @@ export default function Manager({
                   ? `حذف المصروف "${confirm.title}" (${money(confirm.amount)})؟`
                   : "إزالة " + confirm.name + " من قائمة المنتجات؟"}
             </h2>
-            <button className="primary danger" onClick={remove}>
+            {"items" in confirm && (() => {
+              const tender = refundTender(confirm, 0, db.debtPayments);
+              return <p>يُخصم من الوردية الحالية {money(tender.cash)} نقداً و{money(tender.card)} بالبطاقة. تأكد من رد المبلغ للزبون.</p>;
+            })()}
+            <button className="primary danger" disabled={working} onClick={remove}>
               تأكيد
             </button>
             <button className="secondary" onClick={() => ask(null)}>

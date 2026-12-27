@@ -29,19 +29,19 @@ export type ValidatedImport = {
 };
 
 const PRODUCT_SYNONYMS: Record<ProductFieldKey, string[]> = {
-  name: ["name", "product", "item", "الاسم", "اسم", "اسم الصنف", "الصنف", "المنتج"],
-  code: ["code", "barcode", "sku", "باركود", "الباركود", "كود", "الرمز"],
-  price: ["price", "sell", "sale", "سعر البيع", "السعر", "بيع"],
-  cost: ["cost", "buy", "purchase", "التكلفة", "سعر الشراء", "شراء", "الجملة"],
-  stock: ["stock", "qty", "quantity", "الرصيد", "الكمية", "المخزون"],
-  boxSize: ["boxsize", "box_size", "box", "صندوق", "قطع/صندوق", "عدد القطع"],
+  name: ["name", "product name", "item name", "اسم المنتج", "product", "item", "الاسم", "اسم", "اسم الصنف", "الصنف", "المنتج"],
+  code: ["code", "product code", "item code", "bar code", "barcode", "sku", "باركود", "الباركود", "كود", "الرمز"],
+  price: ["price", "selling price", "sale price", "sales price", "sell price", "unit price", "retail price", "sell", "sale", "سعر البيع", "السعر", "بيع"],
+  cost: ["cost", "سعر التكلفة", "cost price", "purchase price", "unit cost", "buy price", "buy", "purchase", "التكلفة", "سعر الشراء", "شراء", "الجملة"],
+  stock: ["stock", "stock quantity", "stock qty", "stock balance", "qty", "quantity", "الرصيد", "الكمية", "المخزون"],
+  boxSize: ["حجم الصندوق", "box size", "boxsize", "box_size", "box", "صندوق", "قطع/صندوق", "عدد القطع"],
   unit: ["unit", "type", "وحدة", "الوحدة", "نوع"],
   expiryDate: ["expiry", "expirydate", "exp", "صلاحية", "تاريخ الصلاحية", "انتهاء"],
 };
 
 const CUSTOMER_SYNONYMS: Record<CustomerFieldKey, string[]> = {
-  name: ["name", "customer", "client", "الاسم", "اسم", "اسم الزبون", "الزبون", "العميل"],
-  phone: ["phone", "mobile", "tel", "هاتف", "رقم", "رقم الهاتف", "موبايل"],
+  name: ["name", "customer name", "client name", "customer", "client", "الاسم", "اسم", "اسم الزبون", "الزبون", "العميل"],
+  phone: ["phone", "phone number", "mobile number", "mobile", "tel", "هاتف", "رقم", "رقم الهاتف", "موبايل"],
   note: ["note", "notes", "address", "ملاحظة", "ملاحظات", "عنوان"],
 };
 
@@ -51,19 +51,41 @@ export function autoDetectMapping(
 ): Record<string, string> {
   const dict = entity === "products" ? PRODUCT_SYNONYMS : CUSTOMER_SYNONYMS;
   const mapping: Record<string, string> = {};
-  const normalized = headers.map((h) => h.trim().toLowerCase());
+  const normalize = (s: string) => s.trim().toLowerCase().replace(/[_\s-]+/g, " ");
+  // Match whole headings only. Ask for manual selection when two headings fit.
   for (const [field, hints] of Object.entries(dict)) {
-    const idx = normalized.findIndex((h) =>
-      hints.some((hint) => h === hint.toLowerCase() || h.includes(hint.toLowerCase())),
-    );
-    if (idx >= 0) mapping[field] = headers[idx];
+    const aliases = new Set(hints.map(normalize));
+    const matches = headers.filter(h => aliases.has(normalize(h)));
+    if (matches.length === 1 && !Object.values(mapping).includes(matches[0]))
+      mapping[field] = matches[0];
   }
   return mapping;
+}
+
+export function duplicateMapping(mapping: Record<string, string>) {
+  const fields = Object.values(mapping).filter(Boolean);
+  return fields.length !== new Set(fields).size;
+}
+
+function importNumber(raw: string, integer = false): number {
+  const s = raw.replace(/[٠-٩۰-۹]/g, c => String(c.charCodeAt(0) & 15)).replace(/٫/g, ".");
+  if (!s) return 0;
+  if (/^(?:\d+(\.\d+)?|\.\d+)$/.test(s)) return Number(s);
+  if (/^[1-9]\d{0,2}(٬\d{3})+(\.\d+)?$/.test(s)) return Number(s.replace(/٬/g, ""));
+  if (/^[1-9]\d{0,2}(,\d{3})+(\.\d+)?$/.test(s)) {
+    // A lone comma and three decimals are ambiguous for prices and weights.
+    if (!integer && !s.includes(".") && s.indexOf(",") === s.lastIndexOf(",")) return NaN;
+    return Number(s.replace(/,/g, ""));
+  }
+  if (!integer && /^\d+,\d{1,2}$/.test(s)) return Number(s.replace(",", "."));
+  return NaN;
 }
 
 /** Simple CSV parser supporting quotes and UTF-8 BOM for browser demo mode. */
 export function parseCsvText(text: string): { headers: string[]; rows: Record<string, string>[] } {
   const clean = text.replace(/^\uFEFF/, "");
+  const header = clean.split(/[\r\n]/, 1)[0];
+  const delimiter = header.split(";").length > header.split(",").length ? ";" : ",";
   const lines: string[][] = [];
   let row: string[] = [];
   let cell = "";
@@ -82,7 +104,7 @@ export function parseCsvText(text: string): { headers: string[]; rows: Record<st
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === "," || ch === ";") {
+    } else if (ch === delimiter) {
       row.push(cell.trim());
       cell = "";
     } else if (ch === "\n" || ch === "\r") {
@@ -99,7 +121,10 @@ export function parseCsvText(text: string): { headers: string[]; rows: Record<st
   if (row.some((c) => c !== "")) lines.push(row);
   if (!lines.length) return { headers: [], rows: [] };
   const headers = lines[0].map((h, i) => h || `col_${i + 1}`);
+  if (inQuotes || new Set(headers.map(h => h.toLowerCase())).size !== headers.length)
+    throw new Error("راجع عناوين الأعمدة المكررة وعلامات الاقتباس");
   const rows = lines.slice(1).map((cols) => {
+    if (cols.length !== headers.length) throw new Error("عدد الأعمدة في الصف لا يطابق عناوين الملف");
     const obj: Record<string, string> = {};
     headers.forEach((h, idx) => {
       obj[h] = cols[idx] ?? "";
@@ -120,8 +145,12 @@ export function validateImportRows(
   let duplicatesCount = 0;
   const validProducts: Product[] = [];
   const validCustomers: Customer[] = [];
-  const existingCodes = new Set(
-    existingProducts.filter((p) => p.code).map((p) => p.code.trim()),
+  if (duplicateMapping(mapping)) return {
+    validProducts, validCustomers, duplicatesCount,
+    errors: [{rowIndex: 0, reason: "لا يمكن استخدام نفس العمود لأكثر من حقل"}],
+  };
+  const existingCodes = new Map(
+    existingProducts.filter((p) => p.code && !p.hidden).map((p) => [p.code.trim(), p]),
   );
   const existingNames = new Set(
     existingCustomers.map((c) => c.name.trim().toLowerCase()),
@@ -141,51 +170,56 @@ export function validateImportRows(
         errors.push({ rowIndex: rowNum, reason: "اسم الصنف مفقود" });
         return;
       }
-      const rawPrice = get(r, "price").replace(/[^\d.,-]/g, "").replace(",", ".");
-      const price = rawPrice === "" ? 0 : Number(rawPrice);
-      if (!Number.isFinite(price) || price <= 0) {
-        errors.push({ rowIndex: rowNum, reason: `سعر البيع غير صالح للصنف "${name}"` });
-        return;
-      }
-      const rawCost = get(r, "cost").replace(/[^\d.,-]/g, "").replace(",", ".");
-      const cost = rawCost === "" ? 0 : Number(rawCost);
-      if (!Number.isFinite(cost) || cost < 0) {
-        errors.push({ rowIndex: rowNum, reason: `التكلفة غير صالحة للصنف "${name}"` });
-        return;
-      }
-      const rawStock = get(r, "stock").replace(/[^\d.,-]/g, "").replace(",", ".");
-      const stock = rawStock === "" ? 0 : Number(rawStock);
-      if (!Number.isFinite(stock) || stock < 0) {
-        errors.push({ rowIndex: rowNum, reason: `الرصيد غير صالح للصنف "${name}"` });
-        return;
-      }
       const code = get(r, "code");
       if (code && existingCodes.has(code)) duplicatesCount++;
       const unitRaw = get(r, "unit").toLowerCase();
-      const isWeight =
+      const existing = existingCodes.get(code);
+      const isWeight = (!unitRaw && existing?.unit === 'weight') ||
         unitRaw.includes("kg") ||
         unitRaw.includes("weight") ||
         unitRaw.includes("كجم") ||
         unitRaw.includes("وزن") ||
         unitRaw.includes("كيلو");
-      const rawBox = get(r, "boxSize").replace(/[^\d]/g, "");
-      const boxSize = !isWeight && rawBox ? Math.max(0, parseInt(rawBox, 10)) : 0;
+      const price = importNumber(get(r, "price"));
+      const rawCost = get(r, "cost");
+      const cost = importNumber(rawCost);
+      const rawStock = get(r, "stock");
+      const stock = importNumber(rawStock, !isWeight);
+      const boxSize = importNumber(get(r, "boxSize"), true);
+      const invalid = !Number.isFinite(price) || round2(price) <= 0 ? "سعر البيع"
+        : !Number.isFinite(cost) ? "التكلفة"
+        : !Number.isFinite(stock) ? "الرصيد"
+        : !Number.isSafeInteger(boxSize) ? "حجم الصندوق" : "";
+      if (invalid) {
+        errors.push({rowIndex: rowNum, reason: invalid + " غير صالح أو ملتبس. استخدم النقطة للكسور وأرقاماً بلا فواصل آلاف"});
+        return;
+      }
+      if (existing && (existing.unit === "weight") !== isWeight) {
+        errors.push({rowIndex: rowNum, reason: "وحدة الصنف مختلفة عن الوحدة المسجلة"});
+        return;
+      }
+      if ((!isWeight && !Number.isInteger(stock)) || Math.abs(stock * 1000 - Math.round(stock * 1000)) > 1e-6) {
+        errors.push({rowIndex: rowNum, reason: "عدد القطع يجب أن يكون صحيحاً والوزن حتى ثلاث خانات"});
+        return;
+      }
       const expiryRaw = get(r, "expiryDate");
       const expiryDate = /^\d{4}-\d{2}-\d{2}$/.test(expiryRaw) ? expiryRaw : undefined;
 
-      validProducts.push({
+      const product: Product = {
         id: nextProdId++,
         name,
         code,
         cat: 0,
         price: round2(price),
-        cost: round2(cost),
-        stock: isWeight ? Math.round(stock * 1000) / 1000 : Math.floor(stock),
+        cost: rawCost === "" ? existing?.cost ?? 0 : Number(cost.toFixed(6)),
+        stock: rawStock === "" ? existing?.stock ?? 0 : stock,
         pic: "",
         ...(isWeight ? { unit: "weight" as const } : {}),
-        ...(boxSize > 1 ? { boxSize } : {}),
+        ...(!isWeight && boxSize > 1 ? { boxSize } : {}),
         ...(expiryDate ? { expiryDate } : {}),
-      });
+      };
+      validProducts.push(product);
+      if (code) existingCodes.set(code, product);
     });
   } else {
     const get = (r: Record<string, string>, k: CustomerFieldKey) =>

@@ -61,13 +61,16 @@ export function getOpenShift(
   shifts: Shift[] | undefined,
   user: string,
   cashierName?: string,
+  actorId?: number,
 ): Shift | null {
   if (!Array.isArray(shifts)) return null;
   const targetName = (cashierName ?? "").trim();
   return (
     shifts.find((s) => {
       if (s.status !== "open" || s.user !== user) return false;
-      if (!targetName || user === "أدمن") return true;
+      if (user === "أدمن") return true;
+      if (s.cashierId != null) return s.cashierId === actorId;
+      if (!targetName) return false;
       const shName = (s.cashierName ?? "").trim() || s.user;
       return shName === targetName;
     }) ?? null
@@ -110,7 +113,7 @@ function isExpenseInShift(expense: Expense, shift: Shift): boolean {
   if (typeof expense.shiftId === "number") {
     return expense.shiftId === shift.id;
   }
-  if (!expense.createdAt) return false;
+  if (expense.shiftId === null || !expense.createdAt) return false;
   const ts = Date.parse(expense.createdAt);
   const start = Date.parse(shift.openedAt);
   const end = shift.closedAt ? Date.parse(shift.closedAt) : Date.now() + 60000;
@@ -120,8 +123,7 @@ function isExpenseInShift(expense: Expense, shift: Shift): boolean {
 
 /**
  * Calculates live or closing drawer metrics for a shift.
- * Net cash sales are already net of cash returns because return_item reduces sale.cashPaid
- * (and voids fully returned sales); cashRefunds is tracked separately for transparency.
+ * Use original tender for posted invoices and debit each refund to its executing shift.
  */
 export function calcShiftMetrics(
   shift: Shift,
@@ -138,11 +140,12 @@ export function calcShiftMetrics(
   let splitCardSales = 0;
   let cashRefunds = 0;
 
-  for (const s of sales) {
-    if (!isSaleInShift(s, shift)) continue;
+  for (const raw of sales) {
+    if (!isSaleInShift(raw, shift)) continue;
+    const s = raw.posted ? {...raw, ...raw.posted, voided:false} : raw;
     if (Array.isArray(s.returns)) {
       for (const r of s.returns) {
-        if (Number.isFinite(r.refundCash) && r.refundCash > 0) {
+        if (!r.kind && Number.isFinite(r.refundCash) && r.refundCash > 0) {
           cashRefunds += r.refundCash;
         }
       }
@@ -159,6 +162,11 @@ export function calcShiftMetrics(
     }
   }
 
+  for (const refund of shift.refunds ?? []) {
+    cashRefunds += refund.refundCash;
+    cashSales -= refund.refundCash;
+    cardSales -= refund.refundCard;
+  }
   let cashExpenses = 0;
   for (const e of expenses) {
     if (isWholesalePurchaseExpense(e)) continue;

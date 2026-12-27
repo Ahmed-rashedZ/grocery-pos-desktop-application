@@ -18,7 +18,7 @@ import {
 } from "./inventory";
 import { getPurchaseReconciliation, getPurchaseRemaining } from "./purchases";
 
-export type ExportFormat = "xlsx";
+export type ExportFormat = "xlsx" | "csv";
 export type ExportCell = string | number | boolean | null | undefined;
 
 export function buildExportFileName(
@@ -61,7 +61,7 @@ export async function exportRowsFile(opts: {
   try {
     if (desktop) {
       const res = await api().export_table_rows({
-        format: "xlsx",
+        format: opts.format,
         fileName: opts.fileName,
         sheetName: opts.sheetName,
         headers: opts.headers,
@@ -91,6 +91,7 @@ export async function exportSalesFile(opts: {
   to: string;
   query: string;
   cashier?: string;
+  financial?: boolean;
   excludeVoided?: boolean;
   localRows: Sale[];
   notify: (msg: string) => void;
@@ -98,12 +99,13 @@ export async function exportSalesFile(opts: {
   try {
     if (desktop) {
       const res = await api().export_sales({
-        format: "xlsx",
+        format: opts.format,
         fileName: opts.fileName,
         from: opts.from,
         to: opts.to,
         query: opts.query,
         ...(opts.cashier ? { cashier: opts.cashier } : {}),
+        financial: opts.financial,
         excludeVoided: Boolean(opts.excludeVoided),
       });
       if (res?.cancelled) return false;
@@ -146,7 +148,7 @@ export function formatProductsExport(products: Product[], db: Store) {
       p.code || "",
       getCategoryName(db, p.cat),
       p.unit === "weight" ? "كجم" : "قطعة",
-      round2(p.cost || 0),
+      p.cost || 0,
       round2(p.price || 0),
       p.stock,
       p.boxSize ?? "",
@@ -199,7 +201,7 @@ export function formatMovesExport(moves: Store["moves"]) {
     headers: ["الصنف", "التاريخ", "قبل", "بعد", "السبب"],
     rows: moves.map((m) => [
       m.name,
-      String(m.date || "").replace("T", " ").slice(0, 16),
+      new Date(m.date).toLocaleString("en-GB", {hour12:false}),
       m.from,
       m.to,
       m.reason,

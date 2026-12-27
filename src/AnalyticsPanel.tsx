@@ -1,5 +1,5 @@
 import { useReader } from "./scanner";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { TouchKeyboardButton } from "./TouchKeyboard";
 import {
   Search,
@@ -10,11 +10,12 @@ import {
   Package,
   CalendarRange,
 } from "lucide-react";
-import { Product, Store, getCategoryName, money } from "./data";
+import { api, desktop, Product, Store, getCategoryName, money } from "./data";
 import { splitStock } from "./utils/inventory";
 import { formatQty, isWeighted } from "./utils/weight";
 import {
   AnalyticsPeriod,
+  AnalyticsSnapshot,
   AnalyticsSort,
   buildPurchaseRecommendation,
   calcSalesAverages,
@@ -51,9 +52,30 @@ export default function AnalyticsPanel({ db }: Props) {
   );
   const expenses = db.expenses ?? [];
 
+  const [snapshot, setSnapshot] = useState<AnalyticsSnapshot | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (!desktop) return;
+    let cancelled = false;
+    setSnapshot(null);
+    setFailed(false);
+    async function refresh() {
+      try {
+        const result = await api().get_analytics_totals();
+        if (!result?.ok) throw new Error(result?.error);
+        if (!cancelled) setSnapshot(result);
+      } catch {
+        if (!cancelled) setFailed(true);
+      }
+    }
+    refresh();
+    return () => { cancelled = true; };
+  }, [db]);
   const averages = useMemo(
-    () => calcSalesAverages(db.sales, expenses, { windowDays: 30 }),
-    [db.sales, expenses],
+    () => desktop && !snapshot ? null : calcSalesAverages(db.sales, expenses, {
+      windowDays: 30, waste: db.waste, snapshot: snapshot ?? undefined,
+    }),
+    [db.sales, db.waste, expenses, snapshot],
   );
 
   const topItems = useMemo(
@@ -125,7 +147,7 @@ export default function AnalyticsPanel({ db }: Props) {
 
   return (
     <div className="analytics-stack">
-      {/* 1. Daily & Monthly Averages */}
+      {!averages ? <p role="status">{failed ? "تعذّر تحميل السجل الكامل. أعد فتح التحليلات." : "جاري حساب المتوسطات…"}</p> : (
       <div className="analytics-section">
         <div className="analytics-head">
           <div className="analytics-title">
@@ -149,18 +171,18 @@ export default function AnalyticsPanel({ db }: Props) {
             <small>إجمالي الفترة: {money(averages.totalRevenue)}</small>
           </div>
           <div className="metric-card">
-            <span>متوسط الربح اليومي</span>
+            <span>متوسط الربح الإجمالي اليومي</span>
             <h2 className={averages.dailyAvgProfit < 0 ? "red" : "green"}>
               {money(averages.dailyAvgProfit)}
             </h2>
-            <small>صافي بعد المصروفات: {money(averages.dailyAvgNetProfit)}</small>
+            <small>صافي بعد المصروفات والهالك {money(averages.dailyAvgNetProfit)}</small>
           </div>
           <div className="metric-card">
-            <span>متوسط الربح الشهري (30 يوم)</span>
+            <span>متوسط الربح الإجمالي الشهري (30 يوم)</span>
             <h2 className={averages.monthlyAvgProfit < 0 ? "red" : "green"}>
               {money(averages.monthlyAvgProfit)}
             </h2>
-            <small>صافي بعد المصروفات: {money(averages.monthlyAvgNetProfit)}</small>
+            <small>صافي بعد المصروفات والهالك {money(averages.monthlyAvgNetProfit)}</small>
           </div>
         </div>
 
@@ -169,11 +191,11 @@ export default function AnalyticsPanel({ db }: Props) {
             ملاحظة السجل الكامل ({averages.spanFrom} إلى {averages.spanTo} •{" "}
             {averages.spanDays} يوماً): متوسط الإيرادات اليومي{" "}
             <b>{money(averages.spanDailyAvgRevenue)}</b> والشهري{" "}
-            <b>{money(averages.spanMonthlyAvgRevenue)}</b>، ومتوسط الربح اليومي{" "}
+            <b>{money(averages.spanMonthlyAvgRevenue)}</b>، ومتوسط الربح الإجمالي اليومي{" "}
             <b>{money(averages.spanDailyAvgProfit)}</b>.
           </div>
         )}
-      </div>
+      </div>)}
 
       {/* 2. Offline Smart Purchase Recommendation */}
       <div className="analytics-section">

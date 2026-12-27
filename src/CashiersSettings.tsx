@@ -46,6 +46,7 @@ export const DEFAULT_PERMISSIONS: CashierPermissions = {
   canReturn: true,
   canDiscount: true,
   canDebts: true,
+  canCreditSale: true,
   canPurchases: false,
   canReports: false,
   canInventory: false,
@@ -78,6 +79,7 @@ export function generateDemoRecoveryKey(): string {
 const PERM_LABELS: { key: keyof CashierPermissions; label: string }[] = [
   { key: "canReturn", label: "ترجيع بضاعة (24 ساعة)" },
   { key: "canDiscount", label: "عمل خصم بالفاتورة" },
+  { key: "canCreditSale", label: "إصدار فواتير آجلة" },
   { key: "canDebts", label: "إدارة وتحصيل الديون" },
   { key: "canPurchases", label: "تسجيل فواتير المشتريات" },
   { key: "canReports", label: "عرض التقارير" },

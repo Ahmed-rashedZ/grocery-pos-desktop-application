@@ -15,26 +15,30 @@ export default function ExportMenu({
 }: Props) {
   const [exporting, setExporting] = useState(false);
 
-  async function runExport() {
+  async function runExport(format: ExportFormat) {
     if (disabled || exporting) return;
     setExporting(true);
     try {
-      await onExport("xlsx");
+      await onExport(format);
     } finally {
       setExporting(false);
     }
   }
 
   return (
+    <>
     <button
       type="button"
       className="exp-trigger"
       disabled={disabled || exporting}
-      onClick={runExport}
+      onClick={() => runExport("xlsx")}
       title="تصدير البيانات الكاملة المطابقة للفلتر إلى ملف Excel (.xlsx)"
     >
       <FileSpreadsheet size={16} />
       <span>{exporting ? "جاري التصدير..." : label}</span>
     </button>
+    <button type="button" className="exp-trigger" disabled={disabled || exporting}
+      onClick={() => runExport("csv")} title="تصدير كامل نتائج الفلتر بصيغة CSV">CSV</button>
+    </>
   );
 }

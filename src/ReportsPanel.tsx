@@ -1,3 +1,4 @@
+import { useCreditHistory } from "./useCreditHistory";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -276,6 +277,7 @@ export default function ReportsPanel({
               from: string;
               to: string;
               cashier?: string;
+              financial: boolean;
               excludeVoided: boolean;
               limit: number;
               offset: number;
@@ -289,6 +291,7 @@ export default function ReportsPanel({
         from,
         to,
         ...(activeCashier ? { cashier: activeCashier } : {}),
+        financial: true,
         excludeVoided: true,
         limit: repPageSize,
         offset: (repPage - 1) * repPageSize,
@@ -396,7 +399,7 @@ export default function ReportsPanel({
       if (from && d < from) continue;
       if (to && d > to) continue;
       const sh = dp.shiftId !== undefined ? shiftsById.get(dp.shiftId) : undefined;
-      const label = (dp.cashierName || (sh ? sh.cashierName || sh.user : "") || dp.user || "").trim();
+      const label = ((sh ? sh.cashierName || sh.user : "") || dp.cashierName || dp.user || "").trim();
       if (label !== activeCashier) continue;
       const amt = Number(dp.amount || 0);
       if (!Number.isFinite(amt) || amt <= 0) continue;
@@ -506,9 +509,10 @@ export default function ReportsPanel({
     return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
   }, [periodExpenses]);
 
+  const history = useCreditHistory(db, tab === "debts");
   const debtSummaries = useMemo(
-    () => getCustomerDebtSummaries(db.customers, db.sales, debtPayments),
-    [db.customers, db.sales, debtPayments],
+    () => getCustomerDebtSummaries(db.customers, history.rows, debtPayments),
+    [db.customers, history.rows, debtPayments],
   );
   const debtTotals = useMemo(
     () => getTotalDebtTotals(debtSummaries),
@@ -587,6 +591,7 @@ export default function ReportsPanel({
       to,
       query: "",
       cashier: activeCashier || undefined,
+      financial: true,
       excludeVoided: true,
       localRows: localPeriodSales,
       notify,
@@ -797,7 +802,7 @@ export default function ReportsPanel({
                 (todaySummary.creditOutstandingTotal > 0 ? " is-danger" : "")
               }
             >
-              <span className="report-kpi-label">المبيعات الآجلة اليوم</span>
+              <span className="report-kpi-label">صافي فواتير اليوم الآجلة</span>
               <strong
                 className={
                   "report-kpi-value" +
@@ -1027,7 +1032,7 @@ export default function ReportsPanel({
                 onClick={() => setSalesView("table")}
               >
                 <ReceiptText size={16} />
-                جدول الفواتير ({periodSalesTotal.toLocaleString("en-US")})
+                حركات البيع والترجيع والإلغاء ({periodSalesTotal.toLocaleString("en-US")})
               </button>
               <button
                 type="button"
@@ -1069,7 +1074,7 @@ export default function ReportsPanel({
                     </thead>
                     <tbody>
                       {periodSales.map((s) => (
-                        <tr key={s.id}>
+                        <tr key={s.id + "-" + (s.movementId || 0)}>
                           <td>
                             <bdi>{invoice(s.id)}</bdi>
                           </td>
@@ -1083,7 +1088,7 @@ export default function ReportsPanel({
                             <button
                               type="button"
                               className="mini-btn"
-                              onClick={() => openReceipt(s)}
+                              onClick={() => openInvoiceById(s.id)}
                             >
                               عرض
                             </button>
@@ -1254,7 +1259,7 @@ export default function ReportsPanel({
                     {money(activeSettlement.creditOutstandingTotal)}
                   </strong>
                   <small className="report-kpi-sub">
-                    أصدر آجلاً: {money(activeSettlement.creditSalesTotal)} • مسدّد:{" "}
+                    صافي الآجل {money(activeSettlement.creditSalesTotal)} • مسدّد:{" "}
                     {money(activeSettlement.creditPaidTotal)}
                   </small>
                 </div>
@@ -1350,7 +1355,7 @@ export default function ReportsPanel({
 
               <div className="report-action-bar">
                 <strong className="cashier-table-title">
-                  فواتير {activeSettlement.cashier} ({periodSalesTotal.toLocaleString("en-US")})
+                  حركات {activeSettlement.cashier} ({periodSalesTotal.toLocaleString("en-US")})
                 </strong>
               </div>
 
@@ -1373,7 +1378,7 @@ export default function ReportsPanel({
                     </thead>
                     <tbody>
                       {periodSales.map((s) => (
-                        <tr key={s.id}>
+                        <tr key={s.id + "-" + (s.movementId || 0)}>
                           <td>
                             <bdi>{invoice(s.id)}</bdi>
                           </td>
@@ -1387,7 +1392,7 @@ export default function ReportsPanel({
                             <button
                               type="button"
                               className="mini-btn"
-                              onClick={() => openReceipt(s)}
+                              onClick={() => openInvoiceById(s.id)}
                             >
                               عرض
                             </button>
@@ -1518,7 +1523,8 @@ export default function ReportsPanel({
       )}
 
       {/* TAB 5: Debts */}
-      {tab === "debts" && (
+      {tab === "debts" && history.status && <p role="status">{history.status}</p>}
+      {tab === "debts" && !history.status && (
         <div className="reports-body">
           <div className="reports-kpi-grid reports-kpi-3">
             <div className="report-kpi">

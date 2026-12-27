@@ -73,6 +73,7 @@ import {
 } from "./utils/purchases";
 
 type Props = {
+  drawerId?: number;
   db: Store;
   user: string;
   onUpdateStore: (next: Store) => void;
@@ -150,6 +151,7 @@ function toDraftLine(
 }
 
 export default function PurchasesPanel({
+  drawerId,
   db,
   user,
   onUpdateStore,
@@ -170,6 +172,7 @@ export default function PurchasesPanel({
   const [payMethod, setPayMethod] = useState<"cash" | "card">("cash");
   const [splitCash, setSplitCash] = useState("");
   const [splitCard, setSplitCard] = useState("");
+  const hasDrawer = drawerId != null;
   const [fromDrawer, setFromDrawer] = useState(false);
   const [note, setNote] = useState("");
   const [extraOpen, setExtraOpen] = useState(false);
@@ -1147,7 +1150,8 @@ export default function PurchasesPanel({
           cardPaid: cardVal,
           paymentMode: payMode,
           paymentMethod: cardVal > 0 && cashVal === 0 ? ("card" as const) : ("cash" as const),
-          fromDrawer: cashVal > 0 && fromDrawer,
+          shiftId: drawerId,
+          fromDrawer: cashVal > 0 && hasDrawer && fromDrawer,
           note: note.trim(),
         };
         if (desktop) {
@@ -1187,7 +1191,8 @@ export default function PurchasesPanel({
         purchaseId: payingInv.id,
         amount: amt,
         method: supPayMethod,
-        fromDrawer: supPayMethod === "cash" && supPayFromDrawer,
+        shiftId: drawerId,
+        fromDrawer: supPayMethod === "cash" && hasDrawer && supPayFromDrawer,
         note: supPayNote.trim(),
       };
       if (desktop) {
@@ -1718,7 +1723,7 @@ export default function PurchasesPanel({
                             <label className="check-row pv2-check">
                               <input
                                 type="checkbox"
-                                checked={fromDrawer}
+                                disabled={!hasDrawer} title={hasDrawer ? "" : "افتح وردية لاستخدام الدرج"} checked={hasDrawer && fromDrawer}
                                 onChange={(e) => setFromDrawer(e.target.checked)}
                               />
                               خروج المبلغ من درج الكاشير الحالي (يُخصم من الدرج فقط، لا من صافي الربح)
@@ -1788,7 +1793,7 @@ export default function PurchasesPanel({
                             <label className="check-row pv2-check">
                               <input
                                 type="checkbox"
-                                checked={fromDrawer}
+                                disabled={!hasDrawer} title={hasDrawer ? "" : "افتح وردية لاستخدام الدرج"} checked={hasDrawer && fromDrawer}
                                 onChange={(e) => setFromDrawer(e.target.checked)}
                               />
                               خروج جزء الكاش من درج الكاشير الحالي (يُخصم من الدرج فقط، لا من صافي الربح)
@@ -2876,7 +2881,7 @@ export default function PurchasesPanel({
               <label className="check-row pv2-check">
                 <input
                   type="checkbox"
-                  checked={supPayFromDrawer}
+                  disabled={!hasDrawer} title={hasDrawer ? "" : "افتح وردية لاستخدام الدرج"} checked={hasDrawer && supPayFromDrawer}
                   onChange={(e) => setSupPayFromDrawer(e.target.checked)}
                 />
                 خروج المبلغ من درج الكاشير الحالي (لا يُخصم من صافي الربح)

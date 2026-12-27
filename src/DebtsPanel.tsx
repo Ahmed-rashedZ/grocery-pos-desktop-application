@@ -1,3 +1,4 @@
+import { useCreditHistory } from "./useCreditHistory";
 import { useMemo, useRef, useState } from "react";
 import { TouchKeyboardButton } from "./TouchKeyboard";
 import {
@@ -87,9 +88,10 @@ export default function DebtsPanel({
   const [working, setWorking] = useState(false);
   const payAmountInputRef = useRef<HTMLInputElement>(null);
 
+  const history = useCreditHistory(db);
   const summaries = useMemo(
-    () => getCustomerDebtSummaries(db.customers, db.sales, db.debtPayments),
-    [db.customers, db.sales, db.debtPayments],
+    () => getCustomerDebtSummaries(db.customers, history.rows, db.debtPayments),
+    [db.customers, history.rows, db.debtPayments],
   );
   const totals = useMemo(() => getTotalDebtTotals(summaries), [summaries]);
 
@@ -212,6 +214,7 @@ export default function DebtsPanel({
       setPayError(msg);
       return notify(msg);
     }
+    if (!activeShift) return notify("افتح وردية باسم حسابك قبل تسجيل الدفعة");
     const trimmed = payAmount.trim();
     const amt = trimmed === "" ? NaN : Number(trimmed);
     if (!Number.isFinite(amt) || amt <= 0) {
@@ -422,6 +425,18 @@ export default function DebtsPanel({
       : `وردية مفتوحة #${shiftId} (تُحدّث تلقائياً)`;
   }
 
+  async function showInvoice(sale: Sale) {
+    if (!desktop || sale.items.length) return openReceipt(sale);
+    try {
+      const result = await api().query_sales({query:String(sale.id), limit:1});
+      if (result?.items?.[0]?.id === sale.id) return openReceipt(result.items[0]);
+    } catch {
+      // Leave the debt screen open if the archive cannot be read.
+    }
+    notify("تعذّر تحميل تفاصيل الفاتورة");
+  }
+
+  if (history.status) return <p role="status">{history.status}</p>;
   return (
     <section className="manager">
       <div className="heading">
@@ -730,7 +745,7 @@ export default function DebtsPanel({
                           <button
                             type="button"
                             className="inline-link-btn"
-                            onClick={() => openReceipt(sale)}
+                            onClick={() => showInvoice(sale)}
                           >
                             <bdi>{invoice(sale.id)}</bdi>
                           </button>
@@ -889,7 +904,8 @@ export default function DebtsPanel({
                         onChange={(e) => setPayNote(e.target.value)}
                       />
                     </div>
-                    <button type="submit" className="primary" disabled={working}>
+                    {!activeShift && <p className="red">افتح وردية باسم حسابك قبل تسجيل الدفعة</p>}
+                    <button type="submit" className="primary" disabled={working || !activeShift}>
                       <CheckCircle2 size={18} />
                       {working
                         ? "جاري الحفظ..."
@@ -947,7 +963,7 @@ export default function DebtsPanel({
                             <td>
                               <small>{p.note || "—"}</small>
                             </td>
-                            {admin && (
+                            {admin && (p.refunds?.length ? <td>مردود جزئياً أو كلياً</td> :
                               <td>
                                 <div className="flex items-center gap-2">
                                   <button
@@ -1001,6 +1017,9 @@ export default function DebtsPanel({
                               .map((a) => `${invoice(a.saleId)} ← ${money(a.amount)}`)
                               .join(" ، ")}
                           </small>
+                          {p.refunds?.map((r,i) => <small key={i}>
+                            ردّ {money(r.amount)} للفاتورة {invoice(r.saleId)} • {dateText(r.date)} • {r.user} • وردية #{r.shiftId}
+                          </small>)}
                           {p.note && <small>ملاحظة: {p.note}</small>}
                           {p.editLog && p.editLog.length > 0 && (
                             <div className="shift-audit-log">

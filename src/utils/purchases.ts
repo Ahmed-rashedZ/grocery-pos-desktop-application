@@ -1,7 +1,7 @@
 import type { Expense, Product, PurchaseInvoice, PurchaseItem, Store } from "../data";
 import { calcMargin, round2 } from "./inventory";
 import { localDayISO, todayISO } from "./expenses";
-import { isWeighted, milliToQty, qtyToMilli, roundQty } from "./weight";
+import { calcLineTotal, isWeighted, milliToQty, qtyToMilli, roundQty } from "./weight";
 
 export function defaultSalePriceFor(
   p: Pick<Product, "price" | "boxPrice" | "boxSize">,
@@ -42,8 +42,8 @@ export function buildPurchaseItem(
       : defaultSalePriceFor(product, effectiveMode);
 
   const totalUnits = weighted ? qty : boxSize > 1 ? qty * boxSize : qty;
-  const lineTotal = round2(qty * safeCost);
-  const unitCost = totalUnits > 0 ? round2(lineTotal / totalUnits) : 0;
+  const lineTotal = calcLineTotal(safeCost, qty);
+  const unitCost = boxSize > 1 ? Number((safeCost / boxSize).toFixed(6)) : safeCost;
   const unitSalePrice =
     boxSize > 1
       ? unitSalePriceOverride !== undefined &&
@@ -53,7 +53,7 @@ export function buildPurchaseItem(
         : round2(salePriceEntered / boxSize)
       : salePriceEntered;
   const boxSalePrice = boxSize > 1 ? salePriceEntered : undefined;
-  const expectedProfit = round2((salePriceEntered - safeCost) * qty);
+  const expectedProfit = round2(calcLineTotal(salePriceEntered, qty) - lineTotal);
 
   return {
     productId: product.id,
@@ -162,7 +162,15 @@ export function summarizePurchasesInRange(
     return true;
   });
   const totalSpend = round2(filtered.reduce((s, x) => s + x.total, 0));
-  const totalPaid = round2(filtered.reduce((s, x) => s + (x.paid ?? 0), 0));
+  const totalPaid = round2(list.reduce((sum, invoice) => {
+    const entries = invoice.payments?.length ? invoice.payments
+      : [{ date: invoice.date, amount: invoice.paid ?? 0 }];
+    return entries.reduce((subtotal, payment) => {
+      const day = localDayISO(payment.date);
+      if ((range.from && day < range.from) || (range.to && day > range.to)) return subtotal;
+      return subtotal + payment.amount;
+    }, sum);
+  }, 0));
   const totalPayable = round2(
     filtered.reduce((s, x) => s + getPurchaseRemaining(x), 0),
   );
@@ -264,7 +272,7 @@ function applyPriceSyncToProduct(p: Product, line: PurchaseItem): Product {
   let nextBoxPrice = p.boxPrice;
 
   if (line.unitCost > 0) {
-    nextCost = round2(line.unitCost);
+    nextCost = line.unitCost;
     if (p.boxSize && p.boxSize > 1) {
       nextBoxCost =
         line.mode === "box" && line.qtyEntered > 0
@@ -278,7 +286,7 @@ function applyPriceSyncToProduct(p: Product, line: PurchaseItem): Product {
   if (p.boxSize && p.boxSize > 1) {
     if (line.boxSalePrice !== undefined && line.boxSalePrice > 0) {
       nextBoxPrice = round2(line.boxSalePrice);
-    } else if (line.unitSalePrice !== undefined && line.unitSalePrice > 0) {
+    } else if (!p.boxPrice && line.unitSalePrice !== undefined && line.unitSalePrice > 0) {
       nextBoxPrice = round2(line.unitSalePrice * p.boxSize);
     }
   }
@@ -358,6 +366,7 @@ export function createPurchaseInStore(
       ? payload.shiftId
       : (store.shifts ?? []).find((s) => s.status === "open")?.id;
   const cashFromDrawer = Boolean(payload.fromDrawer && cashPaid > 0);
+  if (cashFromDrawer && openShiftId == null) return {ok:false, error:"افتح وردية لاستخدام الدرج"};
 
   const payments: NonNullable<PurchaseInvoice["payments"]> = [];
   if (cashPaid > 0) {
@@ -517,8 +526,17 @@ export function updatePurchaseInStore(
     const matchedLines = payload.items.filter((it) => it.productId === p.id);
     if (deltaM === 0 && !matchedLines.length) return p;
     let updated: Product = p;
+    const newer = (store.purchases ?? []).some(inv =>
+      inv.id > target.id && inv.items.some(it => it.productId === p.id));
     for (const line of matchedLines) {
-      updated = applyPriceSyncToProduct(updated, line);
+      if (newer) continue;
+      const prev = target.items.find(it => it.productId === p.id && it.mode === line.mode);
+      updated = applyPriceSyncToProduct(updated, {
+        ...line,
+        unitCost: line.unitCost === prev?.unitCost ? 0 : line.unitCost,
+        unitSalePrice: line.unitSalePrice === prev?.unitSalePrice ? undefined : line.unitSalePrice,
+        boxSalePrice: line.boxSalePrice === prev?.boxSalePrice ? undefined : line.boxSalePrice,
+      });
     }
     const newStock = milliToQty(qtyToMilli(p.stock) + deltaM);
     if (deltaM !== 0) {
@@ -598,6 +616,7 @@ export function payPurchaseSupplierInStore(
       ? payload.shiftId
       : (store.shifts ?? []).find((s) => s.status === "open")?.id;
   const cashFromDrawer = Boolean(payload.fromDrawer && payload.method === "cash");
+  if (cashFromDrawer && openShiftId == null) return {ok:false, error:"افتح وردية لاستخدام الدرج"};
   const updated: PurchaseInvoice = {
     ...target,
     paid: nextPaid,

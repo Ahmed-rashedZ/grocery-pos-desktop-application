@@ -1,6 +1,6 @@
-import type { Product, Sale, Store } from "../data";
+import type { DebtPayment, Product, Sale, Store } from "../data";
 import { round2 } from "./inventory";
-import { calcLineCents, isWeighted, milliToQty, qtyToMilli, roundQty } from "./weight";
+import { itemCents, isWeighted, milliToQty, qtyToMilli, roundQty } from "./weight";
 
 export const RETURN_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -105,11 +105,57 @@ export function getRecentSoldProductIds(
   return Array.from(seen);
 }
 
+export function refundTender(sale: Sale, newTotal: number, payments: DebtPayment[] = []) {
+  const cents = (v: number) => Math.round(v * 100);
+  const credit = sale.method === "آجل";
+  const split = getSalePaymentSplit(sale);
+  let due = Math.max(0, cents(credit ? sale.creditPaid ?? 0 : sale.total) - cents(newTotal));
+  let cash = credit ? 0 : Math.min(cents(split.cash), due);
+  let card = credit ? 0 : Math.min(cents(split.card), due - cash);
+  const refunded = new Map<number, number>();
+  if (credit) {
+    for (const payment of [...payments].sort((a,b) => b.id - a.id)) {
+      if (!due) break;
+      const allocation = payment.allocations.find(a => a.saleId === sale.id);
+      if (!allocation) continue;
+      const take = Math.min(due, cents(allocation.amount));
+      if (!take) continue;
+      if (payment.method === "cash") cash += take;
+      else card += take;
+      refunded.set(payment.id, take / 100);
+      due -= take;
+    }
+  }
+  return {cash: cash / 100, card: card / 100, refunded};
+}
+
+export function postRefund(store: Store, sale: Sale, remaining: Sale["items"], newTotal: number,
+  date: string, user: string, kind: "return" | "void") {
+  const split = getSalePaymentSplit(sale);
+  const cost = (items: Sale["items"]) => Math.floor(items.reduce((sum,i) =>
+    sum + Math.round(i.cost * 1e6) * qtyToMilli(i.qty), 0) / 1000);
+  const posted = sale.posted ?? { total:sale.total, method:sale.method, cashPaid:split.cash,
+    cardPaid:split.card, costMicros:cost(sale.items), returnedTotal:sale.returnedTotal ?? 0 };
+  const {cash,card,refunded} = refundTender(sale, newTotal, store.debtPayments);
+  const shiftId = store.shifts?.find(s => s.status === "open")?.id ?? null;
+  const entry = {date, user, kind, shiftId, saleId:sale.id, refund:round2(sale.total - newTotal),
+    refundCash:cash, refundCard:card, costMicros:cost(sale.items) - cost(remaining)};
+  const shifts = store.shifts?.map(sh => sh.id === shiftId ? {...sh, refunds:[...(sh.refunds ?? []),entry]} : sh);
+  const debtPayments = store.debtPayments?.map(p => {
+    const amount = refunded.get(p.id);
+    if (!amount) return p;
+    return {...p, refunds:[...(p.refunds ?? []),{...entry, amount}],
+      allocations:p.allocations.map(a => a.saleId === sale.id ? {...a, amount:round2(a.amount - amount)} : a)};
+  });
+  return {posted, entry, shifts, debtPayments};
+}
+
 /** Computes refund allocation (cash-first) for preview and execution. */
 export function computeRefundBreakdown(
   sale: Sale,
   productId: number,
   returnQty: number,
+  payments: DebtPayment[] = [],
 ) {
   const line = sale.items.find((it) => it.id === productId);
   const lineMilli = line ? qtyToMilli(line.qty) : 0;
@@ -119,7 +165,7 @@ export function computeRefundBreakdown(
   }
   const toCents = (v: number) => Math.round(v * 100);
   const oldSub = sale.items.reduce(
-    (s, it) => s + calcLineCents(it.price, it.qty),
+    (s, it) => s + itemCents(it),
     0,
   );
   const remMilli = Math.max(0, lineMilli - retMilli);
@@ -127,8 +173,8 @@ export function computeRefundBreakdown(
     (s, it) =>
       s +
       (it.id === productId
-        ? calcLineCents(it.price, milliToQty(remMilli))
-        : calcLineCents(it.price, it.qty)),
+        ? itemCents(it, milliToQty(remMilli))
+        : itemCents(it)),
     0,
   );
   const oldDisc = toCents(sale.discount || 0);
@@ -141,8 +187,9 @@ export function computeRefundBreakdown(
   const isCredit = sale.method === "آجل";
   const oldCash = isCredit ? 0 : toCents(split.cash);
   const oldCard = isCredit ? 0 : toCents(split.card);
-  const refundCashCents = isCredit ? 0 : Math.min(oldCash, refundCents);
-  const refundCardCents = isCredit ? 0 : Math.max(0, refundCents - refundCashCents);
+  const tender = refundTender(sale, newTotal / 100, payments);
+  const refundCashCents = toCents(tender.cash);
+  const refundCardCents = toCents(tender.card);
   const newCash = Math.max(0, oldCash - refundCashCents);
   const newCard = Math.max(0, oldCard - refundCardCents);
 
@@ -152,7 +199,7 @@ export function computeRefundBreakdown(
     newTotal: newTotal / 100,
     refund: refundCents / 100,
     refundCash: refundCashCents / 100,
-    refundCard: Math.min(oldCard, refundCardCents) / 100,
+    refundCard: refundCardCents / 100,
     newCashPaid: newCash / 100,
     newCardPaid: newCard / 100,
     oldSub: oldSub / 100,
@@ -181,7 +228,7 @@ export function applyReturnToStore(
     return { ok: false, error: "كمية الترجيع غير صالحة" };
   }
 
-  const calc = computeRefundBreakdown(sale, req.productId, qty);
+  const calc = computeRefundBreakdown(sale, req.productId, qty, store.debtPayments);
   if (!calc) return { ok: false, error: "تعذّر حساب مبلغ الترجيع" };
 
   const newItems = sale.items
@@ -201,7 +248,11 @@ export function applyReturnToStore(
     else newMethod = "نقدي";
   }
 
+  const movement = postRefund(store, sale, newItems, calc.newTotal, now.toISOString(), req.user, "return");
   const returnEntry = {
+    kind: "return" as const,
+    shiftId: movement.entry.shiftId,
+    costMicros: movement.entry.costMicros,
     date: now.toISOString(),
     user: req.user,
     productId: req.productId,
@@ -218,6 +269,7 @@ export function applyReturnToStore(
     : undefined;
   const updatedSale: Sale = {
     ...sale,
+    posted: movement.posted,
     items: newItems,
     discount: calc.newDiscount,
     total: calc.newTotal,
@@ -229,7 +281,7 @@ export function applyReturnToStore(
     returnedTotal: round2((sale.returnedTotal || 0) + calc.refund),
     returns: [...(sale.returns || []), returnEntry],
     ...(isCredit ? { creditPaid: nextCreditPaid } : {}),
-    ...(isNowVoided ? { voided: true } : {}),
+    ...(isNowVoided ? { voided: true, fullyReturned:true } : {}),
   };
 
   const damaged = returnEntry.reason === "تالف";
@@ -264,6 +316,8 @@ export function applyReturnToStore(
     ok: true,
     store: {
       ...store,
+      shifts: movement.shifts,
+      debtPayments: movement.debtPayments,
       products: nextProducts,
       sales: nextSales,
       moves: nextMoves,

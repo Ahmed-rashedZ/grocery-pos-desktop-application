@@ -6,6 +6,7 @@ import {
   ImportEntity,
   applyImportInStore,
   autoDetectMapping,
+  duplicateMapping,
   parseCsvText,
   validateImportRows,
 } from "./utils/importData";
@@ -264,6 +265,7 @@ export default function ImportWizard({ db, onUpdateStore, notify }: Props) {
               </select>
             )}
           </div>
+          {duplicateMapping(mapping) && <p className="red">اختر عموداً مختلفاً لكل حقل. لا يمكن استخدام نفس العمود مرتين.</p>}
           <div className="mapping-grid">
             {fields.map((f) => (
               <label key={f.key}>
@@ -308,7 +310,7 @@ export default function ImportWizard({ db, onUpdateStore, notify }: Props) {
             <button type="button" className="secondary" onClick={() => setStep(1)}>
               رجوع
             </button>
-            <button type="button" className="primary" onClick={() => setStep(3)}>
+            <button type="button" className="primary" disabled={duplicateMapping(mapping) || !mapping.name || (entity === "products" && !mapping.price)} onClick={() => setStep(3)}>
               التالي: التحقق من الأخطاء
             </button>
           </div>
@@ -333,6 +335,18 @@ export default function ImportWizard({ db, onUpdateStore, notify }: Props) {
               </b>
             </div>
           </div>
+          {entity === "products" && validated.validProducts.length > 0 && (
+            <div className="import-preview-scroll">
+              <small>راجع القيم بعد قراءة الأرقام. تظهر هنا أول خمسة أصناف صالحة.</small>
+              <table className="debt-pay-table">
+                <thead><tr><th>الصنف</th><th>الباركود</th><th>التكلفة</th><th>سعر البيع</th><th>الرصيد</th></tr></thead>
+                <tbody>{validated.validProducts.slice(0, 5).map(p => (
+                  <tr key={p.id}><td>{p.name}</td><td>{p.code}</td><td>{p.cost}</td><td>{p.price}</td>
+                    <td>{p.stock} {p.unit === "weight" ? "كجم" : "قطعة"}</td></tr>
+                ))}</tbody>
+              </table>
+            </div>
+          )}
           {validated.duplicatesCount > 0 && (
             <label>
               وجدنا {validated.duplicatesCount} سجل مكرر — طريقة التعامل:

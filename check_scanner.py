@@ -9,7 +9,8 @@ script = """
 <script>
 const p={id:1,name:"حليب",code:"6281234567890",cat:1,price:5,cost:3,stock:1500,pic:"",quick:true}
 localStorage.setItem("nivo-store", JSON.stringify({
- products:[p,{...p,id:2,name:"تمر",code:"00123456",stock:1},{...p,id:3,name:"تفاح",code:"12345",unit:"weight"}],
+ shifts:[{id:1,openedAt:new Date().toISOString(),user:"أدمن",openingCash:50,status:"open"}],
+ products:[p,{...p,id:2,name:"تمر",code:"00123456",stock:1},{...p,id:3,name:"تفاح",code:"12345",unit:"weight"},{...p,id:4,name:"ماء",code:"8123456700",boxSize:12,boxPrice:48}],
  scaleConfig:{enabled:true,prefix:"20",codeLength:5,weightStart:8,weightLength:5,divisor:1000}
 }))
 const pause=(n=100)=>new Promise(r=>setTimeout(r,n))
@@ -73,9 +74,20 @@ try{
  const sale=JSON.parse(localStorage.getItem("nivo-store")).sales[0]
  check(sale.paid===5100 && sale.total===5008.75,"payment")
  await click("إغلاق")
+ await scan("8123456700")
+ await click("صندوق ×12")
+ document.querySelector(".pad-plus").click()
+ await pause()
+ check(qty()[0]==="13" && document.querySelector(".line-controls").innerText.includes("53.00"),"box and loose piece")
  await click("ترجيع")
  await scan(p.code,document.activeElement)
  check(document.querySelector(".overlay").innerText.includes("تأكيد الترجيع"),"returns")
+ document.querySelector(".overlay .heading button").click()
+ await pause()
+ await click("تصكير الوردية")
+ await click("تسجيل مصروف نقدي")
+ const saveExpense=document.querySelector(".shift-expense-form button").getBoundingClientRect()
+ check(saveExpense.height>=44 && saveExpense.top>=0 && saveExpense.bottom<=innerHeight,"expense button "+saveExpense.bottom+"/"+innerHeight)
  document.querySelector(".overlay .heading button").click()
  await pause()
  await click("المشتريات")
@@ -117,11 +129,35 @@ browser = next(p for root in ("ProgramFiles", "ProgramFiles(x86)") for exe in (
 with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     page = Path(tmp) / "test.html"
     page.write_text(html.replace("</body>", script+"</body>"), encoding="utf8")
-    result = subprocess.run([str(browser), "--headless", "--disable-gpu", "--mute-audio",
+    result = subprocess.run([str(browser), "--headless","--window-size=1000,700", "--disable-gpu", "--mute-audio",
         "--disable-background-networking", "--no-first-run", "--user-data-dir="+tmp+"/profile",
         "--virtual-time-budget=135000", "--dump-dom", page.as_uri()],
         capture_output=True, timeout=150, check=True)
     body = result.stdout.decode("utf8").split("<body>")[-1]
     if not body.startswith("SCANNER_PASS"):
         raise RuntimeError(body[:450])
-    print("1000 scans, stock, scale, cash safety, checkout, returns, purchases, quantity, price, inventory, waste and product entry passed")
+    print("1000 scans, stock, scale, cash safety, checkout, box pricing, shift expense visibility, returns, purchases, quantity, price, inventory, waste and product entry passed")
+
+    # Simulate WebView2 exposing its API object before attaching StoreAPI methods.
+    delayed = """
+    <script>
+      window.__NIVO_DESKTOP__ = true
+      window.pywebview = {api:{}}
+      window.addEventListener("load", () => setTimeout(() => {
+        window.pywebview.api.configured = async () => true
+        window.pywebview.api.list_login_accounts = async () => [{type:"admin",id:"admin",name:"NIVO"}]
+        window.dispatchEvent(new CustomEvent("pywebviewready"))
+        setTimeout(() => {
+          document.body.innerText = document.querySelector("input[name=pin]") ? "BRIDGE_PASS" : "BRIDGE_FAIL"
+        }, 500)
+      }, 1500))
+    </script>
+    """
+    page.write_text(html.replace("<head>", "<head>" + delayed, 1), encoding="utf8")
+    result = subprocess.run([str(browser), "--headless", "--disable-gpu", "--mute-audio",
+        "--disable-background-networking", "--no-first-run", "--user-data-dir="+tmp+"/bridge",
+        "--virtual-time-budget=3500", "--dump-dom", page.as_uri()],
+        capture_output=True, timeout=60, check=True)
+    if not result.stdout.decode("utf8").split("<body>")[-1].startswith("BRIDGE_PASS"):
+        raise RuntimeError("Login did not initialize after delayed pywebviewready")
+    print("Delayed desktop bridge initialization passed")

@@ -1,4 +1,4 @@
-import type { Product, ScaleBarcodeConfig, Store } from "../data";
+import type { Line, Product, ScaleBarcodeConfig, Store } from "../data";
 
 export const DEFAULT_SCALE_CONFIG: ScaleBarcodeConfig = {
   enabled: false,
@@ -48,6 +48,13 @@ export function calcLineCents(price: number, qty: number): number {
 
 export function calcLineTotal(price: number, qty: number): number {
   return calcLineCents(price, qty) / 100;
+}
+
+export function itemCents(line: Line, qty = line.qty): number {
+  if (!line.boxQty || !line.boxPrice || !line.boxSize) return calcLineCents(line.price, qty);
+  const units = Math.min(qty, line.boxQty * line.boxSize);
+  return Math.round(Math.round(line.boxPrice * 100) * units / line.boxSize)
+    + calcLineCents(line.price, qty - units);
 }
 
 export function formatQty(
