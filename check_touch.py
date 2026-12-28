@@ -57,7 +57,9 @@ async function resize(w,h) {
 window.addEventListener("load",async()=>{
  const sizes=[]
  try {
-  await wait(220)
+  // React may mount after the iframe load event, especially during concurrent builds.
+  for(let i=0; i<100 && !$(".products .card")?.offsetWidth; i++) await wait(50)
+  check($(".products .card")?.offsetWidth,"catalogue did not mount")
   await click(".products .card")
   for(const [w,h] of [[1000,700],[1024,768],[1280,1024],[1366,768],[1920,1080],[1093,614],[911,512],[820,614],[683,512],[984,605]]) {
     await resize(w,h)

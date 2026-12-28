@@ -1,0 +1,9 @@
+{
+  "appId": "ly.nivo.stock",
+  "appName": "NIVO Stock",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false,
+    "adjustMarginsForEdgeToEdge": "auto"
+  }
+}

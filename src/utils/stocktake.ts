@@ -92,6 +92,7 @@ export type StocktakeCountLine = {
   countedById?: number | null;
   countedByRole?: string | null;
   countedAt?: string | null;
+  countRevision: string;
   history: StocktakeHistoryEvent[];
   unavailable: boolean;
   pic: string;
@@ -129,6 +130,7 @@ export type StocktakeReviewLine = {
   issues: StocktakeReviewIssue[];
   countedBy?: string | null;
   countedAt?: string | null;
+  countRevision: string;
   firstCountedAt?: string | null;
   soldAfterCount: number;
   hadAddBetweenSales: boolean;

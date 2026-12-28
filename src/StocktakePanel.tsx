@@ -1,3 +1,4 @@
+import PhoneStock from "./PhoneStock";
 import { useReader } from "./scanner";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -96,6 +97,7 @@ export default function StocktakePanel({
   // Open session (Count tab)
   const [session, setSession] = useState<StocktakeSession | null>(null);
   const [lines, setLines] = useState<StocktakeCountLine[]>([]);
+  const sessionCats = useMemo(() => new Set(lines.map(line => line.categoryId)), [lines]);
   const [progress, setProgress] = useState<StocktakeProgress>(EMPTY_PROGRESS);
 
   // Count filters & scanner
@@ -121,6 +123,7 @@ export default function StocktakePanel({
   const [boxesInput, setBoxesInput] = useState("");
   const [looseInput, setLooseInput] = useState("");
   const [countNote, setCountNote] = useState("");
+  const [countConflict, setCountConflict] = useState(false);
   const [countError, setCountError] = useState("");
 
   // Review tab (Admin)
@@ -140,7 +143,12 @@ export default function StocktakePanel({
   const [recountNoteInput, setRecountNoteInput] = useState("");
   const [historyTarget, setHistoryTarget] =
     useState<StocktakeReviewLine | null>(null);
-  const [applyConfirmOpen, setApplyConfirmOpen] = useState(false);
+  const [approval, setApproval] = useState<{
+    sessionId: number;
+    versions: Record<string, string>;
+    count: number;
+    value: number;
+  } | null>(null);
   const [applyNote, setApplyNote] = useState("");
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [cancelNote, setCancelNote] = useState("");
@@ -154,12 +162,13 @@ export default function StocktakePanel({
   const flashTimerRef = useRef<number>(0);
 
   const categories = getStoreCategories(db);
+  const [phonesOpen, setPhonesOpen] = useState(false);
   const hasAnyModal = Boolean(
-    startOpen ||
+    phonesOpen || startOpen ||
       activeLine ||
       recountTarget ||
       historyTarget ||
-      applyConfirmOpen ||
+      approval ||
       cancelConfirmOpen,
   );
 
@@ -171,13 +180,15 @@ export default function StocktakePanel({
     }, 50);
   }, [subTab, hasAnyModal]);
 
+  const notification = useRef(notify);
+  notification.current = notify;
   const loadOverview = useCallback(async () => {
     if (!desktop) return;
     setLoading(true);
     try {
       const res = await api().get_stocktake_overview();
       if (!res?.ok) {
-        notify(res?.error || "تعذّر تحميل بيانات الجرد");
+        notification.current(res?.error || "تعذّر تحميل بيانات الجرد");
         return;
       }
       setSession(res.session ?? null);
@@ -185,14 +196,14 @@ export default function StocktakePanel({
       setProgress(res.progress ?? EMPTY_PROGRESS);
     } catch (err) {
       console.error("get_stocktake_overview failed:", err);
-      notify("تعذّر الاتصال بقاعدة البيانات لتحميل الجرد");
+      notification.current("تعذّر الاتصال بقاعدة البيانات لتحميل الجرد");
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, []);
 
   const loadReview = useCallback(
-    async (targetId?: number | null) => {
+    async (targetId?: number | null, keepSelection = false) => {
       if (!desktop || !admin) return;
       setLoading(true);
       try {
@@ -223,7 +234,10 @@ export default function StocktakePanel({
             sel.add(item.productId);
           }
         }
-        setSelectedIds(sel);
+        setSelectedIds(previous => keepSelection
+          ? new Set(rl.filter(item => item.canApply && !item.recountRequested && previous.has(item.productId))
+              .map(item => item.productId))
+          : sel);
       } catch (err) {
         console.error("get_stocktake_review failed:", err);
         notify("تعذّر تحميل بيانات مراجعة الجرد");
@@ -233,10 +247,6 @@ export default function StocktakePanel({
     },
     [admin, notify, reviewSessionId],
   );
-
-  useEffect(() => {
-    loadOverview();
-  }, [loadOverview]);
 
   useEffect(() => {
     if (subTab === "review" && admin) {
@@ -270,6 +280,7 @@ export default function StocktakePanel({
       return;
     }
     setActiveLine(line);
+    setCountConflict(false);
     setCountError("");
     setCountNote("");
     const needsChoice = line.counted && !line.recountRequested;
@@ -374,7 +385,7 @@ export default function StocktakePanel({
   }
 
   async function handleSaveCount() {
-    if (!session || !activeLine || busy) return;
+    if (!session || !activeLine || busy || countConflict) return;
     if (activeLine.counted && !activeLine.recountRequested && countMode === "set") {
       setCountError("اختر أولاً: تجمع على العدّة السابقة أم تصححها؟");
       return;
@@ -383,6 +394,7 @@ export default function StocktakePanel({
     const payload: Record<string, unknown> = {
       sessionId: session.id,
       productId: activeLine.productId,
+      countRevision: activeLine.countRevision,
       mode: activeLine.recountRequested ? "replace" : countMode,
       note: countNote.trim(),
     };
@@ -438,6 +450,12 @@ export default function StocktakePanel({
     try {
       const res = await api().save_stocktake_count(payload);
       if (!res?.ok) {
+        if (res?.conflict) {
+          setCountConflict(true);
+          setCountError(res.error);
+          await loadOverview();
+          return;
+        }
         if (res?.needsChoice) {
           setCountMode("set");
           setCountError(res.message || "تم عدّ هذا الصنف سابقاً — تجمع أو تصحح؟");
@@ -544,7 +562,7 @@ export default function StocktakePanel({
   }
 
   async function handleToggleSelect(line: StocktakeReviewLine) {
-    if (!reviewSession || reviewSession.status !== "open" || !line.canApply) return;
+    if (!reviewSession || reviewSession.status !== "open" || !line.canApply || line.recountRequested) return;
     const nextSelected = !selectedIds.has(line.productId);
     setSelectedIds((prev) => {
       const copy = new Set(prev);
@@ -553,11 +571,15 @@ export default function StocktakePanel({
       return copy;
     });
     try {
-      await api().toggle_stocktake_selection({
+      const result = await api().toggle_stocktake_selection({
         sessionId: reviewSession.id,
         productIds: [line.productId],
         selected: nextSelected,
       });
+      if (!result?.ok) {
+        notify(result?.error || "تعذّر تحديد الأصناف");
+        await loadReview(reviewSession.id);
+      }
     } catch (err) {
       console.error("toggle_stocktake_selection failed:", err);
     }
@@ -572,11 +594,15 @@ export default function StocktakePanel({
     const next = mode === "all" ? new Set(eligible) : new Set<number>();
     setSelectedIds(next);
     try {
-      await api().toggle_stocktake_selection({
+      const result = await api().toggle_stocktake_selection({
         sessionId: reviewSession.id,
         productIds: eligible,
         selected: mode === "all",
       });
+      if (!result?.ok) {
+        notify(result?.error || "تعذّر تحديد الأصناف");
+        await loadReview(reviewSession.id);
+      }
     } catch (err) {
       console.error("bulk toggle failed:", err);
     }
@@ -589,9 +615,14 @@ export default function StocktakePanel({
       const res = await api().request_stocktake_recount({
         sessionId: reviewSession.id,
         productId: recountTarget.productId,
+        countRevision: recountTarget.countRevision,
         note: recountNoteInput.trim(),
       });
       if (!res?.ok) {
+        if (res?.conflict) {
+          setRecountTarget(null);
+          await loadReview(reviewSession.id);
+        }
         notify(res?.error || "تعذّر طلب إعادة العدّ");
         return;
       }
@@ -639,8 +670,8 @@ export default function StocktakePanel({
   }
 
   async function handleApplySession() {
-    if (!reviewSession || !admin || busy) return;
-    const ids = Array.from(selectedIds);
+    if (!reviewSession || !admin || busy || !approval || approval.sessionId !== reviewSession.id) return;
+    const ids = Object.keys(approval.versions).map(Number);
     if (!ids.length) {
       notify("اختر صنفاً واحداً على الأقل للاعتماد");
       return;
@@ -650,14 +681,17 @@ export default function StocktakePanel({
       const res = await api().apply_stocktake_session({
         sessionId: reviewSession.id,
         productIds: ids,
+        countRevisions: approval.versions,
         note: applyNote.trim(),
       });
       if (!res?.ok) {
+        setApproval(null);
+        if (res?.conflict) await loadReview(reviewSession.id);
         notify(res?.error || "تعذّر اعتماد جلسة الجرد");
         return;
       }
       if (res.state) onUpdateStore(res.state);
-      setApplyConfirmOpen(false);
+      setApproval(null);
       setApplyNote("");
       const sumInfo = res.summary;
       notify(
@@ -755,14 +789,16 @@ export default function StocktakePanel({
   }, [reviewLines, reviewFilter, reviewQuery]);
 
   const selectedStats = useMemo(() => {
+    const versions: Record<string, string> = {};
     let count = 0;
     let value = 0;
     for (const l of reviewLines) {
-      if (!selectedIds.has(l.productId)) continue;
+      if (!l.canApply || l.recountRequested || !selectedIds.has(l.productId)) continue;
+      versions[l.productId] = l.countRevision;
       count++;
       value += l.diffValue;
     }
-    return { count, value: Math.round(value * 100) / 100 };
+    return { versions, count, value: Math.round(value * 100) / 100 };
   }, [reviewLines, selectedIds]);
 
   const issueLines = useMemo(
@@ -827,6 +863,10 @@ export default function StocktakePanel({
         </div>
 
         <div className="stk-topbar-actions">
+          {admin && session && <PhoneStock key={session.id} session={session.id}
+            categories={categories.filter(c=>sessionCats.has(c.id))}
+            open={phonesOpen} toggle={setPhonesOpen}
+            refresh={()=>{void loadOverview(); if(subTab==="review") void loadReview(undefined,true)}}/>}
           {subTab === "count" && session && (
             <>
               <span
@@ -1333,7 +1373,7 @@ export default function StocktakePanel({
                       disabled={busy || selectedStats.count === 0}
                       onClick={() => {
                         setApplyNote("");
-                        setApplyConfirmOpen(true);
+                        setApproval({sessionId: reviewSession.id, ...selectedStats});
                       }}
                     >
                       <ShieldCheck size={16} />
@@ -1661,7 +1701,7 @@ export default function StocktakePanel({
                               <input
                                 type="checkbox"
                                 className="stk-checkbox"
-                                disabled={!line.canApply}
+                                disabled={!line.canApply || line.recountRequested}
                                 checked={selectedIds.has(line.productId)}
                                 onChange={() => handleToggleSelect(line)}
                               />
@@ -2447,7 +2487,7 @@ export default function StocktakePanel({
                 type="submit"
                 className="stk-btn stk-btn-primary stk-btn-lg"
                 disabled={
-                  busy ||
+                  busy || countConflict ||
                   (activeLine.counted &&
                     !activeLine.recountRequested &&
                     countMode === "set")
@@ -2467,7 +2507,7 @@ export default function StocktakePanel({
                 className="stk-btn stk-btn-outline stk-btn-lg"
                 onClick={() => closeCountModal(true)}
               >
-                إلغاء
+                {countConflict ? "الرجوع للقائمة المحدّثة" : "إلغاء"}
               </button>
             </div>
           </form>
@@ -2596,11 +2636,11 @@ export default function StocktakePanel({
       )}
 
       {/* === MODAL: CONFIRM APPLY === */}
-      {applyConfirmOpen && reviewSession && (
+      {approval && reviewSession && (
         <div
           className="overlay"
           onMouseDown={(e) => {
-            if (!busy && e.target === e.currentTarget) setApplyConfirmOpen(false);
+            if (!busy && e.target === e.currentTarget) setApproval(null);
           }}
         >
           <form
@@ -2612,7 +2652,7 @@ export default function StocktakePanel({
           >
             <div className="heading">
               <h2>تأكيد اعتماد الجلسة #{reviewSession.id}</h2>
-              <button type="button" onClick={() => setApplyConfirmOpen(false)}>
+              <button type="button" onClick={() => setApproval(null)}>
                 <X />
               </button>
             </div>
@@ -2623,23 +2663,28 @@ export default function StocktakePanel({
                 يتغير أي رصيد.
               </span>
             </div>
+            {!!reviewSummary?.recountCount && (
+              <div className="stk-alert is-red">
+                بانتظار إعادة العدّ ({reviewSummary.recountCount}). اعتماد بقية الأصناف يغلق الجلسة دون تعديل هذه الأصناف.
+              </div>
+            )}
             <div className="stk-apply-grid">
               <div>
                 <small>الأصناف المحددة</small>
-                <strong>{selectedStats.count} صنف</strong>
+                <strong>{approval.count} صنف</strong>
               </div>
               <div>
                 <small>صافي الفرق بالتكلفة</small>
                 <strong
                   className={
-                    selectedStats.value < 0
+                    approval.value < 0
                       ? "stk-text-red"
-                      : selectedStats.value > 0
+                      : approval.value > 0
                         ? "stk-text-green"
                         : ""
                   }
                 >
-                  {formatSignedMoney(selectedStats.value)}
+                  {formatSignedMoney(approval.value)}
                 </strong>
               </div>
             </div>
@@ -2668,7 +2713,7 @@ export default function StocktakePanel({
               <button
                 type="button"
                 className="stk-btn stk-btn-outline stk-btn-lg"
-                onClick={() => setApplyConfirmOpen(false)}
+                onClick={() => setApproval(null)}
               >
                 رجوع
               </button>

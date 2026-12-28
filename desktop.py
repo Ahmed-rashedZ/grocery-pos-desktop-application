@@ -20,7 +20,7 @@ from contextlib import closing
 
 ADMIN = 'أدمن'
 CASHIER = 'كاشير'
-APP_VERSION = '1.5.0'
+APP_VERSION = '1.6.1'
 DEFAULT_CASHIER_PERMS = {
     'canReturn': True,
     'canDiscount': True,
@@ -377,6 +377,7 @@ class StoreAPI:
         self._actor_id = None
         self._permissions = dict(DEFAULT_CASHIER_PERMS)
         self._lock = threading.RLock()
+        self._phone_link = None
         self._rev = -1
         self._retry = 0
         self._window = None
@@ -1947,6 +1948,7 @@ class StoreAPI:
 
     def logout(self):
         with self._lock:
+            self._stop_phones()
             self._role = None
             self._actor_name = ''
             self._actor_id = None
@@ -3504,6 +3506,8 @@ class StoreAPI:
         with self._lock:
             if self._role != ADMIN:
                 return {'ok': False, 'error': 'الاستعادة متاحة للأدمن فقط'}
+            if self._phones_active():
+                return {'ok': False, 'error': 'أوقف ربط هواتف الجرد قبل الاستعادة'}
             source_str = str(file_path) if file_path else self._pending_restore
             if not source_str:
                 return {'ok': False, 'error': 'لم يتم تحديد ملف للاستعادة'}
@@ -4499,6 +4503,11 @@ class StoreAPI:
             safe.append(item)
         return safe
 
+    @staticmethod
+    def _count_revision(row):
+        # Both count saves and recount requests change this snapshot. It contains no stock values.
+        return f"{row[20] or ''}|{row[15] or ''}|{int(bool(row[12]))}"
+
     def _format_count_line(self, row, blind, live_prod=None):
         unit = row[6] or 'piece'
         counted_m = row[9]
@@ -4525,6 +4534,7 @@ class StoreAPI:
             'countedById': row[18],
             'countedByRole': row[19],
             'countedAt': row[20],
+            'countRevision': self._count_revision(row),
             'history': self._sanitize_history_for_count(row[25], blind),
             'unavailable': (live_prod is None) or bool(live_prod.get('hidden')),
             'pic': (live_prod.get('pic') or '') if live_prod else '',
@@ -4686,6 +4696,8 @@ class StoreAPI:
         with self._lock, closing(sqlite3.connect(self._path)) as db:
             if self._role != ADMIN:
                 return {'ok': False, 'error': 'تغيير وضع الجرد الأعمى متاح للأدمن فقط'}
+            if self._phones_active():
+                return {'ok': False, 'error': 'تأكد من إرسال كل العدّات ثم أوقف ربط الهواتف أولاً'}
             if not isinstance(payload, dict):
                 return {'ok': False, 'error': 'بيانات غير صالحة'}
             session_id = payload.get('sessionId')
@@ -4708,7 +4720,56 @@ class StoreAPI:
                 return {'ok': False, 'error': str(exc)}
         return self.get_stocktake_overview()
 
+    def _phone_admin(self):
+        return self._role == ADMIN
+
+    def _stop_phones(self):
+        if self._phone_link:
+            self._phone_link.close()
+            self._phone_link = None
+
+    def _phones_active(self):
+        return self._phone_link is not None and self._phone_link.deadline > time.monotonic()
+
+    def stock_phones(self, action="status", payload=None):
+        from stock_link import StockLink, lan_addresses
+        with self._lock, closing(sqlite3.connect(self._path)) as db:
+            if not self._phone_admin():
+                return {'error': 'ربط الهواتف للأدمن فقط'}
+            p = payload if isinstance(payload, dict) else {}
+            row = db.execute("SELECT id FROM count_sessions WHERE status='open'").fetchone()
+            if not row or not self._phones_active() or self._phone_link.session != row[0]:
+                self._stop_phones()
+            if action == "stop":
+                self._stop_phones()
+            if action == "issue":
+                if not row or row[0] != p.get('session'):
+                    return {'error': 'افتح جلسة جرد أولاً'}
+                if not self._phone_link:
+                    address = p.get('host')
+                    if address not in lan_addresses():
+                        return {'error': 'اختر عنوان الكمبيوتر على شبكة المحل'}
+                    try:
+                        self._phone_link = StockLink(self, row[0], address)
+                    except OSError:
+                        return {'error': 'تعذّر فتح الربط على هذا العنوان'}
+                return self._phone_link.issue(p.get('name'), p.get('category'))
+            link = self._phone_link
+            if not link:
+                return {'active': False, 'hosts': lan_addresses(), 'devices': []}
+            if action == "revoke":
+                for key, device in list(link.devices.items()):
+                    if device['id'] == p.get('id'):
+                        del link.devices[key]
+            if action == "cancelInvite":
+                link.invite = None
+            return link.status()
+
     def save_stocktake_count(self, payload):
+        # The desktop bridge must never accept a caller-supplied employee identity.
+        return self._save_stocktake_count(payload)
+
+    def _save_stocktake_count(self, payload, phone=None):
         with self._lock, closing(sqlite3.connect(self._path)) as db:
             if not self._can_count_stocktake():
                 return {'ok': False, 'error': 'ليس لديك صلاحية تنفيذ الجرد'}
@@ -4742,11 +4803,18 @@ class StoreAPI:
                     db.rollback()
                     return {'ok': False, 'error': 'هذا الصنف غير مدرج في جلسة الجرد الحالية'}
 
-                _, state = self._store_state(db, ('products',))
-                prod = next(
-                    (p for p in state.get('products', []) if isinstance(p, dict) and p.get('id') == product_id),
-                    None,
-                )
+                # The dialog may have been open while a phone saved a different count.
+                # Compare inside BEGIN IMMEDIATE, including for explicit replace/add.
+                if not phone:
+                    expected = payload.get('countRevision')
+                    if ((expected is not None or mode != 'set' or line_row[12])
+                            and expected != self._count_revision(line_row)):
+                        db.rollback()
+                        return {'ok': False, 'conflict': True,
+                                'error': 'تغيّرت العدّة أثناء فتح النافذة. لم تُحفظ الكمية. راجع آخر عدّة وافتح الصنف مجدداً'}
+
+                item = db.execute("SELECT data,stock FROM pos_products WHERE id=?", (product_id,)).fetchone()
+                prod = dict(json.loads(item[0]), stock=item[1]) if item else None
                 if not prod or prod.get('hidden'):
                     db.rollback()
                     return {'ok': False, 'error': 'هذا الصنف محذوف أو مخفي حالياً — راجع الأدمن'}
@@ -4810,12 +4878,25 @@ class StoreAPI:
                 live_sys_m = _qty_milli(prod.get('stock', 0))
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                 actor = self._stocktake_actor()
+                actor_id, role = self._actor_id, self._role
                 try:
                     history = json.loads(line_row[25] or '[]')
                     if not isinstance(history, list):
                         history = []
                 except Exception:
                     history = []
+
+                if phone:
+                    link, device, request_id, stamp = phone
+                    if device['category'] is not None and prod.get('cat') != device['category']:
+                        return {'error': 'الصنف خارج القسم المخصص لك'}
+                    if any(e.get('mobileId') == request_id for e in history):
+                        return {'ok': True, 'duplicate': True}
+                    if prev_counted_m is not None and not recount_req:
+                        return {'conflict': True, 'error': 'تم عد الصنف مسبقاً. راجع المشرف لإعادة العد'}
+                    if not hmac.compare_digest(stamp, link.stamp_for(line_row, prod)):
+                        return {'conflict': True, 'error': 'تغيّر الرصيد أو بيانات الصنف. حدّث القائمة وأعد العد'}
+                    actor, actor_id, role = device['name'], None, 'هاتف'
 
                 if prev_counted_m is not None and not recount_req and mode == 'set':
                     db.rollback()
@@ -4856,8 +4937,8 @@ class StoreAPI:
                         'prevQty': self._milli_to_num(prev_counted_m, unit),
                         'newQty': self._milli_to_num(new_counted_m, unit),
                         'by': actor,
-                        'byId': self._actor_id,
-                        'role': self._role,
+                        'byId': actor_id,
+                        'role': role,
                         'at': now_iso,
                         'soldBetween': self._milli_to_num(sold_between_m, unit),
                         'salesBetweenCount': sales_between_cnt,
@@ -4875,12 +4956,14 @@ class StoreAPI:
                         'prevQty': self._milli_to_num(prev_counted_m, unit),
                         'newQty': self._milli_to_num(new_counted_m, unit),
                         'by': actor,
-                        'byId': self._actor_id,
-                        'role': self._role,
+                        'byId': actor_id,
+                        'role': role,
                         'at': now_iso,
                     }
                 if note:
                     ev['note'] = note
+                if phone:
+                    ev.update(mobileId=request_id, device=device['id'])
                 history.append(ev)
                 selected_flag = 1 if new_diff_m != 0 else 0
                 db.execute(
@@ -4903,14 +4986,16 @@ class StoreAPI:
                         new_diff_m,
                         selected_flag,
                         actor,
-                        self._actor_id,
-                        self._role,
+                        actor_id,
+                        role,
                         now_iso,
                         json.dumps(history, ensure_ascii=False),
                         line_row[0],
                     ),
                 )
                 db.commit()
+                if phone:
+                    return {'ok': True}
                 updated_row = db.execute(
                     self._stocktake_select_lines_sql() + ' WHERE id=?', (line_row[0],)
                 ).fetchone()
@@ -4932,6 +5017,8 @@ class StoreAPI:
                     db.rollback()
                 except Exception:
                     pass
+                if phone:
+                    return {'retry': True, 'error': 'تعذّر الحفظ حالياً'}
                 return {'ok': False, 'error': 'تعذّر حفظ العدّة: ' + str(exc)}
 
     def record_unknown_barcode(self, payload):
@@ -5052,16 +5139,20 @@ class StoreAPI:
                     db.rollback()
                     return {'ok': False, 'error': 'الجلسة غير مفتوحة'}
                 line_row = db.execute(
-                    'SELECT id, history FROM count_lines WHERE session_id=? AND product_id=?',
+                    self._stocktake_select_lines_sql() + ' WHERE session_id=? AND product_id=?',
                     (session_id, product_id),
                 ).fetchone()
                 if not line_row:
                     db.rollback()
                     return {'ok': False, 'error': 'الصنف غير موجود في الجلسة'}
+                if ('countRevision' in payload
+                        and payload['countRevision'] != self._count_revision(line_row)):
+                    db.rollback()
+                    return {'ok': False, 'conflict': True, 'error': 'تغيّرت العدّة. راجعها قبل طلب إعادة العدّ'}
                 now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
                 actor = self._stocktake_actor()
                 try:
-                    history = json.loads(line_row[1] or '[]')
+                    history = json.loads(line_row[25] or '[]')
                     if not isinstance(history, list):
                         history = []
                 except Exception:
@@ -5111,6 +5202,11 @@ class StoreAPI:
                     db.rollback()
                     return {'ok': False, 'error': 'الجلسة غير مفتوحة'}
                 placeholders = ','.join('?' for _ in clean_ids)
+                if selected and db.execute(
+                        f'SELECT 1 FROM count_lines WHERE session_id=? AND product_id IN ({placeholders}) '
+                        'AND recount_requested=1 LIMIT 1', (session_id, *clean_ids)).fetchone():
+                    db.rollback()
+                    return {'ok': False, 'error': 'لا يمكن تحديد صنف ينتظر إعادة العدّ'}
                 db.execute(
                     f'UPDATE count_lines SET selected_for_apply=? WHERE session_id=? AND product_id IN ({placeholders})',
                     (selected, session_id, *clean_ids),
@@ -5242,7 +5338,7 @@ class StoreAPI:
                     if counted_at:
                         sold_after_m = sum(q for dt, q in sales_by_product.get(pid, []) if dt > counted_at)
                 blocking_issues = [x for x in issues if x in ('deleted', 'hidden', 'negative')]
-                can_apply = bool(is_open and is_counted and diff_m != 0 and not blocking_issues)
+                can_apply = bool(is_open and is_counted and not recount_req and diff_m != 0 and not blocking_issues)
                 if is_open and is_counted and blocking_issues:
                     blocked_cnt += 1
                 elif not is_open and r[24] in ('blocked_deleted', 'blocked_hidden', 'blocked_negative'):
@@ -5274,6 +5370,7 @@ class StoreAPI:
                     'issues': issues,
                     'countedBy': r[17],
                     'countedAt': r[20],
+                    'countRevision': self._count_revision(r),
                     'firstCountedAt': first_count_at,
                     'soldAfterCount': self._milli_to_num(sold_after_m, unit),
                     'hadAddBetweenSales': had_add_sales,
@@ -5326,6 +5423,8 @@ class StoreAPI:
         with self._lock, closing(sqlite3.connect(self._path)) as db:
             if self._role != ADMIN:
                 return {'ok': False, 'error': 'إلغاء جلسة الجرد متاح للأدمن فقط'}
+            if self._phones_active():
+                return {'ok': False, 'error': 'تأكد من إرسال كل العدّات ثم أوقف ربط الهواتف أولاً'}
             if not isinstance(payload, dict):
                 return {'ok': False, 'error': 'بيانات غير صالحة'}
             session_id = payload.get('sessionId')
@@ -5361,6 +5460,8 @@ class StoreAPI:
         with self._lock:
             if self._role != ADMIN:
                 return {'ok': False, 'error': 'اعتماد جلسة الجرد متاح للأدمن فقط'}
+            if self._phones_active():
+                return {'ok': False, 'error': 'تأكد من إرسال كل العدّات ثم أوقف ربط الهواتف أولاً'}
             if not isinstance(payload, dict):
                 return {'ok': False, 'error': 'بيانات الاعتماد غير صالحة'}
             session_id = payload.get('sessionId')
@@ -5420,6 +5521,19 @@ class StoreAPI:
                         self._stocktake_select_lines_sql() + ' WHERE session_id=?', (session_id,)
                     ).fetchall()
                     now_iso = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+                    # Reject the entire stale selection before changing a single balance.
+                    chosen = [line for line in line_rows if line[2] in selected_set]
+                    versions = payload.get('countRevisions')
+                    if any(line[12] for line in chosen):
+                        db.rollback()
+                        return {'ok': False, 'conflict': True,
+                                'error': 'يوجد صنف محدد بانتظار إعادة العدّ. لم يتم اعتماد الجلسة'}
+                    if (len(chosen) != len(selected_set) or any(line[9] is None for line in chosen)
+                            or (versions is not None and (not isinstance(versions, dict) or any(
+                                versions.get(str(line[2])) != self._count_revision(line) for line in chosen)))):
+                        db.rollback()
+                        return {'ok': False, 'conflict': True,
+                                'error': 'تغيّرت العدّات المحددة. راجع الفروقات قبل الاعتماد مجدداً'}
                     actor = self._stocktake_actor()
                     applied_count = 0
                     unchanged_count = 0
