@@ -20,7 +20,7 @@ from contextlib import closing
 
 ADMIN = 'أدمن'
 CASHIER = 'كاشير'
-APP_VERSION = '1.6.1'
+APP_VERSION = '1.7.0'
 DEFAULT_CASHIER_PERMS = {
     'canReturn': True,
     'canDiscount': True,
@@ -508,7 +508,55 @@ class StoreAPI:
         except Exception:
             return {'ok': False, 'error': 'تعذّر تحميل الطابعات. تحقق من خدمة الطباعة في ويندوز.'}
 
+    def label_settings(self):
+        if self._role != ADMIN:
+            return {}
+        try:
+            data = json.loads(Path(self._path).with_name("label-settings.json").read_text(encoding="utf8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_label_settings(self, options):
+        # Device-local and separate from the store database and receipt printer.
+        if self._role != ADMIN or not isinstance(options, dict):
+            return False
+        clean = {}
+        for key in ("price", "store", "a4"):
+            if type(options.get(key)) is not bool:
+                return False
+            clean[key] = options[key]
+        for key, limit in (("size", 2), ("gap", 5)):
+            if type(options.get(key)) is not int or not 0 <= options[key] <= limit:
+                return False
+            clean[key] = options[key]
+        for key in ("rollPrinter", "sheetPrinter"):
+            if not isinstance(options.get(key), str) or len(options[key]) > 512:
+                return False
+            clean[key] = options[key]
+        with self._lock:
+            try:
+                path = Path(self._path).with_name("label-settings.json")
+                temp = path.with_suffix(".tmp")
+                temp.write_text(json.dumps(clean, ensure_ascii=False), encoding="utf8")
+                temp.replace(path)
+                return True
+            except OSError:
+                return False
+
+    def print_labels(self, printer, width, height):
+        if self._role != ADMIN:
+            return {'ok': False, 'error': 'طباعة الملصقات للأدمن فقط'}
+        if not isinstance(printer, str) or not printer.strip():
+            return {'ok': False, 'error': 'اختر طابعة الملصقات'}
+        if (width, height) not in ((40, 30), (50, 30), (60, 40), (210, 297)):
+            return {'ok': False, 'error': 'مقاس الورق غير مدعوم'}
+        return self._print_webview(printer, (width, height))
+
     def print_receipt(self, printer=''):
+        return self._print_webview(printer)
+
+    def _print_webview(self, printer, label_size=None):
         if not self._role or self._window is None:
             return {'ok': False, 'error': 'سجّل الدخول أولاً'}
         if not self._print_lock.acquire(blocking=False):
@@ -532,13 +580,20 @@ class StoreAPI:
                 settings.ShouldPrintHeaderAndFooter = False
                 settings.MarginTop = settings.MarginBottom = 0.0
                 settings.MarginLeft = settings.MarginRight = 0.0
+                if label_size:
+                    from Microsoft.Web.WebView2.Core import CoreWebView2PrintMediaSize
+                    settings.MediaSize = CoreWebView2PrintMediaSize.Custom
+                    settings.PageWidth = label_size[0] / 25.4
+                    settings.PageHeight = label_size[1] / 25.4
+                    settings.ScaleFactor = 1.0
+                    settings.Copies = 1
                 jobs.append(core.PrintAsync(settings))
 
             view.Invoke(Action(submit))
             if not jobs[0].Wait(30000):
                 return {'ok': False, 'error': 'انتهت مهلة الطباعة. راجع طابور الطابعة قبل إعادة المحاولة.'}
             if str(jobs[0].Result) != 'Succeeded':
-                return {'ok': False, 'error': 'لم تؤكد الطابعة قبول الإيصال. راجع الاتصال والورق وطابور الطباعة.'}
+                return {'ok': False, 'error': 'لم تؤكد الطابعة قبول أمر الطباعة. راجع الاتصال والورق والطابور.'}
             return {'ok': True, 'printer': name}
         except Exception:
             return {'ok': False, 'error': 'تعذّر تأكيد الطباعة. راجع الطابور وتعريف الطابعة وWebView2.'}

@@ -1,3 +1,6 @@
+import Labels, { GenerateCode } from "./Labels";
+import type { LabelSource } from "./utils/labels";
+import { Barcode } from "lucide-react";
 import { LayoutSettings } from "./Touch";
 import { useReader } from "./scanner";
 import DeviceSettings from "./DeviceSettings";
@@ -190,7 +193,7 @@ function makeDraft(p: Product): Draft {
   const hasBox = !weighted && Boolean(p.boxSize && p.boxSize >= 1);
   return {
     name: p.name,
-    code: p.code,
+    code: String(p.code ?? ""),
     cat: p.cat,
     pic: p.pic,
     quick: Boolean(p.quick),
@@ -291,6 +294,7 @@ export default function Manager({
   openReceipt,
   onRequestCloseShift,
 }: Props) {
+  const [labels, showLabels] = useState<LabelSource | null>(null);
   const [edit, set] = useState<Product | null>(null),
     [detailProduct, setDetailProduct] = useState<Product | null>(null),
     [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1),
@@ -1451,6 +1455,7 @@ export default function Manager({
 
   return (
     <section className="manager">
+      {admin && labels && <Labels db={db} source={labels} save={save} close={()=>showLabels(null)}/>}
       <div className="heading">
         <h1>{title}</h1>
         <div className="flex items-center gap-3 flex-wrap">
@@ -1476,6 +1481,9 @@ export default function Manager({
           )}
           {page === 2 && (
             <>
+              {admin && <button type="button" className="secondary" onClick={()=>showLabels({})}>
+                <Barcode size={18}/>ملصقات
+              </button>}
               <button
                 className="secondary"
                 onClick={() => {
@@ -2859,6 +2867,10 @@ export default function Manager({
                   <Pencil size={17} />
                   تعديل المنتج
                 </button>
+                {admin && <button type="button" className="secondary" onClick={()=>{
+                  setDetailProduct(null);
+                  showLabels({productId:dp.id});
+                }}><Barcode size={18}/>طباعة ملصق</button>}
                 <button
                   type="button"
                   className="secondary"
@@ -3138,6 +3150,7 @@ export default function Manager({
                         >
                           <ScanBarcode size={18} />
                         </button>
+                        {!draft.code.trim() && <GenerateCode db={db} change={code=>updateDraft({code})} notify={notify}/>}
                       </div>
                     </label>
                     <div className="grid-2">

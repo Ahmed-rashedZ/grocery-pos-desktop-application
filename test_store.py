@@ -37,6 +37,23 @@ class StoreTest(unittest.TestCase):
         self.path.with_name("device-layout.txt").write_bytes(b"\xff")
         self.assertEqual(self.api.device_layout(), "touch")
 
+    def test_label_preferences_and_permissions(self):
+        prefs = dict(price=True, store=False, size=1, a4=False, gap=0,
+                     rollPrinter="Labels", sheetPrinter="Office")
+        self.assertEqual(self.api.label_settings(), {})
+        self.assertFalse(self.api.save_label_settings(dict(prefs, size=99)))
+        self.assertTrue(self.api.save_label_settings(prefs))
+        self.assertEqual(self.api.label_settings(), prefs)
+        self.assertFalse(self.api.print_labels("", 40, 30)["ok"])
+        self.assertFalse(self.api.print_labels("Labels", 80, 100)["ok"])
+        self.api.logout()
+        self.assertFalse(self.api.save_label_settings(prefs))
+        self.assertFalse(self.api.print_labels("Labels", 40, 30)["ok"])
+        self.assertEqual(self.api.label_settings(), {})
+        state = self.api.login(ADMIN, "123456")
+        self.assertNotIn("rollPrinter", state)
+        self.assertEqual(self.api.label_settings(), prefs)
+
     def test_return(self):
         data = dict(saleId=1, productId=1, qty=1)
         result = self.api.return_item(dict(data, reason="تالف"))

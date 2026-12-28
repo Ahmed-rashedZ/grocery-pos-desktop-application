@@ -2491,6 +2491,7 @@ function Session({ training, setTraining }: { training: boolean; setTraining: (v
           />
         ) : page === 8 ? (
           <PurchasesPanel
+            admin={admin} save={save}
             drawerId={activeShift?.id}
             db={db}
             user={actorName || user}

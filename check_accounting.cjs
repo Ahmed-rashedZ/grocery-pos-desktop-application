@@ -5,12 +5,13 @@ const ts = require('typescript')
 const path = require('node:path')
 const cache = new Map()
 function load(name) {
+  if(name==='jsbarcode')return require('jsbarcode')
   const file = path.join(__dirname, 'src/utils', name + '.ts')
   if (cache.has(file)) return cache.get(file)
   const exports = {}
   cache.set(file, exports)
   const {outputText} = ts.transpileModule(fs.readFileSync(file,'utf8'), {
-    compilerOptions:{module:ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022}
+    compilerOptions:{esModuleInterop:true,module:ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022}
   })
   new Function('exports','require',outputText)(exports,load)
   return exports
@@ -76,3 +77,32 @@ const history=calcSalesAverages([],[],{snapshot:{firstDay:'2026-01-01',start:'20
   window:{salesCount:0,revenue:0,cost:0,grossProfit:0},history:{revenue:4000,grossProfit:1600},activeDays:0}})
 assert.equal(history.spanDailyAvgRevenue,65.57)
 console.log('Drawer identity, ambiguous imports, waste and history averages passed')
+
+const {fillMissing,invoiceLabels,encode,codeCounts,pageLayout}=load('labels')
+const missing=Array.from({length:6000},(_,i)=>({...p,id:i+10,code:''}))
+const store={products:[p,{...p,id:2,hidden:true,code:'7012345678'},...missing],
+  scaleConfig:{enabled:true,prefix:'9، 30; 81,712'},sales:[sale],moves:[]}
+const ids=new Set(missing.map(row=>row.id))
+const generated=fillMissing(store,ids)
+assert.equal(fillMissing(store,new Set([1])),null)
+assert.equal(fillMissing(store,new Set([2])),null)
+assert.equal(generated.products[0],p)
+assert.equal(generated.products[1],store.products[1])
+assert.equal(generated.sales,store.sales)
+assert.equal(generated.moves,store.moves)
+assert.equal(new Set(generated.products.map(row=>row.code)).size,6002)
+for(const [i,row] of generated.products.slice(2).entries()){
+  assert.match(row.code,/^[1-9][0-9]{9}$/)
+  assert.doesNotMatch(row.code,/^(9|30|81|712|20|21)/)
+  assert.deepEqual({...row,code:''},missing[i])
+}
+assert.equal(fillMissing({...store,scaleConfig:{prefix:'1,2,3,4,5,6,7,8,9'}},ids),null)
+assert.equal(encode(''),null)
+assert.equal(encode('منتج'),null)
+assert.ok(encode('1234567890').modules<=140)
+assert.ok(encode('ABC-123').path.length>0)
+assert.equal(codeCounts([p,p]).get(p.code),2)
+assert.deepEqual(Array.from(invoiceLabels({items:[{productId:1,mode:'box',qtyEntered:2,totalUnits:24},
+ {productId:1,totalUnits:3,mode:'piece'},{productId:2,mode:'weight',totalUnits:3.75}]})),[[1,27],[2,1]])
+assert.equal(pageLayout(50,30,true,0).perPage,36)
+console.log('6000 internal codes, hidden products, scale prefixes, invoice units and A4 layout passed')

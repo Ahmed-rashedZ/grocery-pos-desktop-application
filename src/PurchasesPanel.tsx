@@ -1,3 +1,5 @@
+import Labels, { GenerateCode } from "./Labels";
+import { Barcode } from "lucide-react";
 import { useReader } from "./scanner";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -73,6 +75,8 @@ import {
 } from "./utils/purchases";
 
 type Props = {
+  admin: boolean;
+  save: (s: Store) => Promise<boolean>;
   drawerId?: number;
   db: Store;
   user: string;
@@ -151,12 +155,14 @@ function toDraftLine(
 }
 
 export default function PurchasesPanel({
+  admin, save,
   drawerId,
   db,
   user,
   onUpdateStore,
   notify,
 }: Props) {
+  const [labelInvoice, setLabelInvoice] = useState<PurchaseInvoice | null>(null);
   // Modal open & mode state
   const [modalOpen, setModalOpen] = useState(false);
   const [editingInv, setEditingInv] = useState<PurchaseInvoice | null>(null);
@@ -1497,6 +1503,11 @@ export default function PurchasesPanel({
                           <Printer size={13} />
                           <span>طباعة</span>
                         </button>
+                        {admin && <button type="button" className="stk-btn stk-btn-outline stk-btn-xs nl-purchase"
+                          title="ملصقات أصناف الفاتورة" aria-label="ملصقات أصناف الفاتورة"
+                          onClick={()=>setLabelInvoice(inv)}>
+                          <Barcode size={18}/><span>ملصقات</span>
+                        </button>}
                         {rem > 0.004 && (
                           <button
                             type="button"
@@ -2450,6 +2461,7 @@ export default function PurchasesPanel({
                   >
                     <ScanBarcode size={17} />
                   </button>
+                  {!qpCode.trim()&&<GenerateCode db={db} change={code=>{setQpCode(code);setQpError("")}} notify={notify}/>}
                 </div>
               </div>
             </div>
@@ -2906,6 +2918,7 @@ export default function PurchasesPanel({
       )}
 
       {/* ===== DEDICATED A4 PRINT SHEET FOR SELECTED PURCHASE INVOICE ===== */}
+      {admin && labelInvoice && <Labels db={db} save={save} source={{invoice:labelInvoice}} close={()=>setLabelInvoice(null)}/>}
       {printingInv && (() => {
         const rem = getPurchaseRemaining(printingInv);
         const rec = getPurchaseReconciliation(printingInv);

@@ -1,0 +1,89 @@
+.nl-sheets{display:none}
+.nl-art{display:block;width:100%;height:100%;font-family:"Noto Sans Arabic Variable",sans-serif}
+@media print{
+  html:has(body.nl-printing),body.nl-printing{display:block!important;width:auto!important;height:auto!important;min-height:0!important;overflow:visible!important;margin:0!important;padding:0!important;background:white!important}
+  body.nl-printing>#root,body.nl-printing>:not(.nl-sheets){display:none!important}
+  body.nl-printing>.nl-sheets{display:block!important;direction:ltr;margin:0;padding:0;line-height:0}
+  .nl-sheet{position:relative;overflow:hidden;break-inside:avoid}
+  .nl-sheet+.nl-sheet{break-before:page}
+}
+@media screen{
+  .barcode-input-wrap:has(.nl-generate) input{padding-left:132px!important}
+  .barcode-input-wrap .nl-generate{position:absolute;left:52px;top:50%;transform:translateY(-50%);height:42px;padding:0 9px;color:#007955;background:var(--mint);border-radius:8px;font-size:12px;gap:5px}
+  .barcode-input-wrap:has(.nl-generate) input::placeholder{color:transparent}
+  .barcode-input-wrap:has(.nl-generate) input:focus::placeholder{color:#84908f}
+  .nl-overlay{z-index:45}
+  .dialog.nl-dialog{width:min(970px,97vw);height:min(740px,95dvh);max-height:calc(100dvh - 24px);gap:14px;padding:18px 22px;color:#17332e;background:#fff}
+  .nl-dialog>.heading{flex:none}
+  .nl-dialog .heading h2{display:flex;align-items:center;gap:9px;font-size:19px;font-weight:750}
+  .nl-dialog .heading h2 svg{color:var(--green)}
+  .nl-dialog small{display:block;color:#607574;font-weight:500;font-size:12px;line-height:1.6}
+  .nl-dialog button{min-height:44px}
+  .nl-dialog .heading button{width:44px;background:#f4f7f7;border-radius:12px}
+  .nl-main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1.55fr) minmax(280px,1fr);gap:20px}
+  .nl-select{display:flex;flex-direction:column;min-height:0;min-width:0;gap:8px}
+  .nl-search,.nl-filter,.nl-toolbar,.nl-row,.nl-pick,.nl-count,.nl-checks,.nl-checks label,.nl-footer,.nl-batch,.nl-confirm{display:flex;align-items:center}
+  .nl-search{border:1px solid var(--edge);border-radius:13px;padding:3px 10px;gap:6px;color:#6d807f}
+  .nl-search:focus-within{border-color:var(--green)}
+  .nl-dialog .nl-search input{margin:0;border:none;padding:0 4px;min-width:0;height:42px;outline:none;color:#132e2b}
+  .nl-dialog .nl-search button{width:44px;flex:none}
+  .nl-filter{padding:4px;gap:4px;background:#f0f5f4;border-radius:12px}
+  .nl-filter button{flex:1;border-radius:9px;font-size:13px;color:#526763}
+  .nl-filter [aria-pressed=true]{background:white;box-shadow:0 1px 4px #123b3412;color:#007452}
+  .nl-toolbar{justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .nl-toolbar button,.nl-batch button{font-size:12px;color:#37625b;padding-inline:7px}
+  .nl-toolbar .nl-make{background:var(--mint);border-radius:10px;color:#006e4e;padding:0 12px}
+  .nl-list{flex:1;min-height:0;overflow:auto;border:1px solid var(--edge);border-radius:14px;overscroll-behavior:contain}
+  .nl-list>p{text-align:center;padding:38px 10px;color:var(--muted)}
+  .nl-list>.secondary{margin:auto;width:100%}
+  .nl-row{padding:5px 9px;min-height:67px;gap:8px;border-bottom:1px solid var(--edge)}
+  .nl-row:last-child{border-bottom:none}
+  .nl-row.chosen{background:#f1fbf7}
+  .nl-row.chosen.current{box-shadow:inset -3px 0 var(--green)}
+  .nl-row .nl-pick{text-align:right;white-space:normal;justify-content:flex-start;gap:10px;min-width:0;flex:1;overflow-wrap:anywhere}
+  .nl-pick i{width:22px;height:22px;flex:none;border:1px solid #baccc7;border-radius:7px;background:white}
+  .nl-pick[aria-pressed=true] i{color:white;background:var(--green);border-color:var(--green)}
+  .nl-count{border:1px solid #c5e0d6;border-radius:10px;background:white;overflow:hidden}
+  .nl-count input::-webkit-inner-spin-button,.nl-count input::-webkit-outer-spin-button{appearance:none;margin:0}
+  .nl-count button{width:44px;color:#006746}
+  .nl-dialog .nl-count input{padding:2px;width:62px;border:0;margin:0;text-align:center;font-weight:700}
+  .nl-options{display:flex;flex-direction:column;gap:11px;min-height:0;background:#f5f8f8;padding:15px;border:1px solid #e5eceb;border-radius:15px;overflow:auto}
+  .nl-options>label,.nl-fields label{display:block;font-weight:650;font-size:13px;min-width:0}
+  .nl-options select{min-width:0;width:100%;text-overflow:ellipsis;font-size:13px}
+  .nl-preview{min-height:142px;flex:1;display:grid;place-items:center;border-radius:12px;background:radial-gradient(#cbdad6 .9px,transparent 1px) 0 0/12px 12px,#e7efed;padding:13px;overflow:hidden}
+  .nl-preview>div{max-width:100%;box-shadow:0 4px 14px #11342a20}
+  .nl-preview .nl-art{height:auto;max-height:178px;background:white}
+  .nl-preview>span{text-align:center;color:#395854;max-width:240px;font-size:13px}
+  .nl-preview>span svg{margin:0 auto 8px}
+  .nl-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .nl-checks{gap:18px}
+  .nl-checks label{gap:7px;cursor:pointer;font-size:13px;min-height:44px}
+  .nl-dialog .nl-checks input{width:20px;height:20px;margin:0;accent-color:var(--green)}
+  .nl-footer,.nl-confirm{border-top:1px solid var(--edge);gap:12px;padding-top:14px;flex-wrap:wrap}
+  .nl-footer>div:first-child,.nl-confirm strong{flex:1}
+  .nl-footer strong{font-size:17px}
+  .nl-print{min-width:196px}
+  .nl-batch{gap:7px;font-size:13px}
+  .nl-batch button{border-radius:9px;background:#eef4f2}
+  .nl-error,.nl-success{padding:8px 12px;border-radius:10px;background:#ffefee;color:#a03025;font-size:13px}
+  .nl-success{background:var(--mint);color:#006348}
+  .nl-confirm strong{color:#82500b}
+  .purchase-row-actions:has(.nl-purchase){flex-wrap:wrap}
+  .nl-purchase{min-height:44px;min-width:44px}
+  @media(max-height:710px){
+    .dialog.nl-dialog{gap:9px;padding:12px 18px}
+    .nl-options{gap:6px;padding:10px}
+    .nl-preview{flex:none;min-height:115px;padding:7px}
+    .nl-preview .nl-art{max-height:128px}
+    .nl-select{gap:4px}
+    .nl-footer,.nl-confirm{padding-top:8px}
+  }
+  @media(max-width:790px),(max-height:510px){
+    .nl-main{display:flex;flex-direction:column;overflow:auto;gap:10px}
+    .nl-select{min-height:343px}
+    .nl-options{min-height:auto;overflow:visible}
+    .nl-footer{gap:6px}
+    .nl-print{min-width:0}
+    .nl-batch{font-size:12px}
+  }
+}

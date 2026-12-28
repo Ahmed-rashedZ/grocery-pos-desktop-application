@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import { playScanBeep } from "./utils/stocktake";
 
-type Scope = "page" | "return" | "product" | "purchase" | "quick" | "test";
+type Scope = "page" | "return" | "product" | "purchase" | "quick" | "test" | "labels";
 type Reader = (code: string) => boolean | void;
 const readers = new Map<Scope, Reader>();
 
